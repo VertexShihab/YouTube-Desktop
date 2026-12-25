@@ -34,6 +34,9 @@ const LOGIN_TIMEOUT: Duration = Duration::from_secs(600);
 pub struct YtState {
     pub client: Arc<InnertubeClient>,
     pub http: reqwest::Client,
+    /// Large media transfers (player script, downloads): no total timeout,
+    /// only connect/read timeouts, so a long stream is not cut off.
+    pub stream_http: reqwest::Client,
     pub solver: Arc<Solver>,
     pub session: Mutex<Option<Session>>,
     pub proxy: Arc<MediaProxy>,
@@ -56,6 +59,11 @@ impl YtState {
             .user_agent(youtube_core::youtube::clients::WEB_UA)
             .build()
             .map_err(|e| format!("http client: {e}"))?;
+        let stream_http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(15))
+            .read_timeout(Duration::from_secs(60))
+            .build()
+            .map_err(|e| format!("stream http client: {e}"))?;
         let session_dir = app_data.join("youtube");
         let session = Session::load(&session_dir);
         let client = Arc::new(InnertubeClient::new(http.clone()));
@@ -65,6 +73,7 @@ impl YtState {
         Ok(YtState {
             client,
             http,
+            stream_http,
             solver,
             session: Mutex::new(session),
             proxy,
@@ -251,7 +260,7 @@ pub async fn yt_suggest(state: State<'_, YtState>, query: String) -> Result<Vec<
 #[tauri::command]
 pub async fn yt_watch(state: State<'_, YtState>, video_id: String, max_height: Option<u32>, sponsorblock: Option<bool>) -> Result<WatchPage, String> {
     let session = state.session();
-    youtube_core::youtube::watch::watch(&state.client, &state.http, &state.solver, &video_id, session.as_ref(), max_height.unwrap_or(0), sponsorblock.unwrap_or(true))
+    youtube_core::youtube::watch::watch(&state.client, &state.stream_http, &state.solver, &video_id, session.as_ref(), max_height.unwrap_or(0), sponsorblock.unwrap_or(true))
         .await
         .map_err(err_string)
 }
@@ -334,7 +343,7 @@ pub fn yt_probe_report() -> ProbeReport {
 #[tauri::command]
 pub async fn yt_download_start(app: AppHandle, state: State<'_, YtState>, video_id: String, max_height: Option<u32>) -> Result<String, String> {
     let session = state.session();
-    let http = state.http.clone();
+    let http = state.stream_http.clone();
     let client = Arc::clone(&state.client);
     let solver = Arc::clone(&state.solver);
     let dir = state.downloads_dir.clone();

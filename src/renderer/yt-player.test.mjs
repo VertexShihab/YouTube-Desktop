@@ -70,3 +70,9 @@ test("formatTime aliases formatDuration", () => {
   assert.equal(player.formatTime(65), "1:05");
   assert.equal(player.formatTime(3723), "1:02:03");
 });
+
+test("formatVideoError describes a MediaError", () => {
+  assert.equal(player.formatVideoError({ code: 4, message: "DEMUXER_ERROR_COULD_NOT_OPEN" }), "code 4: DEMUXER_ERROR_COULD_NOT_OPEN");
+  assert.equal(player.formatVideoError({ code: 2 }), "code 2");
+  assert.equal(player.formatVideoError(null), "no error details");
+});

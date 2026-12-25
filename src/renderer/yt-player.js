@@ -2,8 +2,15 @@
 // dash_pair streams), syncs the two, applies SponsorBlock skip, handles
 // quality switching and stream-expiry re-resolve.
 //
-// Pure helpers (pickQuality, coveringSegment, formatTime) are unit tested with
-// Node.
+// For `dash_pair` / `progressive` streams the direct googlevideo URL is tried
+// first: the <video>/<audio> elements load it themselves (Chromium sends the
+// Range requests). If that fails, the stream goes through the loopback media
+// proxy (`yt_stream_proxy` → /media), which adds the client's User-Agent /
+// Referer. `hls` streams always go through the proxy, because hls.js fetches
+// the playlists.
+//
+// Pure helpers (pickQuality, coveringSegment, formatTime, ...) are unit tested
+// with Node.
 
 import { formatDuration } from "./yt-state.js";
 
@@ -56,6 +63,14 @@ export function proxyErrorMarker(bodyText) {
   }
 }
 
+/** A short text for a MediaError (what the <video> element reported). */
+export function formatVideoError(err) {
+  if (!err) return "no error details";
+  const code = err.code || 0;
+  const msg = err.message ? String(err.message) : "";
+  return msg ? `code ${code}: ${msg}` : `code ${code}`;
+}
+
 /** The URL of the selected stream's video part. */
 export function streamVideoUrl(proxyResult, stream) {
   if (!proxyResult) return "";
@@ -70,12 +85,12 @@ export function streamAudioUrl(proxyResult, stream) {
 }
 
 /**
- * Plays `stream` (a StreamChoice) through the loopback media proxy.
+ * Plays `streams` (StreamChoice list) through `videoEl`.
  *
  * Returns a controller:
- *   { stop(), setQuality(stream), getTime(), duration }
- * `opts`: { onExpired(), onSponsorSkip(category), onError(e), youtube, sponsorSegments,
- * sponsorBlock: bool, maxHeight }
+ *   { stop(), setQuality(maxHeight), getTime(), duration }
+ * `opts`: { onExpired(), onSponsorSkip(segment), onError(e), youtube,
+ * sponsorSegments, sponsorBlock: bool, maxHeight }
  */
 export async function attachPlayer(videoEl, audioEl, streams, opts) {
   const api = opts.youtube || window.youtube;
@@ -85,6 +100,10 @@ export async function attachPlayer(videoEl, audioEl, streams, opts) {
   let sponsorSegments = Array.isArray(opts.sponsorSegments) ? opts.sponsorSegments : [];
   let sponsorOn = opts.sponsorBlock !== false;
   let currentStream = pickQuality(streams, opts.maxHeight || 0);
+  // How the current stream is being loaded: "direct" | "proxy" | "hls".
+  let mode = "direct";
+  // Guards re-entry of the error handler while it switches sources.
+  let busy = false;
 
   const status = document.createElement("div");
   status.className = "yt-player-status";
@@ -112,32 +131,102 @@ export async function attachPlayer(videoEl, audioEl, streams, opts) {
 
   const onPlay = () => { if (currentAudioEl) { currentAudioEl.currentTime = videoEl.currentTime; currentAudioEl.play().catch(() => {}); } };
   const onPause = () => { if (currentAudioEl) currentAudioEl.pause(); };
+  const onEnded = () => { if (currentAudioEl) currentAudioEl.pause(); };
   const onSeeked = () => { if (currentAudioEl) { currentAudioEl.currentTime = videoEl.currentTime; if (!videoEl.paused) currentAudioEl.play().catch(() => {}); } };
   const onRate = () => { if (currentAudioEl) currentAudioEl.playbackRate = videoEl.playbackRate; };
+  // The <audio> element has its own volume and mute state: follow the <video>
+  // controls' volume slider and mute button.
+  const syncVolume = () => {
+    if (!currentAudioEl) return;
+    currentAudioEl.volume = videoEl.volume;
+    currentAudioEl.muted = videoEl.muted;
+  };
+
+  /** Sets the video and (optional) audio sources. */
+  const applySources = (videoSrc, audioSrc) => {
+    if (audioSrc) {
+      if (!currentAudioEl) {
+        currentAudioEl = audioEl || document.createElement("audio");
+        currentAudioEl.id = "yt-audio";
+        videoEl.parentElement && videoEl.parentElement.appendChild(currentAudioEl);
+        // A failed audio track also switches the pair to the proxy.
+        currentAudioEl.addEventListener("error", onAudioError);
+      }
+      currentAudioEl.src = audioSrc;
+      currentAudioEl.preload = "auto";
+      currentAudioEl.playbackRate = videoEl.playbackRate || 1;
+      syncVolume();
+    } else if (currentAudioEl) {
+      currentAudioEl.pause();
+      currentAudioEl.removeAttribute("src");
+    }
+    videoEl.src = videoSrc;
+    videoEl.load();
+  };
+
   const onVideoError = async () => {
-    if (stopped) return;
-    // Ask the proxy whether the stream expired: a 410 with {"yt_error":"stream_expired"}.
-    const src = videoEl.currentSrc || videoEl.src;
-    if (src) {
-      try {
-        const resp = await fetch(src, { method: "GET", headers: { Range: "bytes=0-0" } });
-        if (resp.status === 410) {
-          const body = await resp.text();
-          if (proxyErrorMarker(body) === "stream_expired") {
-            setStatus("Stream expired, reloading…");
-            opts.onExpired && opts.onExpired();
+    if (stopped || busy) return;
+    busy = true;
+    try {
+      const stream = currentStream;
+      // 1. Direct googlevideo URL failed: try the loopback proxy, which sends
+      //    the client's User-Agent and Referer with the request.
+      if (mode === "direct" && stream && stream.url) {
+        mode = "proxy";
+        setStatus("Trying the media proxy…");
+        try {
+          const pr = await api.streamProxy(stream);
+          const vUrl = streamVideoUrl(pr, stream);
+          const aUrl = streamAudioUrl(pr, stream);
+          const hadSrc = videoEl.currentSrc || videoEl.src;
+          if (vUrl && vUrl !== hadSrc) {
+            if (aUrl && currentAudioEl) {
+              currentAudioEl.src = aUrl;
+              currentAudioEl.load();
+            }
+            videoEl.src = vUrl;
+            videoEl.load();
+            setStatus("");
             return;
           }
+        } catch { /* fall through to the report below */ }
+      }
+      // 2. Through the proxy: a 410 with {"yt_error":"stream_expired"} means
+      //    the signed URL died and the page must be re-resolved.
+      if (mode === "proxy") {
+        const src = videoEl.currentSrc || videoEl.src;
+        if (src) {
+          try {
+            const resp = await fetch(src, { method: "GET", headers: { Range: "bytes=0-0" } });
+            if (resp.status === 410) {
+              const body = await resp.text();
+              if (proxyErrorMarker(body) === "stream_expired") {
+                setStatus("Stream expired, reloading…");
+                opts.onExpired && opts.onExpired();
+                return;
+              }
+            }
+          } catch { /* network: report the video error below */ }
         }
-      } catch { /* network: report generic */ }
+      }
+      const detail = `${mode} stream failed (${formatVideoError(videoEl.error)})`;
+      setStatus("Could not play this video — " + detail);
+      opts.onError && opts.onError(new Error(detail));
+    } finally {
+      busy = false;
     }
-    setStatus("Could not play this video.");
-    opts.onError && opts.onError(new Error("video element error"));
+  };
+  /** The audio track of a dash_pair failed: switch the pair to the proxy. */
+  const onAudioError = () => {
+    if (stopped || busy || mode !== "direct") return;
+    onVideoError();
   };
   videoEl.addEventListener("play", onPlay);
   videoEl.addEventListener("pause", onPause);
+  videoEl.addEventListener("ended", onEnded);
   videoEl.addEventListener("seeked", onSeeked);
   videoEl.addEventListener("ratechange", onRate);
+  videoEl.addEventListener("volumechange", syncVolume);
   videoEl.addEventListener("error", onVideoError);
   videoEl.addEventListener("timeupdate", syncAudio);
 
@@ -159,40 +248,29 @@ export async function attachPlayer(videoEl, audioEl, streams, opts) {
     }
     currentStream = stream;
     destroyHls();
-    setStatus("Loading stream…");
-    let proxyResult;
-    try {
-      proxyResult = await api.streamProxy(stream);
-    } catch (e) {
-      setStatus("Could not start the media proxy.");
-      opts.onError && opts.onError(e);
-      return;
-    }
-    if (stopped) return;
-    const vUrl = streamVideoUrl(proxyResult, stream);
-    const aUrl = streamAudioUrl(proxyResult, stream);
-    // Audio element for dash_pair.
-    if (aUrl) {
-      if (!currentAudioEl) {
-        currentAudioEl = audioEl || document.createElement("audio");
-        currentAudioEl.id = "yt-audio";
-        videoEl.parentElement && videoEl.parentElement.appendChild(currentAudioEl);
-      }
-      currentAudioEl.src = aUrl;
-      currentAudioEl.preload = "auto";
-      currentAudioEl.playbackRate = videoEl.playbackRate || 1;
-    } else if (currentAudioEl) {
-      currentAudioEl.pause();
-      currentAudioEl.removeAttribute("src");
-    }
+    busy = false;
     if (stream.kind === "hls") {
+      // HLS needs the loopback proxy: hls.js fetches the playlists and the
+      // proxy rewrites every URI in the master playlist to go through /media.
+      mode = "hls";
+      setStatus("Loading stream…");
+      let proxyResult;
+      try {
+        proxyResult = await api.streamProxy(stream);
+      } catch (e) {
+        setStatus("Could not start the media proxy.");
+        opts.onError && opts.onError(e);
+        return;
+      }
+      if (stopped) return;
+      const vUrl = streamVideoUrl(proxyResult, stream);
       if (typeof window !== "undefined" && window.Hls && window.Hls.isSupported && window.Hls.isSupported()) {
         hls = new window.Hls({ enableWorker: true });
         hls.loadSource(vUrl);
         hls.attachMedia(videoEl);
         hls.on(window.Hls.Events.ERROR, (_evt, data) => {
           if (data && data.fatal) {
-            if (data.response && data.response.code === 410) {
+            if (data.response && data.response.code === 410 || data.response && data.response.code === 403) {
               setStatus("Stream expired, reloading…");
               opts.onExpired && opts.onExpired();
             } else {
@@ -204,10 +282,13 @@ export async function attachPlayer(videoEl, audioEl, streams, opts) {
       } else {
         videoEl.src = vUrl;
       }
-    } else {
-      videoEl.src = vUrl;
-      videoEl.load();
+      setStatus("");
+      return;
     }
+    // dash_pair / progressive: the direct googlevideo URLs first.
+    mode = "direct";
+    const aUrl = stream.kind === "dash_pair" && stream.audioUrl ? stream.audioUrl : null;
+    applySources(stream.url, aUrl);
     setStatus("");
   }
 
@@ -228,11 +309,14 @@ export async function attachPlayer(videoEl, audioEl, streams, opts) {
       destroyHls();
       videoEl.removeEventListener("play", onPlay);
       videoEl.removeEventListener("pause", onPause);
+      videoEl.removeEventListener("ended", onEnded);
       videoEl.removeEventListener("seeked", onSeeked);
       videoEl.removeEventListener("ratechange", onRate);
+      videoEl.removeEventListener("volumechange", syncVolume);
       videoEl.removeEventListener("error", onVideoError);
       videoEl.removeEventListener("timeupdate", syncAudio);
       videoEl.removeEventListener("timeupdate", onTimeUpdate);
+      if (currentAudioEl) currentAudioEl.removeEventListener("error", onAudioError);
       try { videoEl.pause(); } catch { /* ignore */ }
       if (currentAudioEl) { try { currentAudioEl.pause(); } catch { /* ignore */ } }
       try { videoEl.removeAttribute("src"); videoEl.load(); } catch { /* ignore */ }
@@ -241,5 +325,6 @@ export async function attachPlayer(videoEl, audioEl, streams, opts) {
     getTime() { return videoEl.currentTime || 0; },
     get duration() { return videoEl.duration || 0; },
     get stream() { return currentStream; },
+    get mode() { return mode; },
   };
 }

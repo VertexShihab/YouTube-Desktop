@@ -130,7 +130,7 @@ export async function mountWatch(root, videoId, deps = {}) {
 
   const details = watch.details || {};
   deps.onTitle && deps.onTitle(details);
-  const streams = Array.isArray(watch.streams) ? watch.streams : [];
+  let streams = Array.isArray(watch.streams) ? watch.streams : [];
   const qOpts = qualityOptions(streams);
 
   root.innerHTML =
@@ -191,6 +191,7 @@ export async function mountWatch(root, videoId, deps = {}) {
         try {
           const fresh = await api.watch(videoId, state.maxHeight, state.sponsorBlock);
           watch.streams = fresh.streams;
+          streams = Array.isArray(fresh.streams) ? fresh.streams : [];
           watch.sponsorSegments = fresh.sponsorSegments;
           await startPlayer(state.maxHeight);
           videoEl.addEventListener("loadedmetadata", () => { videoEl.currentTime = at; }, { once: true });

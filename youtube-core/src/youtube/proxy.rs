@@ -174,7 +174,7 @@ async fn read_request(sock: &mut TcpStream) -> Option<Request> {
     Some(Request { method, path, headers })
 }
 
-const CORS: &str = "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: *\r\nAccess-Control-Allow-Methods: GET, HEAD, OPTIONS\r\nAccess-Control-Expose-Headers: *\r\n";
+const CORS: &str = "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: *\r\nAccess-Control-Allow-Methods: GET, HEAD, OPTIONS\r\nAccess-Control-Expose-Headers: *\r\nAccess-Control-Allow-Private-Network: true\r\n";
 
 fn reason(status: u16) -> &'static str {
     match status {
@@ -246,9 +246,11 @@ fn escape(s: &str) -> String {
 }
 
 fn http_client() -> reqwest::Client {
+    // No total timeout: a 2-hour video streams for longer than any fixed
+    // limit. Only the connect and the gap between two reads are bounded.
     reqwest::Client::builder()
-        .timeout(Duration::from_secs(120))
         .connect_timeout(Duration::from_secs(15))
+        .read_timeout(Duration::from_secs(60))
         .build()
         .unwrap_or_else(|_| reqwest::Client::new())
 }
