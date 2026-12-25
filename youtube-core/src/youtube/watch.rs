@@ -1,0 +1,297 @@
+//! The watch page: metadata, related videos, comments entry, subtitles,
+//! streams and SponsorBlock segments for one video.
+//!
+//! The `/next` call is made as `WEB` (the classic renderer shape: probe
+//! 2026-12-25), with the session when signed in. Streams come from
+//! [`crate::youtube::player::resolve_stream`]. Related videos are `compactVideoRenderer` or
+//! the newer `lockupViewModel` items in `twoColumnWatchNextResults.secondaryResults`.
+
+use serde_json::{json, Value};
+
+use crate::youtube::clients::WEB;
+use crate::youtube::error::YtError;
+use crate::youtube::innertube::{is_login_required, playability_reason, InnertubeClient};
+use crate::youtube::jsc::Solver;
+use crate::youtube::models::{Comment, Video, VideoDetails, WatchPage};
+use crate::youtube::parse;
+use crate::youtube::player::{resolve_stream, DEFAULT_MAX_HEIGHT};
+use crate::youtube::sanitize::strip_ads;
+use crate::youtube::session::Session;
+use crate::youtube::sponsorblock;
+
+/// Parses video details from a `/next` (watch) response.
+pub fn parse_watch_details(resp: &Value, video_id: &str) -> VideoDetails {
+    let mut details = VideoDetails { id: video_id.to_owned(), ..Default::default() };
+    let contents = resp
+        .pointer("/contents/twoColumnWatchNextResults/results/results/contents")
+        .or_else(|| resp.pointer("/contents/singleColumnWatchNextResults/results/results/contents"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    for item in &contents {
+        if let Some(p) = item.get("videoPrimaryInfoRenderer") {
+            details.title = parse::runs_text(&p["title"]);
+            let view = parse::runs_text(&p["viewCount"]["videoViewCountRenderer"]["viewCount"]);
+            if let Some(n) = parse::parse_count(&view) {
+                details.view_count = n;
+            }
+            let date = parse::runs_text(&p["dateText"]);
+            if !date.is_empty() {
+                details.published_time = date;
+            }
+        }
+        if let Some(s) = item.get("videoSecondaryInfoRenderer") {
+            let owner = &s["owner"]["videoOwnerRenderer"];
+            details.channel_id = owner
+                .pointer("/title/runs/0/navigationEndpoint/browseEndpoint/browseId")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            details.channel_name = parse::runs_text(&owner["title"]);
+            details.channel_thumbnails = parse::thumbnails_of(owner);
+            details.subscriber_count = parse::runs_text(&owner["subscriberCountText"]);
+            let desc = parse::runs_text(&s["attributedDescription"]);
+            details.description = if desc.is_empty() { parse::runs_text(&s["description"]) } else { desc };
+        }
+    }
+    details
+}
+
+/// Parses related videos from a `/next` response, walking into
+/// `secondaryResults.results[]` (and any nested results list).
+pub fn parse_related(resp: &Value) -> Vec<Video> {
+    let mut out: Vec<Video> = Vec::new();
+    let mut found_list = false;
+    let primary = resp
+        .pointer("/contents/twoColumnWatchNextResults/results/results/contents")
+        .or_else(|| resp.pointer("/contents/singleColumnWatchNextResults/results/results/contents"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    // Some responses put a `secondaryResults` item in the primary list (watch_next_results).
+    for item in &primary {
+        if let Some(sec) = item.get("secondaryResults").and_then(|s| s.get("secondaryResults")).and_then(|s| s.get("results")).and_then(Value::as_array) {
+            found_list = true;
+            collect_related(sec, &mut out);
+        }
+    }
+    if !found_list {
+        if let Some(list) = resp.pointer("/contents/twoColumnWatchNextResults/secondaryResults/secondaryResults/results").and_then(Value::as_array) {
+            collect_related(list, &mut out);
+        }
+    }
+    out
+}
+
+fn collect_related(items: &[Value], out: &mut Vec<Video>) {
+    for item in items {
+        if let Some(v) = parse::parse_video_item(item) {
+            out.push(v);
+            continue;
+        }
+        if let Some(shelf) = item.get("reelShelfRenderer") {
+            for ri in shelf.get("items").and_then(Value::as_array).into_iter().flatten() {
+                if let Some(v) = parse::parse_video_item(ri) {
+                    out.push(v);
+                }
+            }
+        }
+    }
+}
+
+/// Parses the comments continuation token from a watch response (engagement panel).
+pub fn parse_comments_token(resp: &Value) -> Option<String> {
+    crate::youtube::comments::comments_continuation(resp)
+}
+
+/// Loads the `/next` watch response as WEB, ad-stripped.
+pub async fn fetch_next(client: &InnertubeClient, video_id: &str, session: Option<&Session>) -> Result<Value, YtError> {
+    let mut resp = client.call(&WEB, "next", json!({"videoId": video_id}), session).await?;
+    strip_ads(&mut resp);
+    Ok(resp)
+}
+
+/// Everything the watch page needs.
+///
+/// `max_height` is the highest video quality to offer (see [`DEFAULT_MAX_HEIGHT`]).
+/// When `sponsorblock` is true, SponsorBlock segments are fetched (errors ignored).
+pub async fn watch(client: &InnertubeClient, http: &reqwest::Client, solver: &Solver, video_id: &str, session: Option<&Session>, max_height: u32, sponsorblock: bool) -> Result<WatchPage, YtError> {
+    let height = if max_height == 0 { DEFAULT_MAX_HEIGHT } else { max_height };
+    // Streams first: a sign-in-required or unplayable answer is the useful error.
+    let info = resolve_stream(client, http, solver, video_id, session, height).await?;
+    let next = fetch_next(client, video_id, session).await?;
+
+    if is_login_required(&next) {
+        return Err(YtError::SignInRequired(playability_reason(&next).unwrap_or_else(|| "Sign in required".into())));
+    }
+
+    let mut details = parse_watch_details(&next, video_id);
+    // Fill missing fields from the player details.
+    if let Some(pd) = info.details {
+        if details.title.is_empty() {
+            details.title = pd.title;
+        }
+        if details.description.is_empty() {
+            details.description = pd.description;
+        }
+        if details.channel_id.is_empty() {
+            details.channel_id = pd.channel_id;
+        }
+        if details.channel_name.is_empty() {
+            details.channel_name = pd.channel_name;
+        }
+        if details.thumbnails.is_empty() {
+            details.thumbnails = pd.thumbnails;
+        }
+        if details.duration_secs == 0 {
+            details.duration_secs = pd.duration_secs;
+        }
+        if details.view_count == 0 {
+            details.view_count = pd.view_count;
+        }
+        if details.published_time.is_empty() {
+            details.published_time = pd.published_time;
+        }
+    }
+
+    let related = parse_related(&next);
+    let comments_continuation = parse_comments_token(&next);
+    let comments_title = "Comments".to_owned();
+    let sponsor_segments = if sponsorblock {
+        sponsorblock::segments(http, video_id).await.unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    let mut streams = info.streams;
+    // Keep only streams we can hand to the proxy; sort dash_pair by height, HLS last.
+    streams.sort_by_key(|s| (s.kind == "hls", std::cmp::Reverse(s.height)));
+
+    Ok(WatchPage { details, related, comments_continuation, comments_title, subtitles: info.subtitles, streams, sponsor_segments })
+}
+
+/// A comment list placeholder for the watch page's comments panel, shaped so the
+/// renderer can load the first page with `yt_comments(commentsContinuation)`.
+pub fn empty_comments_page() -> crate::youtube::models::CommentsPage {
+    crate::youtube::models::CommentsPage::default()
+}
+
+/// Extracts the first comment from a parsed page (test helper).
+#[allow(dead_code)]
+fn first_comment(page: &crate::youtube::models::CommentsPage) -> Option<&Comment> {
+    page.comments.first()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn web_watch_fixture() -> Value {
+        json!({
+            "contents": {"twoColumnWatchNextResults": {
+                "results": {"results": {"contents": [
+                    {"videoPrimaryInfoRenderer": {
+                        "title": {"runs": [{"text": "Rick Astley - Never Gonna Give You Up"}]},
+                        "viewCount": {"videoViewCountRenderer": {"viewCount": {"simpleText": "1,849,770,595 views"}}},
+                        "dateText": {"simpleText": "Oct 24, 2009"}
+                    }},
+                    {"videoSecondaryInfoRenderer": {
+                        "owner": {"videoOwnerRenderer": {
+                            "title": {"runs": [{"text": "Rick Astley", "navigationEndpoint": {"browseEndpoint": {"browseId": "UCuAXFkgsw1L7xaCfnd5JJOw"}}}]},
+                            "subscriberCountText": {"simpleText": "4.57M subscribers"},
+                            "thumbnail": {"thumbnails": [{"url": "https://yt3/avatar.jpg", "width": 88, "height": 88}]}
+                        }},
+                        "attributedDescription": {"content": "The official video for Rick Astley."}
+                    }},
+                    {"itemSectionRenderer": {"contents": []}}
+                ]}},
+                "secondaryResults": {"secondaryResults": {"results": [
+                    {"compactVideoRenderer": {"videoId": "rel1", "title": {"simpleText": "Related 1"}, "shortBylineText": {"runs": [{"text": "Ch1"}]}, "lengthText": {"simpleText": "1:22:05"}, "thumbnail": {"thumbnails": [{"url": "https://i/rel1.jpg", "width": 1, "height": 1}]}}},
+                    {"compactVideoRenderer": {"videoId": "rel2", "title": {"simpleText": "Related 2"}, "thumbnail": {"thumbnails": []}}},
+                    {"continuationItemRenderer": {"continuationEndpoint": {"continuationCommand": {"token": "RELATED_MORE"}}}}
+                ]}}
+            }},
+            "engagementPanels": [
+                {"engagementPanelSectionListRenderer": {"panelIdentifier": "engagement-panel-searchable-transcript"}},
+                {"engagementPanelSectionListRenderer": {"panelIdentifier": "engagement-panel-comments-section", "content": {"sectionListRenderer": {"contents": [{"itemSectionRenderer": {"contents": [{"continuationItemRenderer": {"continuationEndpoint": {"continuationCommand": {"token": "TOKEN123"}}}}]}}]}}}}
+            ]
+        })
+    }
+
+    #[test]
+    fn parses_watch_details_from_web_shape() {
+        let d = parse_watch_details(&web_watch_fixture(), "dQw4w9WgXcQ");
+        assert_eq!(d.id, "dQw4w9WgXcQ");
+        assert_eq!(d.title, "Rick Astley - Never Gonna Give You Up");
+        assert_eq!(d.channel_id, "UCuAXFkgsw1L7xaCfnd5JJOw");
+        assert_eq!(d.channel_name, "Rick Astley");
+        assert_eq!(d.subscriber_count, "4.57M subscribers");
+        assert_eq!(d.view_count, 1_849_770_595);
+        assert_eq!(d.published_time, "Oct 24, 2009");
+        assert_eq!(d.description, "The official video for Rick Astley.");
+        assert_eq!(d.channel_thumbnails[0].url, "https://yt3/avatar.jpg");
+    }
+
+    #[test]
+    fn parses_related_videos_in_order() {
+        let rel = parse_related(&web_watch_fixture());
+        assert_eq!(rel.len(), 2);
+        assert_eq!(rel[0].id, "rel1");
+        assert_eq!(rel[0].title, "Related 1");
+        assert_eq!(rel[0].duration_secs, 4925);
+        assert_eq!(rel[1].id, "rel2");
+    }
+
+    #[test]
+    fn parses_related_lockups() {
+        let resp = json!({"contents": {"twoColumnWatchNextResults": {"secondaryResults": {"secondaryResults": {"results": [
+            {"lockupViewModel": {"contentId": "lk1", "contentType": "LOCKUP_CONTENT_TYPE_VIDEO", "metadata": {"lockupMetadataViewModel": {"title": {"content": "Lockup Video"}, "metadata": {"contentMetadataViewModel": {"metadataRows": [{"metadataParts": [{"text": {"content": "Chan"}}]}, {"metadataParts": [{"text": {"content": "23M"}}, {"text": {"content": "3d ago"}}]}]}}}}}},
+            {"lockupViewModel": {"contentId": "PL1", "contentType": "LOCKUP_CONTENT_TYPE_PLAYLIST", "metadata": {"lockupMetadataViewModel": {"title": {"content": "Playlist"}}}}}
+        ]}}}}});
+        let rel = parse_related(&resp);
+        assert_eq!(rel.len(), 1);
+        assert_eq!(rel[0].id, "lk1");
+        assert_eq!(rel[0].title, "Lockup Video");
+    }
+
+    #[test]
+    fn parses_comments_token() {
+        assert_eq!(parse_comments_token(&web_watch_fixture()).as_deref(), Some("TOKEN123"));
+        assert_eq!(parse_comments_token(&json!({})), None);
+    }
+
+    #[test]
+    fn android_element_shape_does_not_panic() {
+        let resp = json!({"contents": {"singleColumnWatchNextResults": {"results": {"results": {"contents": [
+            {"elementRenderer": {"newElement": {"type": {"componentType": {"model": {"videoMetadataModel": {"title": {"content": "New Shape Title"}}}}}}}}
+        ]}}}}});
+        let d = parse_watch_details(&resp, "x");
+        assert_eq!(d.id, "x");
+        assert!(d.title.is_empty());
+        assert!(parse_related(&resp).is_empty());
+    }
+
+    #[tokio::test]
+    async fn watch_returns_sign_in_required_when_player_refuses() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let body = r#"{"playabilityStatus":{"status":"LOGIN_REQUIRED","reason":"Sign in to confirm you're not a bot"}}"#;
+        let reply = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { return };
+                let mut buf = vec![0u8; 65536];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock.write_all(reply.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        let http = reqwest::Client::builder().timeout(std::time::Duration::from_secs(5)).build().unwrap();
+        let client = InnertubeClient::with_origin(http.clone(), &format!("http://{addr}"));
+        let solver = Solver::new(&std::env::temp_dir().join(format!("ytcore-watch-test-{}", std::process::id())));
+        let err = watch(&client, &http, &solver, "abc", None, 1080, false).await.unwrap_err();
+        assert!(matches!(err, YtError::SignInRequired(_)));
+    }
+}

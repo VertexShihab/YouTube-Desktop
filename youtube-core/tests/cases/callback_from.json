@@ -1,0 +1,107 @@
+[
+  {
+    "name": "app-code",
+    "url": "youtube-app://auth?code=abc123",
+    "expected": {
+      "code": "abc123"
+    }
+  },
+  {
+    "name": "app-error",
+    "url": "youtube-app://auth?error=access_denied",
+    "expected": {
+      "error": "access_denied"
+    }
+  },
+  {
+    "name": "app-no-params",
+    "url": "youtube-app://auth",
+    "expected": {
+      "error": "cancelled"
+    }
+  },
+  {
+    "name": "app-empty-code",
+    "url": "youtube-app://auth?code=",
+    "expected": {
+      "error": "cancelled"
+    }
+  },
+  {
+    "name": "app-code-beats-error",
+    "url": "youtube-app://auth?code=a&error=b",
+    "expected": {
+      "code": "a"
+    }
+  },
+  {
+    "name": "web-net-code",
+    "url": "https://youtube.net/app/auth/return?code=xyz",
+    "expected": {
+      "code": "xyz"
+    }
+  },
+  {
+    "name": "web-buzz-error",
+    "url": "https://youtube.buzz/app/auth/return?error=foo",
+    "expected": {
+      "error": "foo"
+    }
+  },
+  {
+    "name": "web-top-no-params",
+    "url": "https://youtube.top/app/auth/return",
+    "expected": {
+      "error": "cancelled"
+    }
+  },
+  {
+    "name": "web-cfd-empty-code",
+    "url": "https://youtube.cfd/app/auth/return?code=",
+    "expected": {
+      "error": "cancelled"
+    }
+  },
+  {
+    "name": "wrong-host",
+    "url": "https://evil.com/app/auth/return?code=x",
+    "expected": null
+  },
+  {
+    "name": "wrong-path",
+    "url": "https://youtube.net/other?code=x",
+    "expected": null
+  },
+  {
+    "name": "wrong-app-host",
+    "url": "youtube-app://other?code=x",
+    "expected": null
+  },
+  {
+    "name": "not-a-url",
+    "url": "not a url",
+    "expected": null
+  },
+  {
+    "name": "empty-string",
+    "url": "",
+    "expected": null
+  },
+  {
+    "name": "http-mirror-not-https-path",
+    "url": "http://youtube.net/app/auth/return?code=x",
+    "expected": {
+      "code": "x"
+    }
+  },
+  {
+    "name": "subdomain-not-mirror",
+    "url": "https://www.youtube.net/app/auth/return?code=x",
+    "expected": null
+  },
+  {
+    "name": "trailing-slash-path",
+    "url": "https://youtube.net/app/auth/return/?code=x",
+    "expected": null
+  }
+]

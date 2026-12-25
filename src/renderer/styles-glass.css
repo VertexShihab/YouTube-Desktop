@@ -1,0 +1,1407 @@
+/* ==========================================================================
+   YouTube — ytm-rs theme layer (styles-glass.css), loaded after styles.css.
+   Round 41 (2026-12-11): rebuilt from ytm-rs code — see
+   THEME_ANALYSIS_YTMRS_R41.md. The blurred poster is the page, the accent
+   is extracted from the poster, chrome is white/black alpha over it,
+   surfaces are never tint-mixed. Player and detail hero pin their own
+   dark variables (styles.css) so video/key art are never washed out.
+   ========================================================================== */
+
+/* Round 41 (2026-12-11): the proper ytm-rs theme, from its code
+   (THEME_ANALYSIS_YTMRS_R41.md). Surfaces are NEVER tint-mixed — colour
+   comes from the blurred poster backdrop below and the cover-derived
+   accent (accent.js). The round 4/6 tint mixes and #app radial wash
+   are gone; --bg/--card/--raised stay at their fixed tokens. */
+[data-theme="dark"] #app { background: transparent; }
+[data-theme="dark"] #view { background: transparent; }
+
+/* The backdrop: ytm-rs Kawarp page params — blurred poster, saturation
+   x1.35, scale 1.12, dim 0.5 (bright posters dim further via --bg-dim,
+   accent.js readable_dim), 1.4s ease-in-out crossfade, shade gradient
+   black 0.12 -> 0.55 and the shader vignette (corners ~15% darker).
+   The slow drift approximates Kawarp's domain warp in CSS transform
+   only (no layout/paint cost beyond the compositor); it pauses under
+   prefers-reduced-motion. Idle (no poster) the base is ytm-rs's idle()
+   plum/indigo gradient through the same dim+shade. */
+#bg-art {
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  overflow: hidden;
+  pointer-events: none;
+  /* idle() corners pre-dimmed x0.5 (the layers carry their own filter;
+     a container filter would double-dim them). */
+  background: linear-gradient(105deg, #14091a 0%, #370916 55%, #140e35 130%);
+}
+#bg-art .bg-layer {
+  position: absolute;
+  inset: -6%;
+  background-size: cover;
+  background-position: center 30%;
+  filter: blur(90px) saturate(1.35) brightness(var(--bg-dim, 0.5));
+  transform: scale(1.12);
+  opacity: 0;
+  transition: opacity 1.4s cubic-bezier(0.42, 0, 0.58, 1);
+  animation: bg-drift 90s ease-in-out infinite alternate;
+}
+#bg-art .bg-layer.on { opacity: 1; }
+@keyframes bg-drift {
+  from { transform: scale(1.12) translate(0, 0) rotate(0deg); }
+  to { transform: scale(1.18) translate(-1.5%, 1%) rotate(0.6deg); }
+}
+@media (prefers-reduced-motion: reduce) {
+  #bg-art .bg-layer { animation: none; }
+}
+#bg-scrim {
+  position: absolute;
+  inset: 0;
+  background:
+    radial-gradient(120% 120% at 50% 50%, transparent 55%, rgba(0, 0, 0, 0.15) 100%),
+    linear-gradient(180deg, rgba(0, 0, 0, 0.12), rgba(0, 0, 0, 0.55));
+}
+/* Light: art at full strength, saturation x1.35, under the white wash
+   212/255 (ytm-rs light pages). No shade/vignette. */
+[data-theme="light"] #app { background: transparent; }
+[data-theme="light"] #bg-art { background: #f6f4f8; }
+[data-theme="light"] #bg-art .bg-layer { filter: blur(90px) saturate(1.35) brightness(1); }
+[data-theme="light"] #bg-scrim { background: rgb(255 255 255 / .831); }
+
+:root {
+  --sidebar-w: 68px;
+  --topbar-h: 56px;
+  /* Dark-mode tint, set at runtime by accent.js. The fallback is the
+     static base #0c0a0e (round 4) — with no poster open the wash is
+     invisible and the page is just the static near-black gradient. */
+  --tint: #0c0a0e;
+  --tint-rgb: 12 10 14;
+}
+
+/* ------------------------------ app shell ------------------------------ */
+
+#app {
+  display: flex;
+  height: 100vh;
+  width: 100vw;
+  overflow: hidden;
+  position: relative;
+  z-index: 1;
+  background: var(--bg);
+}
+
+#main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+}
+
+/* The original stylesheet sized #view against a 59px top bar. In the new
+   shell the column does the sizing instead. */
+#view {
+  height: auto !important;
+  flex: 1;
+  min-height: 0;
+}
+
+/* ------------------------------ glass sidebar ------------------------------ */
+
+#sidebar {
+  width: var(--sidebar-w);
+  flex: 0 0 auto;
+  height: 100vh;
+  display: flex;
+  flex-direction: column;
+  z-index: 40;
+  /* ytm-rs SidebarStyle::Glass = panel(0.28): black 28% over the art
+     in dark, white 28% in light. No blur, no border, no radius. */
+  background: var(--glass-fill);
+  transition: width var(--slow) var(--ease), background var(--slow) var(--ease);
+  overflow: hidden;
+}
+
+/* Round 41 supersedes the 2026-12-03 rail picks (Glass Pill / Dark
+   Plum) at the user's word for the proper ytm-rs theme: panel(0.28). */
+[data-theme="light"] #sidebar { --glass-fill: rgba(255, 255, 255, 0.28); }
+[data-theme="dark"] #sidebar { --glass-fill: rgba(0, 0, 0, 0.28); }
+
+/* Brand row: logo (~30px) + YouTube wordmark when expanded, logo only
+   centred in the 68px rail when collapsed (round 43 block below).
+   Clicking it goes home (app.js, >5px drag guard). The row is still a
+   drag region (the frameless window's handle on the left side). */
+.side-brand {
+  display: grid;
+  place-items: center;
+  height: var(--topbar-h);
+  flex: 0 0 auto;
+  cursor: pointer;
+  -webkit-app-region: drag;
+}
+.side-brand .mark { width: 30px; height: 30px; object-fit: contain; }
+[data-theme="light"] .side-brand .mark,
+[data-theme="light"] .stg-about-mark { content: url("logo-light.png"); }
+/* A2 Poster logo (user pick, 2026-12-23): the in-app mark follows the
+   theme — dark tile on dark, light tile on light. The player top bar
+   keeps the dark tile (player chrome pins dark) and the Windows app
+   icon is the dark tile, which reads on both taskbar themes. */
+/* Dark Plum rail: the logo carries a subtle red glow, as in the mockup. */
+
+
+/* Sidebar nav base = the collapsed 68px rail: one 44px pill per item,
+   centred, title attribute as tooltip (app.js paints the icons). The
+   round 43 block below widens it to labelled rows when expanded. */
+#sidebar #nav {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  padding: 16px 0;
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  position: static;
+  transform: none;
+  align-self: auto;
+}
+#sidebar #nav a {
+  position: static;
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 42px;
+  flex: 0 0 auto;
+  /* ytm-rs nav pill radius: (18 x 0.6) = 10.8. */
+  border-radius: 11px;
+  text-decoration: none;
+  color: var(--muted);
+  transition: background var(--fast) var(--ease), color var(--fast) var(--ease);
+}
+#sidebar #nav a::after { display: none; }
+#sidebar #nav a:hover { color: var(--text); background: rgba(255, 255, 255, 0.05); }
+[data-theme="light"] #sidebar #nav a:hover { background: rgba(0, 0, 0, 0.05); }
+/* ytm-rs NavStyle::Pill: selected = white 0.10 (black 0.10 in light),
+   icon dim -> text. No accent fill, no shadow. */
+#sidebar #nav a.active {
+  color: var(--text);
+  background: rgba(255, 255, 255, 0.10);
+}
+[data-theme="light"] #sidebar #nav a.active { background: rgba(0, 0, 0, 0.10); }
+[data-theme="dark"] #sidebar #nav a { color: #b2acba; }
+[data-theme="dark"] #sidebar #nav a:hover,
+[data-theme="dark"] #sidebar #nav a.active { color: #f2f0f5; }
+[data-theme="dark"] .side-settings { color: #b2acba; }
+.nav-ico {
+  width: 19px;
+  height: 19px;
+  flex: 0 0 auto;
+  display: grid;
+  place-items: center;
+}
+.nav-ico svg { width: 19px; height: 19px; }
+
+.side-foot {
+  flex: 0 0 auto;
+  display: grid;
+  place-items: center;
+  padding: 12px 0 16px;
+  position: relative;
+}
+.side-settings {
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 42px;
+  padding: 0;
+  border: 0;
+  border-radius: 11px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  transition: background var(--fast) var(--ease), color var(--fast) var(--ease);
+}
+.side-settings:hover { color: var(--text); background: rgba(255, 255, 255, 0.05); }
+[data-theme="light"] .side-settings:hover { background: rgba(0, 0, 0, 0.05); }
+
+/* Round 43: sidebar collapse/expand, ported from MovieLinkBD
+   (app2 styles-mlbd.css) at the user's word — expanded 208px with
+   logo + YouTube wordmark + nav labels + Collapse/Settings rows,
+   collapsed back to the exact 68px icon rail above (logo mark only,
+   title-attr tooltips). Adaptations from the source: the state class
+   sits on <html> (html.sidebar-collapsed) so theme.js can restore it
+   before first paint, the brand row keeps YouTube's topbar height,
+   and the width morph is 240ms (source: 280ms). The R41 glass panel
+   and white-alpha nav pill above are untouched in both states.
+   Narrow windows do not auto-collapse or overlay (same as source):
+   the sidebar stays in flow and content takes the remaining width. */
+#sidebar {
+  width: 208px;
+  min-width: 208px;
+  padding: 0 12px;
+  transition: width 240ms cubic-bezier(.2,.8,.2,1), min-width 240ms cubic-bezier(.2,.8,.2,1), padding 240ms cubic-bezier(.2,.8,.2,1), background var(--slow) var(--ease);
+}
+.side-brand {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 10px;
+  padding: 0 8px;
+}
+.brand-word {
+  font-weight: 700;
+  font-size: 16px;
+  letter-spacing: -0.25px;
+  color: var(--text-strong);
+  white-space: nowrap;
+}
+#sidebar #nav {
+  align-items: stretch;
+  gap: 2px;
+}
+#sidebar #nav a {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 11px;
+  width: auto;
+  height: 42px;
+  padding: 0 11px;
+  font-size: 15px;
+}
+.nav-label {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  text-align: left;
+}
+/* My List new-episode badge: inline at the row's right edge when
+   expanded (the MovieLinkBD live/download badge slot), back to the
+   corner pill on the icon when collapsed (styles.css base rule). */
+#sidebar #nav a .nav-badge { position: static; margin-left: auto; }
+.side-foot {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.side-settings {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 11px;
+  width: 100%;
+  height: 42px;
+  padding: 0 11px;
+  font-size: 15px;
+  font-weight: 600;
+  text-align: left;
+}
+html.sidebar-collapsed #sidebar { width: 68px; min-width: 68px; padding: 0; }
+html.sidebar-collapsed .side-brand { justify-content: center; padding: 0; }
+html.sidebar-collapsed .brand-word,
+html.sidebar-collapsed .nav-label { display: none; }
+html.sidebar-collapsed #sidebar #nav { align-items: center; gap: 6px; }
+html.sidebar-collapsed #sidebar #nav a,
+html.sidebar-collapsed .side-settings { width: 44px; justify-content: center; padding: 0; }
+html.sidebar-collapsed .side-foot { align-items: center; }
+html.sidebar-collapsed #sidebar #nav a .nav-badge { position: absolute; top: 2px; right: 2px; margin: 0; }
+body.reduce-motion #sidebar { transition: none; }
+
+/* ------------------------------ glass top bar ------------------------------ */
+
+#topbar {
+  height: var(--topbar-h);
+  flex: 0 0 auto;
+  /* Round 18: the right padding reserves the notch's 142px plus a gap,
+     so the theme toggle (the last in-flow item) sits immediately left
+     of the notch and nothing ever slides under it. Round 19: the gap
+     is 12px, so the toggle's hover tile also clears the notch's 8px
+     concave flare (which reaches 8px left of the notch box at the top
+     edge) by 4px instead of sliding under it. */
+  padding: 0 154px 0 16px;
+  gap: 10px;
+  /* ytm-rs top row: no fill, no border, no blur — the backdrop shows
+     through; search and the notch carry their own fills. */
+  background: transparent;
+  /* Frameless window: the bar is the drag handle. Round 14: the real
+     cross-platform drag handle is data-tauri-drag-region="deep" on the
+     element (Tauri's injected drag script calls start_dragging, which works
+     on Linux too); -webkit-app-region below is the Chromium-only extra
+     that makes the same bar draggable in WebView2 on Windows. */
+  -webkit-app-region: drag;
+  transition: background var(--slow) var(--ease), box-shadow var(--slow) var(--ease);
+}
+#topbar.lifted { box-shadow: none; }
+
+/* Everything interactive in the bar opts out of dragging. */
+#topbar button, #topbar input, #topbar form, #topbar a { -webkit-app-region: no-drag; }
+
+/* The old centred-tab rule must not apply to the sidebar nav. */
+@media (min-width: 1240px) {
+  #sidebar #nav { position: static; transform: none; left: auto; }
+}
+
+.icon-btn {
+  width: 34px;
+  height: 34px;
+  flex: 0 0 auto;
+  display: grid;
+  place-items: center;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  transition: background var(--fast) var(--ease), color var(--fast) var(--ease), transform var(--fast) var(--ease);
+}
+.icon-btn:hover { background: rgba(255, 255, 255, 0.10); color: var(--text); }
+[data-theme="light"] .icon-btn:hover { background: rgba(0, 0, 0, 0.10); }
+.icon-btn:active { transform: scale(0.9); }
+.icon-btn:disabled { opacity: 0.35; cursor: default; }
+.icon-btn svg { width: 18px; height: 18px; }
+
+/* Round 19: the theme toggle rides the notch's axis, not the top bar's.
+   As a plain .icon-btn it was 34x34 centred in the 56px bar (centre
+   28px from the top, bottom edge 13px below the notch), which read as
+   oversized and dropped next to the 32px notch whose buttons centre
+   15px from the top. Now it is a 30x30 tile flush with the top edge —
+   centre exactly on the notch buttons' 15px line, bottom edge 2px
+   above the notch's — with a 16px glyph, so it sits in the same row
+   as the 22px avatar and the 30x24 window buttons without joining the
+   notch. Rest colour, hover/pressed fills and timing match the notch
+   buttons (--text-2, --ov-2 / --ov-3, 65ms ease-out); no press scale,
+   like them. The 12px gap to the notch box comes from #topbar's right
+   padding above. */
+#theme-btn {
+  width: 30px;
+  height: 30px;
+  align-self: flex-start;
+  border-radius: 8px;
+  color: var(--text-2);
+  transition: background 65ms ease-out, color 65ms ease-out;
+}
+#theme-btn:hover { background: var(--ov-2); color: var(--text); }
+#theme-btn:active { background: var(--ov-3); transform: none; }
+#theme-btn svg { width: 16px; height: 16px; }
+
+.nav-arrows { display: flex; gap: 2px; align-items: center; }
+
+
+/* ------------------------------ window controls ------------------------------
+   Round 18: the ytm-rs notch, copied at its measured geometry
+   (titlebar.rs: NOTCH_H 32, NOTCH_BUTTON 30x24, NOTCH_TOP 3, GAP 2,
+   PAD_EDGE 3, PAD_IN 8, SEP 7, FLARE 8, CURVE 14). The cluster hangs
+   from the window's top-right corner, flush with the top and right
+   edges — NOT centred in the 56px top bar; its buttons centre 15px
+   from the window top, above the bar's own centre line, exactly like
+   ytm-rs. Width is the sum of its parts: 8 pad + 30 avatar + 7 sep
+   zone + 94 window buttons (3x30 + 2x2 gaps) + 3 edge pad = 142px.
+   Fill is ytm-rs's notch_fill in dark (black 42%); in light it departs
+   from ytm-rs's white 55% (round 20, below). No border either way.
+   Bottom-left corner radius 14px; the top-left meets the
+   window's top edge with an 8px concave flare (the ::before below);
+   top-right and bottom-right are square against the window corner.
+   The theme toggle has no ytm-rs equivalent in the notch, so it stays
+   outside, immediately to the notch's left (the top bar's right
+   padding reserves the notch's width for it). The player's own slim
+   title bar keeps the base .win-btn rules further down — everything
+   notch-specific is scoped to .top-right-cluster. */
+
+.top-right-cluster {
+  --notch-fill: rgba(0, 0, 0, 0.42);
+  position: absolute;
+  top: 0;
+  right: 0;
+  z-index: 5;
+  display: flex;
+  align-items: flex-start;
+  gap: 0;
+  width: 142px;
+  height: 32px;
+  /* 3px top (buttons sit 3..27), 3px right edge pad, 8px left pad. */
+  padding: 3px 3px 0 8px;
+  border: 0;
+  border-radius: 0 0 0 14px;
+  background: var(--notch-fill);
+  /* The notch itself drags the window between its buttons, like ytm-rs
+     (drag_area on the notch body); the buttons opt out via the
+     `#topbar button` no-drag rule above. */
+  -webkit-app-region: drag;
+  transition: background var(--slow) var(--ease);
+}
+/* Round 20: light fill departs from ytm-rs's white 55%. In ytm-rs that
+   white reads against a transparent/different backdrop; here the notch
+   sits on YouTube's white-glass top bar (white 72% over the white-83%
+   scrim, so ~#fff untinted and still ~#f3f3f3–#fff3f3 under a strong
+   poster tint), and white-on-white made the notch nearly invisible —
+   only the glyphs showed. Black 12% instead: the same translucent-
+   black family as the light overlays (--ov-2/--ov-3, the separator),
+   so the poster tint still shows through it, landing at ~#e0e0e0
+   untinted and ~#d6d6d6 tinted — a soft light grey that clearly reads
+   as a surface against the bar in both states without going heavy.
+   Glyphs need no change: --text-2 (#56525e) still contrasts ~5.8:1
+   on it, hover/pressed (--ov-2/--ov-3) composite a clear step darker,
+   the separator (black 18%) stays visible, and close-red is untouched. */
+[data-theme="light"] .top-right-cluster { --notch-fill: rgba(0, 0, 0, 0.12); }
+/* The 8px concave flare where the notch's left side meets the top edge:
+   ytm-rs paints the corner square less a quarter circle of radius 8
+   centred on the square's bottom-left. A radial gradient centred on
+   that same corner, transparent inside the radius and filled outside
+   it, leaves exactly that curvilinear triangle. The half-pixel ramp
+   is ytm-rs's one-pixel arc softening. */
+.top-right-cluster::before {
+  content: "";
+  position: absolute;
+  left: -8px;
+  top: 0;
+  width: 8px;
+  height: 8px;
+  background: radial-gradient(circle at 0 100%, transparent 7.75px, var(--notch-fill) 8.25px);
+  pointer-events: none;
+}
+/* The account button is a notch button now: 30x24, the avatar a 22px
+   circle centred in it, no ring or border. Hover/pressed are ytm-rs's
+   notch_highlight: radius 7, glass 0.14 / 0.20 — which are exactly
+   --ov-2 / --ov-3 in both themes (white in dark, black in light). */
+.top-right-cluster .account {
+  width: 30px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  flex: 0 0 auto;
+  display: grid;
+  place-items: center;
+  transition: background 65ms ease-out;
+}
+.top-right-cluster .account:hover { background: var(--ov-2); }
+.top-right-cluster .account:active { background: var(--ov-3); }
+.top-right-cluster .account .ac-mini {
+  width: 22px;
+  height: 22px;
+  border: 0;
+  box-shadow: none;
+}
+/* No hover ring on the avatar itself — the button highlight is the
+   affordance now (overrides styles-auth.css). */
+.top-right-cluster .account.on:hover .ac-mini { box-shadow: none; }
+/* The 7px separator zone: a 1px vertical line, 14px tall, centred in
+   the zone and on the buttons' centre line (15px from the top),
+   glass 0.18 (white in dark, black in light). */
+.cluster-sep {
+  position: relative;
+  width: 7px;
+  height: 24px;
+  flex: 0 0 auto;
+  background: transparent;
+}
+.cluster-sep::before {
+  content: "";
+  position: absolute;
+  left: 3px;
+  top: 5px;
+  width: 1px;
+  height: 14px;
+  background: rgba(255, 255, 255, 0.18);
+}
+[data-theme="light"] .cluster-sep::before { background: rgba(0, 0, 0, 0.18); }
+
+.win-controls {
+  display: flex;
+  align-items: flex-start;
+  gap: 2px;
+  margin-left: 0;
+  -webkit-app-region: no-drag;
+}
+/* Base window button — the player's slim title bar uses this as-is. */
+.win-btn {
+  width: 32px;
+  height: 28px;
+  display: grid;
+  place-items: center;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  border-radius: 6px;
+  transition: background var(--fast) var(--ease), color var(--fast) var(--ease);
+}
+.win-btn svg { width: 12px; height: 12px; display: block; }
+.win-btn:hover { background: var(--ov-2); color: var(--text); }
+.win-btn.close:hover { background: #e81123; color: #fff; border-radius: 4px 9px 9px 4px; }
+/* Notch window buttons: 30x24, radius 7, glass 0.14 hover / 0.20
+   pressed, 65ms ease-out (ytm-rs animates the highlight over ~0.1s;
+   the measured CSS equivalent asked for is 65ms). Glyphs rest at the
+   dim text colour — --text-2 is #b2acba in dark and #56525e in light,
+   ytm-rs's text_dim in both — and go full text colour on hover. */
+.top-right-cluster .win-btn {
+  position: relative;
+  width: 30px;
+  height: 24px;
+  border-radius: 7px;
+  color: var(--text-2);
+  transition: background 65ms ease-out, color 65ms ease-out;
+}
+.top-right-cluster .win-btn svg { width: 12px; height: 12px; }
+.top-right-cluster .win-btn:hover { background: var(--ov-2); color: var(--text); }
+.top-right-cluster .win-btn:active { background: var(--ov-3); }
+/* Close: Windows red on hover, darker while held, glyph white,
+   same 7px radius as the other notch buttons. */
+.top-right-cluster .win-btn.close:hover { background: #e81123; color: #fff; border-radius: 7px; }
+.top-right-cluster .win-btn.close:active { background: #b80f1d; color: #fff; }
+/* ytm-rs's hit rects reach the window's top edge and the notch's
+   bottom (and Close reaches the right edge too), so throwing the
+   pointer into the corner still lands on Close. The visual button
+   stays 30x24; only the hit area grows. */
+.top-right-cluster .win-btn::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: -3px;
+  bottom: -5px;
+}
+.top-right-cluster .win-btn.close::after { right: -3px; }
+
+/* ------------------------------ page transitions ------------------------------
+   Round 18: ytm-rs's two-layer page entry, at its measured values.
+   There is NO crossfade — the old page vanishes instantly and the new
+   page enters. app.js's page-enter engine arms on every route change
+   and tags the new content when it is painted (skeletons never
+   animate); in-place re-renders never replay it. Classes are removed
+   when the animation ends, so nothing keeps a lingering transform.
+
+   Layer A, the whole page (pages.rs): opacity 0.15 -> 1 and
+   translateY 18px -> 0 over 320ms, ease-out-cubic. Applied to each
+   top-level block of #view so the page moves as one. The sidebar, top
+   bar, notch and player bar never animate, and #bg-art's 1.4s poster
+   crossfade runs underneath untouched. */
+.page-enter { animation: page-enter 320ms cubic-bezier(0.215, 0.61, 0.355, 1) both; }
+/* Round 46: transform only. The old opacity 0.15 layer multiplied
+   with every cascade item's opacity 0, so the whole page dimmed
+   twice on entry. The cascade owns the fade; this layer only rises. */
+@keyframes page-enter {
+  from { transform: translateY(18px); }
+  to { transform: translateY(0); }
+}
+
+/* Layer B, the per-item cascade (arrive.rs): each card / row / header
+   starts staggered by index x 45.5ms (index capped at 14, set as
+   --arrive-i by app.js), runs 559ms, rises 16px for cards and 10px
+   for headers and rows with ease-out-quint, and its opacity reaches
+   1 at 85% of the duration (ytm-rs's smoothstep, approximated by the
+   85% keyframe). The transform animates over the full duration: it
+   has no 85% keyframe, so it interpolates 0% -> 100%. */
+.arrive {
+  animation: arrive-card 559ms cubic-bezier(0.23, 1, 0.32, 1) both;
+  animation-delay: calc(var(--arrive-i, 0) * 45.5ms);
+}
+.arrive-row { animation-name: arrive-row; }
+@keyframes arrive-card {
+  0% { opacity: 0; transform: translateY(16px); }
+  85% { opacity: 1; }
+  100% { opacity: 1; transform: translateY(0); }
+}
+@keyframes arrive-row {
+  0% { opacity: 0; transform: translateY(10px); }
+  85% { opacity: 1; }
+  100% { opacity: 1; transform: translateY(0); }
+}
+/* A top-level block can be both layers at once (the home hero, a page
+   header). Both animations run; where animation-composition is
+   supported the transforms add (18px page + 16/10px item, exactly
+   ytm-rs's nested offsets), otherwise the cascade layer wins, which
+   still reads correctly. */
+.page-enter.arrive {
+  animation:
+    page-enter 320ms cubic-bezier(0.215, 0.61, 0.355, 1) both,
+    arrive-card 559ms cubic-bezier(0.23, 1, 0.32, 1) both;
+  animation-delay: 0ms, calc(var(--arrive-i, 0) * 45.5ms);
+  animation-composition: add;
+}
+.page-enter.arrive-row { animation-name: page-enter, arrive-row; }
+
+/* Reduce motion — the in-app switch (body.reduce-motion) and the OS
+   setting alike: no page transition, no cascade, content instantly
+   at its final state. This must say `animation: none`, not just a
+   near-zero duration: the global reduce-motion rules in styles.css
+   shrink durations but leave animation-delay alone, and a 637ms
+   delay with fill-backwards would hold late cascade items invisible
+   even with motion "off". app.js also skips tagging entirely when
+   reduce motion is on; this is the belt to that braces (e.g. the
+   switch flipped mid-animation). */
+body.reduce-motion .page-enter,
+body.reduce-motion .arrive { animation: none !important; }
+@media (prefers-reduced-motion: reduce) {
+  .page-enter, .arrive { animation: none !important; }
+}
+
+/* Cards lift a touch on hover — the one signature motion in the app. */
+.card { transition: transform var(--slow) var(--ease); } /* r60: box-shadow transition = repaint per frame */
+.card:hover { transform: translateY(-3px); }
+
+/* ------------------------------ detail page tint ------------------------------ */
+
+/* In dark mode the anime detail hero picks up the poster tint at 35%,
+   so the hero, page, sidebar and top bar read as one coloured room —
+   the real app's blurred-cover look. Light mode: untouched. */
+[data-theme="dark"][data-tinted="1"] .detail-hero::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(180deg, color-mix(in srgb, rgb(var(--tint-rgb)) 35%, transparent), transparent 70%);
+  pointer-events: none;
+}
+
+/* ------------------------------ accessibility ------------------------------ */
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+  #view { scroll-behavior: auto; }
+}
+
+/* Reduce Transparency / Increase Contrast: glass falls back to opaque fills
+   so the UI stays legible (liquid-glass.md › Review checklist). */
+@media (prefers-reduced-transparency: reduce) {
+  #sidebar, #topbar { -webkit-backdrop-filter: none; backdrop-filter: none; }
+  [data-theme="light"] #sidebar, [data-theme="light"] #topbar { background: #f6f4f8; }
+  [data-theme="dark"] #sidebar, [data-theme="dark"] #topbar { background: #0c0a0e; }
+}
+@media (prefers-contrast: more) {
+  #sidebar, #topbar { border-color: var(--line-2); }
+  #sidebar #nav a.active { background: var(--ov-3); }
+}
+
+/* Round 43: no narrow-window auto-collapse (same as MovieLinkBD) —
+   the user's toggle choice holds at any window size. */
+
+/* ------------------------------ style polish (both themes) ------------------------------
+   Small, tasteful tightening from the 2026-11-28 style pass: section headers
+   read as one system, cards lift with a shadow (not just a nudge), the hero
+   sits on the page instead of floating off it. Nothing structural changes. */
+.section { padding-top: 24px; }
+/* ytm-rs section headings (preset.rs): 24px bold. */
+.section h2 { font-size: 24px; font-weight: 800; letter-spacing: 0; }
+.sec-head { margin-bottom: 2px; }
+.sec-link {
+  padding: 4px 10px;
+  border-radius: var(--pill);
+  transition: background var(--fast) var(--ease), color var(--fast) var(--ease);
+}
+.sec-link:hover { background: var(--ov-1); }
+/* ytm-rs cards do not lift or shadow on hover (lift_px 0). */
+.hero { box-shadow: var(--shadow); }
+.hero-info h1 { letter-spacing: 0; }
+.btn { transition: background var(--fast) var(--ease), transform var(--fast) var(--ease), box-shadow var(--fast) var(--ease); }
+.btn.primary { box-shadow: none; }
+
+.grid { gap: 16px; }
+/* Round 41, ytm-rs chips: rest white 0.09, hover 0.15, no border, no
+   blur; selected is the text-colour fill with dark ink (below). */
+[data-theme="dark"] .pill,
+[data-theme="dark"] .an-chip.sub,
+[data-theme="dark"] .an-chip.dub,
+[data-theme="dark"] .opt-pill,
+[data-theme="dark"] .fw-filter,
+[data-theme="dark"] .cmt-sort,
+[data-theme="dark"] .w2g-tab {
+  background: rgba(255, 255, 255, 0.09);
+  border: 1px solid transparent;
+}
+[data-theme="light"] .pill,
+[data-theme="light"] .opt-pill,
+[data-theme="light"] .fw-filter,
+[data-theme="light"] .cmt-sort,
+[data-theme="light"] .w2g-tab {
+  background: rgba(0, 0, 0, 0.09);
+  border: 1px solid transparent;
+}
+[data-theme="dark"] .eb,
+[data-theme="dark"] .eb.sub,
+[data-theme="dark"] .eb.dub,
+[data-theme="dark"] .eb.fill {
+  background: rgba(255, 255, 255, 0.09);
+  border: 1px solid transparent;
+}
+/* .eb.watched is NOT in that list: its base rule already paints the
+   muted pill (accent-dim fill + accent-soft text). */
+
+/* Selected chip = text-colour fill, on-text ink (ytm-rs ChipStyle::Pill). */
+.opt-pill.on,
+.fs-chips .opt-pill.on,
+.tab.on,
+.av-tab.on {
+  background: var(--text);
+  border-color: transparent;
+  color: #0f0f0f;
+}
+[data-theme="light"] .opt-pill.on,
+[data-theme="light"] .fs-chips .opt-pill.on,
+[data-theme="light"] .tab.on,
+[data-theme="light"] .av-tab.on {
+  background: var(--text);
+  color: #ffffff;
+}
+
+/* Round 4, real app: the "now playing" item — the episode row for the
+   episode in progress (.seen = has saved progress) sits on the tinted
+   card surface, and ONLY its title takes the cover accent, the real app's
+   playing-track pink. Pink appears nowhere else in the UI. */
+[data-theme="dark"] .eprow.seen {
+  background: var(--card);
+  border: 1px solid var(--line-2);
+}
+[data-theme="dark"] .eprow.seen .eprow-title { color: var(--accent-soft); }
+/* Round 13: same pink title in light theme — a marked-watched episode
+   reads as watched in both themes (chip + bar alone are not enough). */
+[data-theme="light"] .eprow.seen .eprow-title { color: var(--accent-soft); }
+
+/* Tinted pages: the big surfaces get a hairline highlight so the wash reads
+   as glass, not as a flat colour fill. */
+[data-tinted="1"] .pf-hero,
+[data-tinted="1"] .pf-card,
+[data-tinted="1"] .pf-maker,
+[data-tinted="1"] .detail-hero {
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08), var(--shadow);
+}
+
+/* ------------------------------ player: always a way out ------------------------------
+   The back button is the way out of the player, so it must never be hidden
+   by the idle timer. Before this fix the whole .player-top (back button
+   included) went opacity:0 + pointer-events:none after 1.8s of stillness,
+   so the back button the user saw in the screenshot was only there because
+   the mouse had just moved — wait a moment and there was nothing to click.
+   Round 9: the top is two rows now — row 1 (title bar) stays and only drops
+   its solid surface, row 2 fades its title + party chip. The back chip
+   itself never fades: the row is never faded as a whole (opacity on a parent
+   would hide the back chip too), only the title + party fade individually,
+   so the back chip stays put and clickable, floating cleanly over the
+   picture. */
+#player-root.idle .player-top {
+  opacity: 1;
+  transform: none;
+  pointer-events: auto;
+  background: transparent;
+}
+#player-root.idle .player-sub .player-title,
+#player-root.idle .player-sub .p-party {
+  opacity: 0;
+  transform: translateY(-8px);
+  pointer-events: none;
+}
+#player-root.idle .player-sub .p-back {
+  opacity: 1;
+  transform: none;
+  pointer-events: auto;
+}
+/* Round 16 item 2: the top-right cluster fades with the title on idle —
+   only the back chip stays. */
+#player-root.idle .player-sub .player-top-actions {
+  opacity: 0;
+  transform: translateY(-8px);
+  pointer-events: none;
+}
+/* Nothing may ever paint over the way out: the back chip sits above the
+   video, the vignette and the spinner, so a click on it always lands on it. */
+#player-root .p-back {
+  position: relative;
+  z-index: 10;
+}
+#player-root .player-top { pointer-events: auto; }
+
+/* Download dialog: the normal modal surface, like every other dialog.
+   It used to be tinted with the poster's dominant colour (--dl-tint-rgb,
+   set by downloads.js); that wash is gone on purpose — light theme gets
+   the light surface, dark theme the dark one, no poster tint. The base
+   .modal in styles-auth.css supplies the background and border, and
+   .dl-opt-foot there supplies the footer's own. */
+
+/* ------------------------------ round 10: player chrome ------------------------------
+   These rules live here, at the end of the last-loaded sheet, on purpose:
+   they must win ties against the idle rules in the "always a way out"
+   section above (same specificity, later in the cascade). */
+
+/* In the player, fullscreen (F / fullscreen button) or a maximised window
+   leaves only the player — the slim title bar (row 1) is gone entirely.
+   Outside the player this never applies: the rules only match inside
+   #player-root, so home / details / other pages keep their title bar when
+   F is pressed or the window is maximised. Row 2 slides up to the top
+   edge where row 1 was. */
+#player-root:fullscreen .player-top,
+#player-root.win-max .player-top { display: none; }
+#player-root:fullscreen .player-sub,
+#player-root.win-max .player-sub { top: 0; }
+
+/* Round 16 item 2: the sheet hangs under the cluster, so in fullscreen /
+   maximised — where row 2 slides to the top edge — its top follows. */
+#player-root:fullscreen .p-menu,
+#player-root.win-max .p-menu { top: 56px; }
+
+/* Fullscreen idle hides ALL chrome: row 1 is already gone above; row 2
+   (back chip + title) and the bottom bar fade out as well, and so does the
+   skip button. Windowed idle keeps the round-9 rules (row 1 stays, the
+   back chip stays). Mouse move or a click wakes it again via the normal
+   idle timer. The back chip's own glass rule keeps it visible and
+   clickable on windowed idle, so fullscreen idle clears its pointer
+   events here too (the parent's opacity: 0 already hides it visually). */
+#player-root:fullscreen.idle .player-sub,
+#player-root:fullscreen.idle .player-bottom,
+#player-root:fullscreen.idle #p-skip {
+  opacity: 0;
+  pointer-events: none;
+}
+#player-root:fullscreen.idle .player-sub .p-back { pointer-events: none; }
+
+/* Right-click clean player: every control hides at once and stays hidden
+   while the mouse moves — clean is its own switch, separate from idle, so
+   the idle timer cannot wake it; only a second right-click turns it off.
+   The back chip's pointer-events override is needed for the same reason
+   as above: the "always a way out" rule would otherwise keep it
+   clickable under a hidden row. The cursor hides too, so the picture is
+   truly clean. */
+#player-root.clean .player-top,
+#player-root.clean .player-sub,
+#player-root.clean .player-bottom,
+#player-root.clean #p-skip,
+#player-root.clean .p-menu {
+  opacity: 0;
+  pointer-events: none;
+}
+#player-root.clean .player-sub .p-back { pointer-events: none; }
+#player-root.clean { cursor: none; }
+
+/* ==========================================================================
+   Round 47 (2026-12-12): LIGHT THEME REVERT to pre-Round-41 (v2.3.26).
+   User: dark is proper now, do not touch it; light goes back to how it
+   was before the ytm-rs theme update. Every selector in this block is
+   scoped under [data-theme="light"], so no dark rule or value above is
+   altered — dark computed styles are identical to v2.3.30. Values are
+   the exact pre-R41 ones from .r41/backup/ (Glass Pill sidebar, frosted
+   top bar, pastel tint mixes, mauve/red selection pills, DM Sans).
+   Features added after R41 (sidebar collapse R43, genre art R42,
+   skeletons/player loading R46, aspect trim R45) keep their layout and
+   behaviour; only light appearance reverts. The expanded sidebar has
+   no pre-R41 equivalent (the old rail was icon-only), so it keeps the
+   R43 row geometry wearing the Glass Pill material + soft-white active
+   pill; the collapsed rail returns to the exact old 44px pill / 8px gap.
+   ========================================================================== */
+
+/* Tokens that R41 changed globally, restored for light only: radii
+   (thumb 4 / panel 12), motion (130/190ms, old ease), and the faint
+   text tier collapses back to --muted (pre-R41 had no third tier). */
+[data-theme="light"] {
+  --r-sm: 4px;
+  --r-lg: 12px;
+  --ease: cubic-bezier(0.22, 0, 0.28, 1);
+  --fast: 130ms;
+  --slow: 190ms;
+  --faint: #6b6b78;
+}
+
+/* Font parity (2026-12-21, user report): light was DM Sans while dark
+   was Inter, so text looked a different size on theme switch. Both
+   themes now share the one picked face (--app-font, fonts.js; DM
+   Sans by default) at the same sizes; only colour and glass differ.
+   Form controls inherit from body. */
+[data-theme="light"] body {
+  font-family: var(--app-font, "DM Sans", "Segoe UI", system-ui, sans-serif);
+}
+
+/* Text selection was the browser default before R41 (red alpha is the
+   ytm-rs treatment, kept in dark). */
+[data-theme="light"] ::selection { background: Highlight; color: HighlightText; }
+/* Scrollbar size is the shared 11px base rule now — a light-only
+   11px vs dark 10px shifted layout 1px on theme switch. */
+
+/* Pastel tint mixes: the poster hue at a few percent into the light
+   surfaces, plus the soft radial wash on #view (pre-R41 verbatim).
+   Bases are the light tokens, which R41 never changed. */
+[data-theme="light"][data-tinted="1"] {
+  --bg: color-mix(in srgb, rgb(var(--tint-rgb)) 7%, #f6f4f8);
+  --bg-2: color-mix(in srgb, rgb(var(--tint-rgb)) 9%, #edeaf0);
+  --card: color-mix(in srgb, rgb(var(--tint-rgb)) 5%, #fcfbfd);
+  --raised: color-mix(in srgb, rgb(var(--tint-rgb)) 7%, #efedf2);
+}
+[data-theme="light"][data-tinted="1"] #view {
+  background: radial-gradient(120% 90% at 50% 22%, color-mix(in srgb, rgb(var(--tint-rgb)) 5%, transparent), transparent 72%);
+}
+
+/* Backdrop: pre-R41 light art was saturate(1.1) under a 0.83 white
+   wash, static (no Kawarp drift), 1.4s plain-ease crossfade. */
+[data-theme="light"] #bg-art .bg-layer {
+  filter: blur(90px) saturate(1.1) brightness(1);
+  transition: opacity 1.4s ease;
+  animation: none;
+}
+[data-theme="light"] #bg-scrim { background: rgb(255 255 255 / .83); }
+
+/* Glass Pill sidebar (user pick 2026-12-03, pre-R41): frosted white
+   0.6 + blur 24 / saturate 1.4, hairline right border, top-edge light
+   and falloff gradient — in both collapse states. */
+[data-theme="light"] #sidebar {
+  --glass-fill: rgba(255, 255, 255, 0.6);
+  -webkit-backdrop-filter: blur(24px) saturate(1.4);
+  backdrop-filter: blur(24px) saturate(1.4);
+  border-right: 1px solid var(--line);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05);
+  background-image: linear-gradient(180deg, rgba(255, 255, 255, 0.03), transparent 160px);
+}
+[data-theme="light"] #sidebar #nav a,
+[data-theme="light"] .side-settings { border-radius: 12px; }
+[data-theme="light"] #sidebar #nav a:hover,
+[data-theme="light"] .side-settings:hover { background: var(--ov-1); }
+/* Active item: soft white pill, red icon + label, floating shadow. */
+[data-theme="light"] #sidebar #nav a.active {
+  background: rgba(255, 255, 255, 0.85);
+  box-shadow: 0 1px 6px rgba(20, 10, 25, 0.12), inset 0 1px 0 rgba(255, 255, 255, 0.9);
+  color: #ff3048;
+}
+[data-theme="light"] #sidebar #nav a.active .nav-ico { color: #ff3048; }
+/* With a poster/custom accent explicitly picked, the pill follows it
+   (pre-R41 styles-r22-shell rule, restored for light). */
+html[data-accent-mode][data-theme="light"] #sidebar #nav a.active,
+html[data-accent-mode][data-theme="light"] #sidebar #nav a.active .nav-ico {
+  color: var(--accent);
+}
+[data-theme="light"] .nav-ico { width: 20px; height: 20px; }
+[data-theme="light"] .nav-ico svg { width: 20px; height: 20px; }
+/* Collapsed rail: the exact pre-R41 geometry (44px pills, 8px gap). */
+html[data-theme="light"].sidebar-collapsed #sidebar #nav { gap: 8px; }
+html[data-theme="light"].sidebar-collapsed #sidebar #nav a,
+html[data-theme="light"].sidebar-collapsed .side-settings { height: 44px; }
+
+/* Frosted top bar (pre-R41 light): white 0.72 glass, blur, hairline
+   bottom border, shadow when lifted. Dark top bar stays transparent. */
+[data-theme="light"] #topbar {
+  --glass-fill: rgba(255, 255, 255, 0.72);
+  background: var(--glass-fill);
+  -webkit-backdrop-filter: blur(24px) saturate(1.4);
+  backdrop-filter: blur(24px) saturate(1.4);
+  border-bottom: 1px solid var(--line);
+}
+[data-theme="light"] #topbar.lifted { box-shadow: var(--shadow); }
+
+/* Search (pre-R41): 34px pill, ov-1 fill, hairline border, accent-edge
+   focus border, 12.5px text, muted placeholder. */
+[data-theme="light"] #searchform.open {
+  height: 34px;
+  border-radius: var(--pill);
+  border-color: var(--line);
+  background: var(--ov-1);
+}
+[data-theme="light"] #searchform.open:focus-within {
+  border-color: var(--accent-edge);
+  background: var(--ov-2);
+}
+/* #searchbox size is the shared base 15px in both themes. */
+[data-theme="light"] #searchbox::placeholder { color: var(--muted); }
+
+/* Icon buttons (pre-R41): 9px radius, ov-2 hover, 0.94 press. */
+[data-theme="light"] .icon-btn { border-radius: 9px; }
+[data-theme="light"] .icon-btn:hover { background: var(--ov-2); }
+[data-theme="light"] .icon-btn:active { transform: scale(0.94); }
+
+/* Headings (pre-R41): section 24px bold at -0.4 tracking (size was
+   already 24 in the old glass layer), hero title -0.8 tracking. */
+[data-theme="light"] .section h2 { font-weight: 800; letter-spacing: -0.3px; }
+[data-theme="light"] .hero-info h1 { letter-spacing: -0.8px; }
+
+/* Buttons (pre-R41): 12x24, radius 8, hairline border, bold label,
+   ov-3 hover with a 1px lift, primary carries its shadow. */
+[data-theme="light"] .btn {
+  padding: 10px 20px;
+  border-radius: 18px;
+  border-color: var(--line);
+  font-weight: 600;
+}
+[data-theme="light"] .btn:hover { background: var(--ov-3); transform: translateY(-1px); }
+[data-theme="light"] .btn.primary { box-shadow: 0 6px 18px rgba(0, 0, 0, 0.22); }
+[data-theme="light"] .btn.primary:hover { box-shadow: 0 10px 24px rgba(0, 0, 0, 0.28); }
+
+/* Cards (pre-R41): hover lift + drop shadow, art brightens 1.06 at
+   1.045 zoom with a lightening border, 13px title / 11.5px sub,
+   progress track ov-3. */
+[data-theme="light"] .card:hover {
+  transform: translateY(-4px);
+  filter: drop-shadow(0 10px 18px rgba(0, 0, 0, 0.28));
+}
+[data-theme="light"] .card:hover .art,
+[data-theme="light"] .card:focus-visible .art { border-color: var(--line-2); }
+[data-theme="light"] .card:hover .art img,
+[data-theme="light"] .card:focus-visible .art img {
+  transform: scale(1.045);
+  filter: brightness(1.06);
+}
+[data-theme="light"] .card .t { font-size: 14.5px; letter-spacing: -0.1px; }
+[data-theme="light"] .card .s { font-size: 13px; letter-spacing: 0; }
+[data-theme="light"] .card .progress,
+[data-theme="light"] .cw-bar { background: var(--ov-3); }
+
+/* Chips (pre-R41 light): bordered pills on their base fills, and every
+   "on" chip is the accent-dim wash with accent-edge border and strong
+   ink — not the R41 black fill. */
+[data-theme="light"] .pill { background: var(--ov-2); border: 1px solid var(--line); }
+[data-theme="light"] .pill.accent {
+  background: var(--accent-dim);
+  border-color: var(--accent-edge);
+  color: var(--text-strong);
+}
+[data-theme="light"] .opt-pill {
+  min-height: 34px;
+  padding: 7px 14px;
+  border-radius: 10px;
+  background: transparent;
+  border: 1px solid var(--line);
+  color: var(--muted);
+  font-weight: 600;
+  font-size: 13.5px;
+  letter-spacing: 0;
+}
+[data-theme="light"] .opt-pill:hover:not(.on) {
+  background: transparent;
+  color: var(--text);
+  border-color: var(--line-2);
+}
+[data-theme="light"] .fw-filter { background: transparent; border: 1px solid var(--line-2); }
+[data-theme="light"] .fw-filter:hover { background: var(--raised); }
+[data-theme="light"] .cmt-sort,
+[data-theme="light"] .w2g-tab { background: transparent; border: 1px solid var(--line); }
+[data-theme="light"] .opt-pill.on,
+[data-theme="light"] .fs-chips .opt-pill.on,
+[data-theme="light"] .tab.on,
+[data-theme="light"] .av-tab.on,
+[data-theme="light"] .cmt-sort.on,
+[data-theme="light"] .w2g-tab.on {
+  background: var(--accent-dim);
+  border-color: var(--accent-edge);
+  color: var(--text-strong);
+}
+
+/* Watched episode title was the fixed playing pink in light. */
+[data-theme="light"] .eprow.seen .eprow-title { color: #dc0da5; }
+
+/* Accessibility fallbacks keep their pre-R41 light values and still
+   win over the glass above (this block is later in the file). */
+@media (prefers-reduced-transparency: reduce) {
+  [data-theme="light"] #sidebar,
+  [data-theme="light"] #topbar {
+    background: #fff;
+    background-image: none;
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+}
+@media (prefers-contrast: more) {
+  [data-theme="light"] #sidebar,
+  [data-theme="light"] #topbar { border-color: var(--line-2); }
+  [data-theme="light"] #sidebar #nav a.active { background: var(--ov-3); }
+}
+
+/* Round 60 whole-app optimization (no design change):
+   - While #view scrolls, pause the 90s blurred-backdrop drift and
+     card hover transitions; both force repaint/composite work over
+     the moving page in WebView2. Resting look is unchanged.
+   - Offscreen home shelves and settings/profile cards skip layout
+     and paint until scrolled near (same pattern as .cw-row/.grid
+     .card). `auto` intrinsic size remembers the real height after
+     first render, so the scrollbar does not jump.
+   - Scroll chaining stays inside the pane/shelf that owns it. */
+body.is-scrolling #bg-art .bg-layer { animation-play-state: paused; }
+body.is-scrolling .card,
+body.is-scrolling .card .art img,
+body.is-scrolling .rank-item,
+body.is-scrolling .genre-tile { transition: none !important; }
+/* (No pointer-events:none while scrolling: it ate the first click
+   after a scroll stopped — verified in the r71 harness.) */
+#view { overscroll-behavior: contain; }
+/* Round 71 (user report: mouse over a thumbnail or the shelf
+   scrollbar, page would not scroll at all): overscroll-behavior:
+   contain on a HORIZONTAL shelf blocks chaining on BOTH axes, so a
+   vertical wheel over the shelf died there instead of scrolling
+   #view. Contain only the axis the shelf owns; vertical wheel
+   chains to the page. Same for the watch range rail (styles-watch)
+   and Recommended chaining at its ends. */
+.row-items, .rank-row, .an-chars {
+  overscroll-behavior-x: contain;
+  overscroll-behavior-y: auto;
+}
+.section {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 360px;
+}
+.pf-card {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 320px;
+}
+
+/* Round 60b (MovieBox parity): contained backdrop layer, drift paused
+   while player open, light glass blur halved during scroll only. */
+#bg-art { contain: strict; }
+#bg-art .bg-layer { will-change: transform, opacity; }
+body:has(#player-root:not([hidden])) #bg-art .bg-layer { animation-play-state: paused; }
+/* Round 71: same will-change lesson as the settings sheet (r67),
+   generalised — while scrolling, or while the player/watch page is
+   up (its glass panels backdrop-blur over this layer), the
+   full-screen blur(90px) layer must not stay promoted, or it
+   re-rasterises under the panels on every scroll frame. */
+body.is-scrolling #bg-art .bg-layer,
+body:has(#player-root:not([hidden])) #bg-art .bg-layer { will-change: auto; }
+body.is-scrolling[data-theme="light"] #sidebar,
+body.is-scrolling[data-theme="light"] #topbar,
+html[data-theme="light"] body.is-scrolling #sidebar,
+html[data-theme="light"] body.is-scrolling #topbar {
+  -webkit-backdrop-filter: blur(12px) saturate(1.4);
+  backdrop-filter: blur(12px) saturate(1.4);
+}
+
+/* Round 67: the blurred backdrop drift also pauses while the
+   settings sheet is open. The sheet's own backdrop-filter sits
+   over that animated layer, so the drift forced the frosted
+   sheet to repaint every frame even before scrolling started.
+   The sheet covers the drift behind a 0.45 scrim, so pausing it
+   is invisible; it resumes on close (body.settings-open drops
+   in settings.js teardown). Same pattern as the player rule. */
+body.settings-open #bg-art .bg-layer { animation-play-state: paused; }
+/* ...and its will-change promotion drops while the sheet is up:
+   measured in the r67 harness, will-change: transform/opacity on
+   the full-screen blur(90px) layer forced that layer to
+   re-rasterise under the sheet's backdrop-filter on every scroll
+   frame (median frame 133ms -> 50ms in VM software rendering
+   from this one change). Paused + unpromoted, the layer is a
+   static cached bitmap; the promotion returns on close, before
+   the drift resumes. A poster crossfade behind the open sheet
+   still transitions, just without the pre-promotion. */
+body.settings-open #bg-art .bg-layer { will-change: auto; }
+
+/* ==========================================================================
+   Aeri dark premium pass (2026-12-21, user: Aeri dark theme deep analysis,
+   YouTube dark better but not properly premium yet). Every rule is scoped
+   [data-theme="dark"] — light computed styles are untouched.
+   Values read from Aeri/ytm-rs actual code (ytm-rs-local @ e422991):
+   assets/themes/presets/aeri.json (kawarp, solid #0c0a0e, scrim 0.3,
+   sidebar glass, card 8 / thumb 5 / panel 14 / search 21, text-dim
+   #b2acba), src/preset.rs defaults (Background saturation 1.5 -> page
+   x0.9 = 1.35, scale 1.2 -> page 1.12, page_dim 0.5, dither 0.006;
+   NavItem 42px hover 0.05 selected 0.10; ChipLook 34px semibold;
+   CardLook title 14.5 semibold, image zoom 1.06 dim 0.28, lift 0,
+   card_fill 0, card_stroke 0; RowLook 56px hover 0.07 radius 8;
+   MenuLook row 36 hover 0.12; heading 24 bold; Controls fill 0.10
+   hover 0.08), src/theme.rs (BG #0c0a0e, TEXT #f2f0f5, DIM #b2acba,
+   FAINT #827c8c, surface #1c1820, menu #26222a, glass white-alpha,
+   panel = black alpha, popup shadow 0 8px 28px black 50%),
+   src/ui/shell.rs background() (page saturation/dim/scale above,
+   shade gradient black 0.12 -> 0.55), src/shader.rs (vignette
+   1 - dot(c,c)*0.3, dither anti-banding).
+   YouTube already carried most tokens; the gaps were presentation:
+   blur(90px) flattened the Kawarp colour pools into one dark wash,
+   the hero gradient buried its art, and cards/hero/rank numerals
+   carried borders and lift Aeri does not use. Quiet chrome, the
+   poster carries the colour. */
+/* Layout parity (2026-12-21, user report): dark gutter was 36px vs
+   light 30px, so hero/cards shifted 6px per side on theme switch.
+   No dark --gutter override: both themes use the base 30px, layout
+   identical, only colour/glass differ. */
+/* Backdrop: Kawarp is a 64x64 texture domain-warped, so colour pools
+   survive; a 90px CSS blur erased them. 52px keeps the pools soft
+   without flattening, saturation/dim stay Aeri's page values. */
+[data-theme="dark"] #bg-art .bg-layer {
+  inset: -4%;
+  filter: blur(52px) saturate(1.35) brightness(var(--bg-dim, 0.5)) contrast(1.03);
+}
+/* Dither: Aeri's shader adds +-0.006 noise so smooth gradients do not
+   band. A static SVG turbulence at the same order of magnitude. */
+[data-theme="dark"] #bg-scrim::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  opacity: 0.05;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='160' height='160' filter='url(%23n)' opacity='0.55'/%3E%3C/svg%3E");
+}
+/* Hero: art is the bright element. Aeri immersive headers wash the
+   title side only; YouTube's 0.96/0.75 gradient buried the banner. */
+[data-theme="dark"] .hero {
+  border-color: transparent;
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.45);
+}
+[data-theme="dark"] .hero-bg::after {
+  background: linear-gradient(90deg, rgba(12, 10, 14, 0.88) 0%, rgba(12, 10, 14, 0.52) 46%, rgba(12, 10, 14, 0.06) 100%),
+    linear-gradient(0deg, rgba(12, 10, 14, 0.72) 2%, transparent 52%);
+}
+[data-theme="dark"] .hero-info h1 { letter-spacing: -0.8px; }
+/* Cards: Aeri card_fill 0 / card_stroke 0 / lift 0 — no border, no
+   lift, the art zooms and dims inside its frame (already 1.06/0.72).
+   A soft contact shadow seats the poster on the backdrop instead. */
+[data-theme="dark"] .card { transition: none; }
+[data-theme="dark"] .card:hover { transform: none; }
+[data-theme="dark"] .card .art {
+  border-color: transparent;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.38);
+}
+[data-theme="dark"] .card .t { letter-spacing: -0.1px; }
+/* Rank numerals: quieter outline so the poster, not the number,
+   carries the shelf. */
+[data-theme="dark"] .rank-no {
+  color: rgba(255, 255, 255, 0.03);
+  -webkit-text-stroke: 2px rgba(255, 255, 255, 0.28);
+}
+/* Nav: Aeri entries are semibold at rest, selected is white 0.10
+   (already), hover 0.05 (already). Weight is the missing step. */
+[data-theme="dark"] #sidebar #nav a,
+[data-theme="light"] #sidebar #nav a { font-weight: 500; }
+[data-theme="dark"] #sidebar #nav a.active,
+[data-theme="light"] #sidebar #nav a.active { font-weight: 600; }
+[data-theme="dark"] .brand-word,
+[data-theme="light"] .brand-word { letter-spacing: -0.4px; }
+/* Top bar buttons: Aeri Controls hover 0.08, not 0.10. */
+[data-theme="dark"] .icon-btn:hover { background: rgba(255, 255, 255, 0.08); }
+/* Headings: 24 bold with a hair of tightening, Aeri's section voice. */
+[data-theme="dark"] .section h2 { letter-spacing: -0.3px; }
+[data-theme="dark"] .sec-link,
+[data-theme="light"] .sec-link { font-weight: 600; }
+/* Chips/pills: Aeri rest white 0.09 (already), hover +0.06, no border. */
+[data-theme="dark"] .pill:hover,
+[data-theme="dark"] .opt-pill:hover,
+[data-theme="dark"] .fw-filter:hover { background: rgba(255, 255, 255, 0.15); }
+/* Rows: Aeri RowLook hover white 0.07, radius 8, no separator. */
+[data-theme="dark"] .eprow:hover,
+[data-theme="dark"] .cw-row:hover { background: rgba(255, 255, 255, 0.07); }
+/* Menus/dialogs: Aeri surface #1c1820 / menu #26222a (already the
+   --card/--raised tokens), popup shadow 0 8px 28px black 50%, one
+   inset hairline so the edge reads on a coloured backdrop. */
+[data-theme="dark"] #suggest,
+[data-theme="dark"] .an-menu,
+[data-theme="dark"] .popover {
+  border-color: rgba(255, 255, 255, 0.08);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 8px 28px rgba(0, 0, 0, 0.5);
+}
+/* Scrollbar: quiet white-alpha thumb over the backdrop. */
+[data-theme="dark"] ::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.18);
+  background-clip: content-box;
+}
+[data-theme="dark"] ::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.28);
+  background-clip: content-box;
+}
+
+/* ==========================================================================
+   Round 90 (2026-12-22): integrated title bar, from Aeri's actual code
+   (ytm-rs-local src/ui/titlebar.rs + shell.rs top_bar). User: YouTube's
+   title bar read as a separate strip from the whole app (light theme
+   screenshot: white frosted bar + hairlines), Aeri's does not.
+   Aeri: HEIGHT 56 top row is the title bar, no fill / border / blur at
+   rest — logo, nav arrows, search and the window-button notch sit on
+   the app backdrop itself; only once the page scrolls does frost fade
+   in behind the row and melt out 20px below it (MIN_TOP_BLUR 24,
+   TOP_FROST_BELOW 20), never ending in a line. The sidebar likewise
+   has no panel fill or divider in Aeri's shell, so brand, nav and
+   content share one backdrop. Same here, both themes: the light
+   frosted top bar / Glass Pill sidebar fill and every hairline around
+   the top row are gone; hover/active pills and the notch are untouched.
+   ========================================================================== */
+#topbar,
+[data-theme="light"] #topbar {
+  background: transparent;
+  background-image: none;
+  border-bottom: 0;
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  box-shadow: none;
+}
+#topbar.lifted,
+[data-theme="light"] #topbar.lifted {
+  border-bottom: 0;
+  box-shadow: none;
+}
+/* Scroll frost: blurred backdrop behind the row, fading out below it
+   so scrolled content dissolves instead of hitting a strip edge. */
+#topbar::before {
+  content: "";
+  position: absolute;
+  inset: 0 0 -20px 0;
+  z-index: -1;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 240ms ease-out;
+  -webkit-backdrop-filter: blur(24px) saturate(1.4);
+  backdrop-filter: blur(24px) saturate(1.4);
+  -webkit-mask-image: linear-gradient(180deg, #000 56px, transparent 100%);
+  mask-image: linear-gradient(180deg, #000 56px, transparent 100%);
+}
+[data-theme="dark"] #topbar::before {
+  background: linear-gradient(180deg, rgba(0, 0, 0, 0.18), rgba(0, 0, 0, 0));
+}
+[data-theme="light"] #topbar::before {
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.35), rgba(255, 255, 255, 0));
+}
+#topbar.lifted::before { opacity: 1; }
+/* Sidebar shares the backdrop: no panel fill, blur, divider or edge
+   shadow in either theme or collapse state. */
+#sidebar,
+[data-theme="light"] #sidebar,
+[data-theme="dark"] #sidebar {
+  background: transparent;
+  background-image: none;
+  border-right: 0;
+  box-shadow: none;
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+/* The scroll-time blur lightening must not bring the strip back. */
+body.is-scrolling #sidebar,
+body.is-scrolling #topbar,
+html[data-theme="light"] body.is-scrolling #sidebar,
+html[data-theme="light"] body.is-scrolling #topbar {
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+/* Accessibility fallbacks still win: opaque chrome when the OS asks
+   for reduced transparency. */
+@media (prefers-reduced-transparency: reduce) {
+  [data-theme="light"] #sidebar, [data-theme="light"] #topbar { background: #f6f4f8; }
+  [data-theme="dark"] #sidebar, [data-theme="dark"] #topbar { background: #0c0a0e; }
+  #topbar::before { display: none; }
+}
+
+/* ==========================================================================
+   Round 95 (2026-12-22): LIGHT THEME PORTED BACK FROM v2.3.36.
+   User: the Round 92 light poster-colour pass read far too strong
+   (whole page pink under a red hero) — "vai tai bole eto besi na,
+   dekhteo valo to lagte hobe?" — then: port the v2.3.36 light theme
+   (the version MovieBox was forked from) into this version. So the
+   Round 92 block is gone and light is v2.3.36's again, verbatim from
+   that tag: blurred poster blur(90px) saturate(1.1) under a flat
+   0.83 white wash, static (no drift), pastel tint mixes 7/9/5/7%
+   into --bg/--bg-2/--card/--raised plus the 5% radial wash on #view
+   (the Round 47 block above, untouched since v2.3.36), poster accent
+   still detected and followed. Kept from after v2.3.36, each on its
+   own user order: integrated title bar (Round 90, Aeri-style — the
+   frosted strip does not come back), dark/light layout + font parity
+   and the font picker (DM Sans default), settings sheet. Dark is
+   untouched by this round.
+   ========================================================================== */
+
+/* ==========================================================================
+   Round 96 (2026-12-22): light tint balance. User asked to see the
+   middle ground after Round 95: v2.3.36 light detects the poster
+   colour but the 0.83 white wash + 5-9% tint mixes erase it, while
+   Round 92 (26% wash) turned the whole page pink. Balance: white
+   wash 0.83 -> 0.68, tint mixes up to 13/14/10/12% and the #view
+   radial wash 5% -> 12%, backdrop saturate 1.1 -> 1.15. Page stays
+   light with dark text; the detected poster hue now reads as a
+   pastel wash instead of near-white. Dark untouched.
+   ========================================================================== */
+[data-theme="light"] #bg-art .bg-layer { filter: blur(90px) saturate(1.15) brightness(1); }
+[data-theme="light"] #bg-scrim { background: rgb(255 255 255 / .68); }
+[data-theme="light"][data-tinted="1"] {
+  --bg: color-mix(in srgb, rgb(var(--tint-rgb)) 13%, #f6f4f8);
+  --bg-2: color-mix(in srgb, rgb(var(--tint-rgb)) 14%, #edeaf0);
+  --card: color-mix(in srgb, rgb(var(--tint-rgb)) 10%, #fcfbfd);
+  --raised: color-mix(in srgb, rgb(var(--tint-rgb)) 12%, #efedf2);
+}
+[data-theme="light"][data-tinted="1"] #view {
+  background: radial-gradient(120% 90% at 50% 22%, color-mix(in srgb, rgb(var(--tint-rgb)) 12%, transparent), transparent 72%);
+}

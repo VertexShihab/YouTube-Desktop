@@ -1,0 +1,193 @@
+/* YouTube views.
+   Uses YouTube's design tokens (--bg, --card, --text, --accent, --line, --r...)
+   from styles.css so the look stays consistent with the rest of the app. */
+
+.yt-page {
+  padding: 20px 28px 40px;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  color: var(--text);
+  min-height: 100%;
+  box-sizing: border-box;
+}
+.yt-page-title { font-size: 22px; font-weight: 700; margin: 0 0 4px; color: var(--text-strong); }
+.yt-shelf-title { font-size: 16px; font-weight: 650; margin: 0 0 10px; color: var(--text-strong); }
+.yt-empty, .yt-empty-small { color: var(--faint); padding: 18px 0; font-size: 14px; }
+.yt-error { color: var(--danger); background: var(--card); border: 1px solid var(--line); border-radius: var(--r-lg); padding: 16px 18px; font-size: 14px; word-break: break-word; }
+
+/* ---------- chips ---------- */
+.yt-chips { display: flex; gap: 8px; flex-wrap: wrap; }
+.yt-chip {
+  background: var(--card); color: var(--text);
+  border: 1px solid var(--line); border-radius: var(--pill);
+  padding: 6px 14px; font-size: 13px; cursor: pointer; font-family: inherit;
+}
+.yt-chip:hover { border-color: var(--line-2); }
+.yt-chip.active { background: var(--text-strong); color: var(--solid-ink); border-color: var(--text-strong); }
+
+/* ---------- shelves and cards ---------- */
+.yt-shelf { display: flex; flex-direction: column; }
+.yt-row {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+  gap: 16px;
+}
+.yt-card { display: flex; flex-direction: column; gap: 6px; text-decoration: none; color: inherit; min-width: 0; border-radius: var(--r-lg); padding: 6px; transition: background var(--fast) var(--ease); }
+.yt-card:hover { background: var(--card); }
+.yt-card-thumb { position: relative; width: 100%; aspect-ratio: 16 / 9; border-radius: var(--r); overflow: hidden; background: var(--card); }
+.yt-card-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.yt-card-thumb-empty { width: 100%; height: 100%; background: var(--bg-2); }
+.yt-card-dur {
+  position: absolute; right: 6px; bottom: 6px;
+  background: rgba(0, 0, 0, 0.82); color: #fff;
+  font-size: 12px; font-weight: 600; padding: 1px 5px; border-radius: 4px;
+}
+.yt-card-title { font-size: 14px; font-weight: 600; color: var(--text-strong); line-height: 1.3; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.yt-card-channel { font-size: 12.5px; color: var(--text-2); }
+.yt-card-meta { font-size: 12px; color: var(--faint); }
+
+/* ---------- search results ---------- */
+.yt-search-results { display: flex; flex-direction: column; gap: 10px; }
+.yt-row-item { display: flex; gap: 14px; text-decoration: none; color: inherit; padding: 8px; border-radius: var(--r-lg); }
+.yt-row-item:hover { background: var(--card); }
+.yt-row-item .yt-card-thumb { width: 246px; flex: 0 0 246px; }
+.yt-row-info { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.yt-channel-card { display: flex; gap: 14px; align-items: center; text-decoration: none; color: inherit; padding: 10px 8px; border-radius: var(--r-lg); }
+.yt-channel-card:hover { background: var(--card); }
+.yt-avatar { width: 64px; height: 64px; border-radius: 50%; overflow: hidden; background: var(--card); flex: 0 0 64px; }
+.yt-avatar img { width: 100%; height: 100%; object-fit: cover; }
+.yt-avatar-sm { width: 40px; height: 40px; flex-basis: 40px; }
+.yt-avatar-lg { width: 88px; height: 88px; flex-basis: 88px; }
+.yt-playlist-card { display: flex; flex-direction: column; gap: 6px; text-decoration: none; color: inherit; padding: 6px; border-radius: var(--r-lg); }
+.yt-playlist-card:hover { background: var(--card); }
+.yt-correction { font-size: 13px; color: var(--text-2); }
+.yt-more {
+  align-self: center; background: var(--card); color: var(--text);
+  border: 1px solid var(--line); border-radius: var(--pill);
+  padding: 9px 22px; font-size: 13px; cursor: pointer; font-family: inherit;
+}
+.yt-more:hover { border-color: var(--line-2); }
+.yt-more:disabled { opacity: 0.6; cursor: default; }
+
+/* ---------- watch page ---------- */
+.yt-watch { display: grid; grid-template-columns: minmax(0, 1fr) 380px; gap: 24px; align-items: start; }
+.yt-watch-main { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
+.yt-watch-side { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.yt-player-wrap { position: relative; width: 100%; aspect-ratio: 16 / 9; background: #000; border-radius: var(--r-lg); overflow: hidden; }
+.yt-video { width: 100%; height: 100%; display: block; background: #000; }
+.yt-player-status {
+  position: absolute; left: 12px; bottom: 12px;
+  background: rgba(0, 0, 0, 0.78); color: #fff; font-size: 12.5px;
+  padding: 5px 10px; border-radius: var(--r-sm);
+}
+.yt-toast {
+  position: absolute; right: 12px; bottom: 12px;
+  background: rgba(0, 0, 0, 0.82); color: #fff; font-size: 12.5px;
+  padding: 6px 12px; border-radius: var(--pill);
+}
+.yt-watch-header { display: flex; flex-direction: column; gap: 8px; }
+.yt-watch-title { font-size: 18px; font-weight: 700; margin: 0; color: var(--text-strong); line-height: 1.3; }
+.yt-watch-meta { font-size: 12.5px; color: var(--text-2); }
+.yt-watch-channel-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.yt-channel-link { display: flex; align-items: center; gap: 10px; text-decoration: none; color: inherit; min-width: 0; }
+.yt-channel-name { font-weight: 600; font-size: 14px; color: var(--text-strong); }
+.yt-channel-subs { font-size: 12px; color: var(--faint); }
+.yt-watch-actions { display: flex; gap: 8px; margin-left: auto; }
+.yt-btn {
+  background: var(--card); color: var(--text); border: 1px solid var(--line);
+  border-radius: var(--pill); padding: 7px 16px; font-size: 13px; cursor: pointer;
+  font-family: inherit; transition: border-color var(--fast) var(--ease), background var(--fast) var(--ease);
+}
+.yt-btn:hover { border-color: var(--line-2); }
+.yt-btn:disabled { opacity: 0.6; cursor: default; }
+.yt-subscribe { background: var(--text-strong); color: var(--solid-ink); border-color: var(--text-strong); font-weight: 600; }
+.yt-watch-controls { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; font-size: 13px; color: var(--text-2); }
+.yt-watch-controls select {
+  background: var(--card); color: var(--text); border: 1px solid var(--line);
+  border-radius: var(--r-sm); padding: 4px 8px; font-family: inherit; font-size: 13px; margin-left: 6px;
+}
+.yt-dl-progress { color: var(--accent); font-size: 12.5px; }
+.yt-description { background: var(--card); border: 1px solid var(--line); border-radius: var(--r); padding: 10px 14px; font-size: 13px; }
+.yt-description summary { cursor: pointer; color: var(--text-2); }
+.yt-description-text { white-space: pre-wrap; margin: 10px 0 0; font-family: inherit; font-size: 13px; line-height: 1.5; color: var(--text); }
+
+/* related list */
+.yt-related-title-heading { font-size: 14px; font-weight: 650; margin: 0 0 4px; color: var(--text-strong); }
+.yt-related { display: flex; gap: 10px; text-decoration: none; color: inherit; padding: 6px; border-radius: var(--r); }
+.yt-related:hover { background: var(--card); }
+.yt-related-thumb { position: relative; width: 168px; flex: 0 0 168px; aspect-ratio: 16 / 9; border-radius: var(--r-sm); overflow: hidden; background: var(--card); }
+.yt-related-thumb img { width: 100%; height: 100%; object-fit: cover; }
+.yt-related-info { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.yt-related-title { font-size: 13px; font-weight: 600; color: var(--text-strong); display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+
+/* ---------- comments ---------- */
+.yt-comments-root { margin-top: 6px; }
+.yt-comments { display: flex; flex-direction: column; gap: 14px; }
+.yt-comments-count { font-size: 15px; font-weight: 650; margin: 0; color: var(--text-strong); }
+.yt-comment { display: flex; gap: 10px; }
+.yt-comment-avatar { width: 36px; height: 36px; flex: 0 0 36px; border-radius: 50%; overflow: hidden; background: var(--card); }
+.yt-comment-avatar img { width: 100%; height: 100%; object-fit: cover; }
+.yt-comment-body { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.yt-comment-head { display: flex; align-items: center; gap: 8px; font-size: 12.5px; }
+.yt-comment-head strong { color: var(--text-strong); }
+.yt-comment-time { color: var(--faint); }
+.yt-badge { font-size: 11px; background: var(--accent-dim); color: var(--accent); border-radius: var(--pill); padding: 1px 8px; }
+.yt-comment-text { font-size: 13.5px; line-height: 1.5; white-space: pre-wrap; word-break: break-word; }
+.yt-comment-actions { display: flex; gap: 12px; font-size: 12px; color: var(--faint); align-items: center; }
+.yt-like-comment { background: none; border: none; color: var(--text-2); cursor: pointer; font-family: inherit; font-size: 12px; padding: 0; }
+.yt-like-comment:hover { color: var(--text-strong); }
+.yt-replies { display: flex; flex-direction: column; gap: 12px; padding-left: 18px; border-left: 2px solid var(--line); margin-top: 6px; }
+.yt-replies-more { background: none; border: none; color: var(--accent); cursor: pointer; font-family: inherit; font-size: 12.5px; padding: 2px 0; align-self: flex-start; }
+
+/* ---------- library / downloads ---------- */
+.yt-tabs { display: flex; gap: 8px; border-bottom: 1px solid var(--line); padding-bottom: 8px; flex-wrap: wrap; }
+.yt-tab { text-decoration: none; color: var(--text-2); font-size: 13.5px; padding: 6px 12px; border-radius: var(--pill); border: 1px solid transparent; }
+.yt-tab:hover { color: var(--text-strong); }
+.yt-tab.active { background: var(--card); color: var(--text-strong); border-color: var(--line); font-weight: 600; }
+.yt-library-section { display: flex; flex-direction: column; }
+.yt-video-lines { display: flex; flex-direction: column; gap: 2px; }
+.yt-video-line { display: flex; align-items: center; gap: 12px; text-decoration: none; color: inherit; padding: 8px 10px; border-radius: var(--r); font-size: 13.5px; }
+.yt-video-line:hover { background: var(--card); }
+.yt-video-line-title { font-weight: 600; color: var(--text-strong); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1 1 auto; }
+.yt-video-line-channel { color: var(--text-2); font-size: 12.5px; flex: 0 0 auto; }
+.yt-video-line-dur { color: var(--faint); font-size: 12px; flex: 0 0 auto; }
+.yt-download-item { display: flex; align-items: center; gap: 12px; background: var(--card); border: 1px solid var(--line); border-radius: var(--r); padding: 12px 14px; }
+.yt-download-info { display: flex; flex-direction: column; gap: 3px; min-width: 0; flex: 1 1 auto; }
+.yt-download-actions { display: flex; gap: 8px; }
+
+/* ---------- channel ---------- */
+.yt-channel-header { display: flex; gap: 16px; align-items: center; flex-wrap: wrap; }
+.yt-channel-info { display: flex; flex-direction: column; gap: 3px; min-width: 0; flex: 1 1 240px; }
+.yt-channel-handle { font-size: 13px; color: var(--text-2); }
+.yt-channel-desc { font-size: 13px; color: var(--text-2); white-space: pre-wrap; line-height: 1.45; }
+
+/* ---------- shorts ---------- */
+.yt-shorts-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 14px; }
+.yt-short-card { text-decoration: none; color: inherit; display: flex; flex-direction: column; gap: 6px; }
+.yt-short-thumb { aspect-ratio: 9 / 16; border-radius: var(--r-lg); overflow: hidden; background: var(--card); }
+.yt-short-thumb img { width: 100%; height: 100%; object-fit: cover; }
+
+/* ---------- settings ---------- */
+.yt-settings-page { max-width: 880px; }
+.yt-settings-section { background: var(--card); border: 1px solid var(--line); border-radius: var(--r-lg); padding: 14px 18px; display: flex; flex-direction: column; gap: 10px; }
+.yt-settings-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; font-size: 13.5px; color: var(--text); }
+.yt-settings-row select { background: var(--bg-2); color: var(--text); border: 1px solid var(--line); border-radius: var(--r-sm); padding: 4px 8px; font-family: inherit; }
+.yt-path { font-size: 12px; color: var(--text-2); word-break: break-all; }
+.yt-probe-table { border-collapse: collapse; width: 100%; font-size: 12.5px; }
+.yt-probe-table th { text-align: left; color: var(--text-2); font-weight: 600; padding: 5px 10px 5px 0; white-space: nowrap; vertical-align: top; }
+.yt-probe-table td { color: var(--text); padding: 5px 0; word-break: break-word; }
+
+/* ---------- search suggestions ---------- */
+#suggest .yt-suggest-item { padding: 8px 12px; cursor: pointer; font-size: 13.5px; color: var(--text); border-radius: var(--r-sm); }
+#suggest .yt-suggest-item:hover { background: var(--card); }
+
+/* ---------- narrow window ---------- */
+@media (max-width: 1100px) {
+  .yt-watch { grid-template-columns: minmax(0, 1fr); }
+  .yt-watch-side { order: 2; }
+}
+@media (max-width: 720px) {
+  .yt-page { padding: 14px 16px 32px; }
+  .yt-row-item .yt-card-thumb { width: 160px; flex-basis: 160px; }
+}
