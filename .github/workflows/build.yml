@@ -65,25 +65,22 @@ jobs:
         with:
           name: YouTube ${{ github.ref_name }}
           body: |
-            YouTube for Windows, rebuilt as a native app. This is a
-            clean start: the old app source, history and releases
-            were removed, and versioning restarts at 1.0.0.
-
-            ## What's new in 1.0.0
-            - Native Rust + Tauri app that talks to YouTube's
-              InnerTube API directly. No YouTube website is loaded
-              in a webview.
-            - Home, Search, Watch, Shorts, Subscriptions, Library,
-              Channels, Playlists and Downloads (offline video).
-            - Google sign-in through an embedded sign-in window,
-              for your feed, subscriptions, likes and history.
-              Browsing and search also work signed out.
-            - Ads are filtered out of InnerTube responses before
-              the UI sees them, and SponsorBlock segments are
-              skipped during playback.
-            - Liquid Glass shell with light/dark themes, accent
-              colors, mini player, theater mode and aspect ratio
-              controls over the player.
+            ## What's new in 1.0.1
+            - Playback now tries the direct stream URL first and
+              only falls back to the local media proxy if that
+              fails. HLS streams still go through the proxy.
+            - Long videos and downloads are no longer cut off by a
+              fixed total timeout; only connect and read gaps are
+              bounded.
+            - Fixed the local proxy being blocked by WebView2
+              private-network checks.
+            - Quality changes after a stream refresh now use the
+              fresh stream list.
+            - Video errors show a clearer reason.
+            - Build fixes: removed the failing artifact uploads
+              (installers are published here as release assets),
+              updated the checkout action, and cleared the Rust
+              compiler warning.
 
             ## Honest notes
             - Sign-in uses YouTube's unofficial web API. It may

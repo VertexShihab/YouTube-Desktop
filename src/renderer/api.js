@@ -6,7 +6,7 @@ const MIRRORS = [
 ];
 
 const API_PATH = "/api/v1/app";
-const UA = "YouTube-Desktop/1.0.0";
+const UA = "YouTube-Desktop/1.0.1";
 const TOKEN_KEY = "youtube.token";
 
 let base = localStorage.getItem("youtube.base") || null;

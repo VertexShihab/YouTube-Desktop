@@ -6173,7 +6173,7 @@ dependencies = [
 
 [[package]]
 name = "youtube-core"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -6198,7 +6198,7 @@ dependencies = [
 
 [[package]]
 name = "youtube-tauri"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "reqwest 0.12.28",
  "serde",
