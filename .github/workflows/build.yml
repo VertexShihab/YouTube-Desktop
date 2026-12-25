@@ -14,7 +14,7 @@ jobs:
     runs-on: windows-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Verify version stamp
         shell: bash
@@ -97,19 +97,3 @@ jobs:
           files: |
             target/release/bundle/nsis/*.exe
             target/release/bundle/msi/*.msi
-
-      - name: Upload MSI installer
-        continue-on-error: true
-        uses: actions/upload-artifact@v4
-        with:
-          name: YouTube-windows-msi
-          path: target/release/bundle/msi/*.msi
-          retention-days: 1
-
-      - name: Upload NSIS installer
-        continue-on-error: true
-        uses: actions/upload-artifact@v4
-        with:
-          name: YouTube-windows-exe
-          path: target/release/bundle/nsis/*.exe
-          retention-days: 1

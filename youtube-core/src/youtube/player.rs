@@ -285,7 +285,8 @@ pub fn player_details(resp: &Value, video_id: &str) -> VideoDetails {
 /// sign-in, and `Err(YtError::NoPlayableFormat)` when no client produced a format.
 pub async fn resolve_stream(client: &InnertubeClient, http: &reqwest::Client, solver: &Solver, video_id: &str, session: Option<&Session>, max_height: u32) -> Result<PlayerInfo, YtError> {
     let mut info = PlayerInfo { video_id: video_id.to_owned(), ..Default::default() };
-    let mut last_refusal: Option<YtError> = None;
+    // Assigned on every VISIONOS path below that does not return early.
+    let mut last_refusal: Option<YtError>;
 
     // 1. VISIONOS: direct URLs for video + audio, plus HLS.
     match player_raw(client, &VISIONOS, video_id, None).await {
