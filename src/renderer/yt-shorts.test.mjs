@@ -247,3 +247,170 @@ test("fix4 skeleton slide is full player geometry, crop rides first paint", () =
   assert.ok(player.includes('data-short-id="b"'));
   assert.equal((player.match(/yt-short-slide loading active/g) || []).length, 1);
 });
+
+/* ---- launch rotation: same first reel on every app reopen ---- */
+
+function fakeStore() {
+  const map = new Map();
+  return {
+    map,
+    getItem: (k) => (map.has(k) ? map.get(k) : null),
+    setItem: (k, v) => map.set(k, String(v)),
+    removeItem: (k) => map.delete(k),
+  };
+}
+const launchFeed = () =>
+  Array.from({ length: 20 }, (_, i) => ({
+    id: `reel${String(i).padStart(2, "0")}`,
+    title: `Reel ${i}`,
+    thumbnails: [{ url: `https://i.ytimg.com/vi/reel${i}/oardefault.jpg`, width: 405, height: 720 }],
+  }));
+
+test("launch rotation: 5 launches on the same cached feed open on 5 different reels", () => {
+  const store = fakeStore();
+  const feed = launchFeed();
+  const firsts = [];
+  // Deterministic rolls, including repeats: memory, not luck,
+  // must keep consecutive openers apart.
+  const rolls = [0.42, 0.42, 0.9, 0.42, 0.05];
+  for (let launch = 0; launch < 5; launch++) {
+    const rotation = shorts.createShortsLaunchRotation({
+      store,
+      random: () => rolls[launch],
+      incognito: () => false,
+    });
+    const rotated = rotation.rotate(feed);
+    firsts.push(rotated[0].id);
+    // Whole list rotated, nothing dropped/duplicated: the
+    // next-scroll sequence differs from last launch's too.
+    assert.equal(rotated.length, feed.length);
+    assert.deepEqual([...rotated.map((x) => x.id)].sort(), feed.map((x) => x.id).sort());
+    const at = feed.findIndex((x) => x.id === rotated[0].id);
+    assert.deepEqual(
+      rotated.map((x) => x.id),
+      [...feed.slice(at), ...feed.slice(0, at)].map((x) => x.id)
+    );
+    // Opener stays inside the head window.
+    assert.ok(at < shorts.SHORTS_ROTATE_WINDOW, `offset ${at}`);
+  }
+  assert.equal(new Set(firsts).size, 5, `firsts ${firsts.join(",")}`);
+  for (let i = 1; i < firsts.length; i++) assert.notEqual(firsts[i], firsts[i - 1]);
+  const persisted = shorts.readShortsLaunchState(store);
+  assert.equal(persisted.count, 5);
+  assert.equal(persisted.lastFirstId, firsts[4]);
+  assert.deepEqual(persisted.recentFirstIds, [...firsts].reverse());
+});
+
+test("launch rotation: first launch with the fix already skips the stale head", () => {
+  const store = fakeStore();
+  const feed = launchFeed();
+  const first = shorts.createShortsLaunchRotation({ store, random: () => 0.9, incognito: () => false });
+  const firstId = first.rotate(feed)[0].id;
+  assert.notEqual(firstId, feed[0].id);
+  const second = shorts.createShortsLaunchRotation({ store, random: () => 0.9, incognito: () => false });
+  assert.notEqual(second.rotate(feed)[0].id, firstId);
+});
+
+test("launch rotation: same-session reopen keeps position, never re-rotates", () => {
+  const store = fakeStore();
+  shorts.writeShortsLaunchState({ count: 3, recentFirstIds: ["reel00"], lastFirstId: "reel00" }, store);
+  const rotation = shorts.createShortsLaunchRotation({ store, random: () => 0.5, incognito: () => false });
+  const feed = launchFeed();
+  const opened = rotation.rotate(feed);
+  assert.notEqual(opened[0].id, "reel00");
+  // User scrolled to index 3, left Shorts, reopened in the same
+  // session: a refresh fetch must come back untouched and the
+  // resumed slide is still index 3.
+  const refresh = rotation.rotate(feed);
+  assert.equal(refresh, feed);
+  const html = shorts.renderShortsPlayer(opened, { startIndex: 3 });
+  assert.equal((html.match(/yt-short-slide loading active/g) || []).length, 1);
+  const activeAt = html.indexOf("yt-short-slide loading active");
+  assert.ok(html.slice(activeAt, activeAt + 200).includes(`data-short-id="${opened[3].id}"`));
+  // Only one launch was recorded despite the second call.
+  assert.equal(shorts.readShortsLaunchState(store).count, 4);
+});
+
+test("launch rotation: rotated opener paints its poster instantly", () => {
+  const store = fakeStore();
+  shorts.writeShortsLaunchState({ count: 1, recentFirstIds: ["reel00"], lastFirstId: "reel00" }, store);
+  const rotation = shorts.createShortsLaunchRotation({ store, random: () => 0.5, incognito: () => false });
+  const rotated = rotation.rotate(launchFeed());
+  const opener = rotated[0];
+  assert.notEqual(opener.id, "reel00");
+  const html = shorts.renderShortsPlayer(rotated, { startIndex: 0 });
+  const slideStart = html.indexOf('<section class="yt-short-slide');
+  const firstSlide = html.slice(slideStart, html.indexOf("<section", slideStart + 1));
+  assert.ok(firstSlide.includes("loading active"));
+  assert.ok(firstSlide.includes(`data-short-id="${opener.id}"`));
+  // Poster is in the first paint, eager + high priority + sync
+  // decode, and it is the rotated opener's own poster.
+  assert.ok(firstSlide.includes(`class="yt-short-poster" src="${shorts.posterUrl(opener)}"`));
+  assert.ok(firstSlide.includes('loading="eager"'));
+  assert.ok(firstSlide.includes('fetchpriority="high"'));
+  assert.ok(firstSlide.includes('decoding="sync"'));
+});
+
+test("launch rotation: tiny feeds alternate, single/empty stay put, incognito persists nothing", () => {
+  const two = [{ id: "a" }, { id: "b" }];
+  let state = null;
+  const seq = [];
+  for (let i = 0; i < 4; i++) {
+    const r = shorts.rotateShortsForLaunch(two, state || { count: 0, recentFirstIds: [] }, () => 0.5);
+    seq.push(r.firstId);
+    state = r.state;
+  }
+  assert.deepEqual(seq, ["b", "a", "b", "a"]);
+  assert.equal(shorts.rotateShortsForLaunch([{ id: "x" }], state, () => 0.5).firstId, "x");
+  assert.deepEqual(shorts.rotateShortsForLaunch([], state).items, []);
+  // Corrupt persisted state is ignored, not fatal.
+  const store = fakeStore();
+  store.setItem(shorts.SHORTS_LAUNCH_KEY, "{nope");
+  assert.deepEqual(shorts.readShortsLaunchState(store).recentFirstIds, []);
+  // Incognito: varies the opener, writes nothing.
+  const privStore = fakeStore();
+  const priv = shorts.createShortsLaunchRotation({ store: privStore, random: () => 0.5, incognito: () => true });
+  assert.notEqual(priv.rotate(launchFeed())[0].id, "reel00");
+  assert.equal(privStore.map.size, 0);
+});
+
+test("launch rotation: idle prefetch warms the rotated opener, not the feed head", async () => {
+  const store = fakeStore();
+  const feed = launchFeed();
+  shorts.writeShortsLaunchState(
+    { count: 2, recentFirstIds: [feed[0].id], lastFirstId: feed[0].id },
+    store
+  );
+  const prevStorage = globalThis.localStorage;
+  const prevImage = globalThis.Image;
+  const warmedSrcs = [];
+  globalThis.localStorage = store;
+  globalThis.Image = class {
+    set src(url) {
+      warmedSrcs.push(url);
+      queueMicrotask(() => this.onerror?.());
+    }
+  };
+  try {
+    const api = {
+      shortsFeed: async () => ({ items: feed, continuation: "NEXT" }),
+      watch: async () => ({ streams: [{ kind: "progressive", url: "https://v/x.mp4", height: 1280 }] }),
+    };
+    assert.equal(await shorts.prefetchShortsIdle(api), true);
+    const stats = shorts.shortsCacheStats();
+    assert.equal(stats.launchRotated, true);
+    assert.notEqual(stats.feedActiveId, feed[0].id);
+    assert.equal(stats.feedActiveId, stats.launchFirstId);
+    // The rotated opener's poster was warmed during prefetch, so
+    // the first sidebar open paints it instantly.
+    const opener = feed.find((x) => x.id === stats.feedActiveId);
+    assert.ok(warmedSrcs.includes(shorts.posterUrl(opener)), warmedSrcs.join(" "));
+    // Launch recorded for the next app start.
+    assert.equal(shorts.readShortsLaunchState(store).lastFirstId, stats.feedActiveId);
+    assert.equal(shorts.readShortsLaunchState(store).count, 3);
+  } finally {
+    globalThis.localStorage = prevStorage;
+    if (prevImage === undefined) delete globalThis.Image;
+    else globalThis.Image = prevImage;
+  }
+});

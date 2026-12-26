@@ -863,3 +863,28 @@ body.reduce-motion .yt-upnext-sk-thumb { animation: none; }
 .yt-watch-load-out { opacity: 0; pointer-events: none; }
 body.reduce-motion .yt-watch-load { transition: none; }
 .yt-watch-loading .yt-watch-channel-row { min-height: 40px; }
+/* Initial disc matches the avatar slot, so the decode-swap to the
+   real avatar moves nothing beside it. */
+.yt-watch-channel-row .yt-initial { flex-basis: 40px; width: 40px; height: 40px; }
+.yt-watch-channel-row .yt-channel-subs { min-height: 15px; }
+
+/* Fix5 single-paint watch: the shell reserves the exact geometry
+   details fill in place, so late data causes no reflow of visible
+   blocks. Reserve pills are invisible spans with pill geometry;
+   the description host and comments root keep their min-height
+   after the fill (content grows below the fold, tops stay put). */
+.yt-reserve { visibility: hidden; }
+.yt-watch-channel-row .wp-pill { min-height: 40px; box-sizing: border-box; }
+.yt-watch-load-error .yt-reserve { display: none; }
+.wp-meta { min-height: 19px; }
+.yt-title-reserve { min-height: 55px; }
+.yt-title-reserve .sk-line { display: block; margin-top: 8px; }
+.yt-watch-channel-row { min-height: 40px; }
+.yt-desc-host { min-height: 95px; margin-top: 16px; }
+.yt-desc-host.yt-desc-empty { min-height: 0; margin-top: 0; }
+.yt-desc-host .yt-description { margin-top: 0; }
+.yt-description-reserve { min-height: 95px; box-sizing: border-box; }
+.yt-description-reserve .sk-line { margin: 6px 0; }
+.yt-comments-root { min-height: 187px; }
+.yt-comments-reserve .sk-line { margin: 10px 0; }
+.yt-comments-reserve .sk-line.short { max-width: 220px; }

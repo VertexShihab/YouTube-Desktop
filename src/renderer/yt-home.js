@@ -28,7 +28,6 @@ import {
   heroSlides,
   initialDisc,
   listContinue,
-  skeletonHome,
   emptyState,
   errorState,
   wireStateActions,
@@ -129,7 +128,7 @@ export function thumbnailSrcset(video, { portrait = false } = {}) {
  * blocks inline onerror). No backend thumb still renders the first
  * derived URL instead of an empty black box.
  */
-export function thumbImg(video, thumb, { portrait = false, eager = false } = {}) {
+export function thumbImg(video, thumb, { portrait = false, eager = false, priority = false } = {}) {
   // Drop the derived variant the backend already gave us (same file
   // name, signed or not) so a broken backend thumb does not retry it.
   const backendFile = (String(thumb || "").match(/\/([\w-]+)\.jpg(?:\?|$)/) || [])[1] || "";
@@ -144,8 +143,8 @@ export function thumbImg(video, thumb, { portrait = false, eager = false } = {})
     `<img src="${escapeHtml(src)}"` +
     (srcset ? ` srcset="${srcset}" sizes="${sizes}"` : "") +
     (fallbacks.length ? ` data-thumb-fallback="${escapeHtml(fallbacks.join("|"))}"` : "") +
-    ` alt="" loading="${eager ? "eager" : "lazy"}"` +
-    (eager ? ` fetchpriority="high"` : "") +
+    ` alt="" loading="${eager || priority ? "eager" : "lazy"}"` +
+    (priority ? ` fetchpriority="high"` : "") +
     ` decoding="async" referrerpolicy="no-referrer" />`
   );
 }
@@ -247,7 +246,7 @@ export function renderVideoCard(video, opts = {}) {
   return (
     `<a class="yt-card" href="${href}" data-video-id="${escapeHtml(v.id)}" data-hover-preview>` +
     `<div class="yt-card-thumb">` +
-    (thumbImg(v, thumb, { eager: !!opts.eager }) || `<div class="yt-card-thumb-empty"></div>`) +
+    (thumbImg(v, thumb, { eager: !!opts.eager, priority: opts.priority ?? !!opts.eager }) || `<div class="yt-card-thumb-empty"></div>`) +
     (dur ? `<span class="yt-card-dur${live ? " live" : ""}">${escapeHtml(dur)}</span>` : "") +
     bar +
     `</div>` +
@@ -285,7 +284,7 @@ export function renderShortCard(video, opts = {}) {
   return (
     `<a class="yt-short-card" href="#/watch/${escapeHtml(v.id)}" data-video-id="${escapeHtml(v.id)}" data-hover-preview>` +
     `<div class="yt-short-thumb">` +
-    (thumbImg(v, thumb, { portrait: true, eager: !!opts.eager }) || `<div class="yt-card-thumb-empty"></div>`) +
+    (thumbImg(v, thumb, { portrait: true, eager: !!opts.eager, priority: opts.priority ?? !!opts.eager }) || `<div class="yt-card-thumb-empty"></div>`) +
     `</div>` +
     `<div class="yt-short-title">${escapeHtml(v.title || "")}</div>` +
     (views ? `<div class="yt-short-views yt-card-meta">${escapeHtml(views)}</div>` : "") +
@@ -304,7 +303,11 @@ export function isShortsShelf(shelf) {
 /** A feed section: normal videos in the 4-across grid, Shorts in
  *  their portrait shelf — exactly one row (SHORTS_ROW_MAX cards,
  *  CSS hides past the row at narrower widths). opts.eagerFirstRow
- *  marks the first row eager + fetchpriority high; rest lazy. */
+ *  marks the first two rows eager (the first viewport under the
+ *  hero: lazy thumbs there decode-pop after the paint) with the
+ *  first row fetchpriority high; opts.eagerAll (feed appends,
+ *  painted 2400px ahead of the scroll) makes the whole block
+ *  eager so it is decoded before it scrolls into view. */
 export function renderShelf(shelf, index = 0, opts = {}) {
   const s = shelf || {};
   const videos = Array.isArray(s.videos) ? s.videos : [];
@@ -315,7 +318,7 @@ export function renderShelf(shelf, index = 0, opts = {}) {
       `<div class="yt-shelf-head"><span class="yt-shorts-mark">${icon("bolt", 16)}</span><h2>Shorts</h2></div>` +
       `<div class="yt-shorts-grid">${videos
         .slice(0, SHORTS_ROW_MAX)
-        .map((v, i) => renderShortCard(v, { eager: !!opts.eagerFirstRow && i < SHORTS_ROW_MAX }))
+        .map((v, i) => renderShortCard(v, { eager: !!opts.eagerAll || (!!opts.eagerFirstRow && i < SHORTS_ROW_MAX), priority: !!opts.eagerFirstRow && i < 4 }))
         .join("")}</div>` +
       `</section>`
     );
@@ -325,7 +328,7 @@ export function renderShelf(shelf, index = 0, opts = {}) {
     `<section class="section yt-shelf">` +
     (title ? `<div class="yt-shelf-head"><h2>${escapeHtml(title)}</h2></div>` : "") +
     `<div class="yt-feed-grid">${videos
-      .map((v, i) => renderVideoCard(v, { eager: !!opts.eagerFirstRow && i < 4 }))
+      .map((v, i) => renderVideoCard(v, { eager: !!opts.eagerAll || (!!opts.eagerFirstRow && i < 8), priority: !!opts.eagerFirstRow && i < 4 }))
       .join("")}</div>` +
     `</section>`
   );
@@ -457,6 +460,8 @@ export function renderContinueShelf(entries) {
       renderVideoCard(e.video, {
         href: `#/watch/${escapeHtml(e.video.id)}${e.t > 0 ? `?t=${e.t}` : ""}`,
         progress: e.progress,
+        eager: true,
+        priority: true,
       })
     )
     .join("");
@@ -465,6 +470,60 @@ export function renderContinueShelf(entries) {
     `<div class="yt-shelf-head"><h2>Continue watching</h2>` +
     `<a class="sec-link" href="#/history">See more</a></div>` +
     `<div class="yt-feed-grid">${cards}</div></section>`
+  );
+}
+
+/* --------------------- first-paint skeleton ----------------------- */
+// One home-shaped skeleton at the final geometry, shared by the
+// boot splash (index.html, same markup), the cold no-cache paint
+// and the Continue Watching placeholder: hero / chips / continue
+// / feed at their settled tops and card heights (card body with
+// the 36px avatar disc + reserved text block), so content
+// replaces it in place instead of shifting the page. The old
+// skeletonHome (yt-shell) had no chips or continue row at all:
+// boot splash -> skeleton -> home moved everything twice.
+const skCard = () =>
+  `<div class="yt-card sk"><div class="sk-thumb yt-sk-card-thumb"></div>` +
+  `<div class="yt-card-body"><div class="yt-sk-ava"></div>` +
+  `<div class="yt-card-text"><div class="sk-line"></div><div class="sk-line short"></div></div></div></div>`;
+
+/** Continue Watching placeholder shelf: final head + card geometry,
+ *  replaced in place when account history lands (or removed when
+ *  it settles empty). Carries .yt-continue so paintContinue finds
+ *  and replaces it like a painted row. */
+export function renderContinuePlaceholder() {
+  return (
+    `<section class="section yt-shelf yt-continue yt-continue-placeholder" aria-hidden="true">` +
+    `<div class="yt-shelf-head"><h2>Continue watching</h2><span class="sec-link">See more</span></div>` +
+    `<div class="yt-feed-grid">${skCard().repeat(CONTINUE_ROW_MAX)}</div></section>`
+  );
+}
+
+/**
+ * Reserve the Continue Watching row on the first paint? Known
+ * entries paint for real; with none known yet, reserve only
+ * while account history is still in flight for a signed-in user
+ * (it usually brings the row). Signed out / incognito / history
+ * settled: no reserve, so no shelf paints and vanishes. boot.js
+ * makes the same call pre-paint for the boot splash from the
+ * disk copies. Pure.
+ */
+export function shouldReserveContinue({ signedIn = false, incognito = false, knownCount = 0, historyPending = false } = {}) {
+  if (incognito || knownCount > 0) return false;
+  return !!signedIn && !!historyPending;
+}
+
+/** Cold home skeleton (no disk/session paint): the boot splash
+ *  geometry, continue row only when it will exist. */
+export function renderHomeSkeleton({ reserveContinue = false } = {}) {
+  return (
+    `<div class="yt-home">` +
+    `<div class="hero sk"><div class="hero-info"><div class="sk-line wide"></div><div class="sk-line"></div><div class="sk-line short"></div></div></div>` +
+    `<div class="yt-chips-wrap"><div class="yt-chips">${`<span class="sk-chip"></span>`.repeat(6)}</div></div>` +
+    `<div id="yt-home-feed">` +
+    (reserveContinue ? renderContinuePlaceholder() : "") +
+    `<section class="section yt-shelf"><div class="yt-feed-grid">${skCard().repeat(4)}</div></section>` +
+    `</div></div>`
   );
 }
 
@@ -802,7 +861,7 @@ export function renderFeedBlocks(blocks, opts = {}) {
       renderShelf(
         { title: b.title, kind: b.kind === "shorts" ? "shorts" : undefined, videos: b.videos },
         i,
-        { eagerFirstRow: !!opts.eagerFirstShelf && i === 0 }
+        { eagerFirstRow: !!opts.eagerFirstShelf && i === 0, eagerAll: !!opts.eagerAll }
       )
     )
     .filter(Boolean)
@@ -831,7 +890,7 @@ export function renderHomePage(page, continueEntries = [], opts = {}) {
   const rendered = opts.feedHtml != null
     ? stripPaintClasses(opts.feedHtml)
     : renderFeedShelves(shelves, {
-        eagerFirstShelf: !(continueEntries || []).length,
+        eagerFirstShelf: true,
         rhythm: opts.rhythm,
         flush: opts.flush,
       });
@@ -848,7 +907,7 @@ export function renderHomePage(page, continueEntries = [], opts = {}) {
     `<div class="yt-home">` +
     renderHero(slides) +
     renderChips(p.chips) +
-    `<div id="yt-home-feed">${renderContinueShelf(continueEntries)}${body}</div>` +
+    `<div id="yt-home-feed">${renderContinueShelf(continueEntries) || (opts.continuePlaceholder ? renderContinuePlaceholder() : "")}${body}</div>` +
     `<div id="yt-home-sentinel" class="yt-feed-sentinel" aria-hidden="true"></div>` +
     `<div id="yt-home-status" class="yt-feed-status" role="status"></div>` +
     `</div>`
@@ -1210,10 +1269,165 @@ export function ingestShortsSupply(state, feed) {
 /* ------------------------------- mount ------------------------------ */
 
 function skeletonFeedOnly() {
-  return `<section class="section yt-feed-skeleton"><div class="yt-feed-grid">${Array.from(
-    { length: 8 },
-    () => `<div class="yt-card sk"><div class="sk-thumb"></div><div class="sk-line"></div><div class="sk-line short"></div></div>`
-  ).join("")}</div></section>`;
+  // Final card geometry (skCard), so the append skeleton occupies
+  // exactly the height the arriving cards will: no scroll jump
+  // when it is swapped out at the feed bottom.
+  return `<section class="section yt-feed-skeleton"><div class="yt-feed-grid">${skCard().repeat(8)}</div></section>`;
+}
+
+/* ------------------- in-place repaint (no flicker) ------------------ */
+// A repaint (explicit reload, online retry, session restore over a
+// painted home, chip return) used to replace root.innerHTML
+// wholesale: every thumbnail <img> was recreated, so even
+// HTTP-cached thumbs decode-flashed and the feed blanked for a
+// frame. Instead the new tree is built detached and every card
+// whose video id is already painted is transplanted into it —
+// same node, same img element — with text/badge/progress updated
+// and the thumb src touched only when it actually changed. New
+// cards paint fresh; vanished cards drop with the old tree.
+
+/** Which old card each new card reuses, by kind+id, in order.
+ *  Pure: keys are "cont:<id>" / "feed:<id>" / "short:<id>". */
+export function planCardReuse(oldKeys, newKeys) {
+  const queues = new Map();
+  (oldKeys || []).forEach((key, i) => {
+    if (!queues.has(key)) queues.set(key, []);
+    queues.get(key).push(i);
+  });
+  return (newKeys || []).map((key) => {
+    const queue = queues.get(key);
+    return queue && queue.length ? queue.shift() : -1;
+  });
+}
+
+const cardKind = (el) =>
+  el.closest?.(".yt-continue") ? "cont" : el.classList?.contains("yt-short-card") ? "short" : "feed";
+const cardKey = (el) => `${cardKind(el)}:${el.dataset.videoId}`;
+
+function syncImg(oldImg, newImg) {
+  if (!oldImg || !newImg) return;
+  let srcChanged = false;
+  for (const attr of ["src", "srcset", "sizes", "data-thumb-fallback", "loading", "fetchpriority"]) {
+    const next = newImg.getAttribute(attr);
+    if (oldImg.getAttribute(attr) === next) continue;
+    if (attr === "src") srcChanged = true;
+    if (next == null) oldImg.removeAttribute(attr);
+    else oldImg.setAttribute(attr, next);
+  }
+  // A changed src must re-run the fade wiring (the old load
+  // listener was once-only); an unchanged src keeps its loaded
+  // state, so no opacity restart.
+  if (srcChanged) oldImg.classList.remove("img-fade", "loaded");
+}
+
+function updateCardInPlace(oldCard, newCard) {
+  if (oldCard.tagName === "A" && newCard.tagName === "A") {
+    const href = newCard.getAttribute("href");
+    if (href && oldCard.getAttribute("href") !== href) oldCard.setAttribute("href", href);
+  }
+  const previewing = oldCard.classList.contains("previewing");
+  oldCard.className = newCard.className + (previewing ? " previewing" : "");
+  // Text block: replace only when its structure changed (channel
+  // or meta line appeared/vanished); otherwise update in place.
+  const oldText = oldCard.querySelector(".yt-card-text");
+  const newText = newCard.querySelector(".yt-card-text");
+  if (oldText && newText) {
+    const shape = (el) => [...el.children].map((c) => c.className).join("|");
+    if (shape(oldText) !== shape(newText)) oldText.innerHTML = newText.innerHTML;
+    else [...oldText.children].forEach((el, i) => {
+      if (el.textContent !== newText.children[i].textContent) el.textContent = newText.children[i].textContent;
+    });
+  }
+  for (const sel of [".yt-short-title", ".yt-short-views"]) {
+    const a = oldCard.querySelector(sel), b = newCard.querySelector(sel);
+    if (a && b && a.textContent !== b.textContent) a.textContent = b.textContent;
+  }
+  // Thumbnail img: reuse the element; swap the whole thumb box
+  // content only when an img appears where there was none (or
+  // the reverse), keeping any live preview video.
+  const oldThumb = oldCard.querySelector(".yt-card-thumb, .yt-short-thumb");
+  const newThumb = newCard.querySelector(".yt-card-thumb, .yt-short-thumb");
+  if (oldThumb && newThumb) {
+    const oldImg = oldThumb.querySelector("img");
+    const newImg = newThumb.querySelector("img");
+    if (oldImg && newImg) syncImg(oldImg, newImg);
+    else if (newImg && !oldImg) oldThumb.prepend(newImg);
+    else if (oldImg && !newImg) oldImg.remove();
+    // Duration badge + progress bar follow the new card.
+    for (const sel of [".yt-card-dur", ".yt-card-progress"]) {
+      const a = oldThumb.querySelector(sel), b = newThumb.querySelector(sel);
+      if (a && b) { a.className = b.className; a.innerHTML = b.innerHTML; }
+      else if (b) oldThumb.append(b);
+      else if (a) a.remove();
+    }
+  }
+  // Channel avatar: same-kind update, else swap the node.
+  const oldAva = oldCard.querySelector(".yt-chan-ava, .yt-initial");
+  const newAva = newCard.querySelector(".yt-chan-ava, .yt-initial");
+  if (oldAva && newAva) {
+    if (oldAva.tagName === "IMG" && newAva.tagName === "IMG") syncImg(oldAva, newAva);
+    else if (oldAva.outerHTML !== newAva.outerHTML) oldAva.replaceWith(newAva);
+  }
+  return oldCard;
+}
+
+/**
+ * Transplant painted cards (and the hero backdrop layers, when
+ * the slide is the same) from oldRoot into the detached newRoot.
+ * Returns { reused, total } card counts.
+ */
+export function transplantHomeCards(oldRoot, newRoot) {
+  if (!oldRoot?.querySelectorAll || !newRoot?.querySelectorAll) return { reused: 0, total: 0 };
+  const oldCards = [...oldRoot.querySelectorAll(".yt-card[data-video-id], .yt-short-card[data-video-id]")];
+  const newCards = [...newRoot.querySelectorAll(".yt-card[data-video-id], .yt-short-card[data-video-id]")];
+  const plan = planCardReuse(oldCards.map(cardKey), newCards.map(cardKey));
+  let reused = 0;
+  newCards.forEach((newCard, i) => {
+    const oldCard = plan[i] >= 0 ? oldCards[plan[i]] : null;
+    if (!oldCard) return;
+    updateCardInPlace(oldCard, newCard);
+    newCard.replaceWith(oldCard);
+    reused++;
+  });
+  // Hero backdrop: same slide -> keep the painted layers (the
+  // hi-res upgrade already landed there); a new slide paints its
+  // own inline backdrop as before.
+  const oldHero = oldRoot.querySelector("#yt-hero");
+  const newHero = newRoot.querySelector("#yt-hero");
+  const slideHref = (hero) => hero?.querySelector(".hero-info .btn.primary")?.getAttribute("href") || "";
+  if (oldHero && newHero && slideHref(oldHero) && slideHref(oldHero) === slideHref(newHero)) {
+    const oldBgs = [...oldHero.querySelectorAll(".hero-bg")];
+    const newBgs = [...newHero.querySelectorAll(".hero-bg")];
+    oldBgs.forEach((bg, i) => { if (newBgs[i]) newBgs[i].replaceWith(bg); });
+  }
+  return { reused, total: newCards.length };
+}
+
+/** paintPage's img-fade wiring, scoped to a subtree: appends used
+ *  to call paintPage(root), rescanning every img in the feed on
+ *  every page (a long frame that grew with the feed). */
+export function fadeNewImgs(scope) {
+  if (!scope?.querySelectorAll) return;
+  scope.querySelectorAll("img:not(.img-fade)").forEach((img) => {
+    img.classList.add("img-fade");
+    const done = () => img.classList.add("loaded");
+    if (img.complete) done();
+    else {
+      img.addEventListener("load", done, { once: true });
+      img.addEventListener("error", () => { img.classList.add("img-broken"); done(); }, { once: true });
+    }
+  });
+}
+
+/** Append section HTML to the feed, returning the new nodes so
+ *  fade/DeArrow work scopes to them instead of the whole feed. */
+function appendFeedHtml(feed, html) {
+  const tmp = document.createElement("div");
+  tmp.innerHTML = html;
+  const nodes = [...tmp.children];
+  feed.append(...nodes);
+  nodes.forEach((node) => fadeNewImgs(node));
+  return nodes;
 }
 
 /* Home session: leaving Home and coming back within the session
@@ -1272,6 +1486,11 @@ export async function mountHome(root, deps = {}) {
   // anchor re-aligns the same card to the same offset instead.
   // Only back/forward (or same-hash preserve) restores the place;
   // a fresh Home click starts at the top of the restored feed.
+  let historyPending = !isIncognito() && !!api.history;
+  const reserveContinue = () => shouldReserveContinue({
+    signedIn: !!deps.signedIn, incognito: isIncognito(),
+    knownCount: continueEntries.length, historyPending,
+  });
   let restoreAnchor = deps.restoreScroll === false ? null : session?.anchor || null;
   let anchorApplied = false;
   let userScrolled = false; // wheel/touch/key since mount: stop re-aligning
@@ -1298,12 +1517,20 @@ export async function mountHome(root, deps = {}) {
       const feed = feedEl();
       if (!view || !feed || !(view.scrollTop > 0)) return null;
       const viewTop = view.getBoundingClientRect().top;
-      for (const el of feed.querySelectorAll("[data-video-id]")) {
-        if (el.closest(".yt-continue")) continue;
-        const rect = el.getBoundingClientRect();
-        if (rect.height && rect.bottom > viewTop) {
-          return { videoId: el.dataset.videoId, offset: Math.round(rect.top - viewTop), scrollTop: view.scrollTop };
-        }
+      // Binary search: card tops are monotonic in DOM order, and a
+      // linear scan forced a rect read on every card above the
+      // viewport on each append (a long frame deep in the feed).
+      const cards = [...feed.querySelectorAll("[data-video-id]")]
+        .filter((el) => !el.closest(".yt-continue"));
+      let lo = 0, hi = cards.length - 1, found = null;
+      while (lo <= hi) {
+        const mid = (lo + hi) >> 1;
+        const rect = cards[mid].getBoundingClientRect();
+        if (rect.height && rect.bottom > viewTop) { found = { el: cards[mid], rect }; hi = mid - 1; }
+        else lo = mid + 1;
+      }
+      if (found) {
+        return { videoId: found.el.dataset.videoId, offset: Math.round(found.rect.top - viewTop), scrollTop: view.scrollTop };
       }
       return { videoId: null, offset: 0, scrollTop: view.scrollTop };
     } catch {
@@ -1369,8 +1596,32 @@ export async function mountHome(root, deps = {}) {
     const feed = feedEl();
     if (!feed) return;
     const hero = new Set(heroIds().map(seenKey));
-    const entries = continueEntries.filter(
-      (e) => !hero.has(seenKey(e.video?.id || e.id)));
+    // History can land with videos already painted in the feed
+    // grid. Removing those visible cards (the old dedupe) made
+    // the grid reflow under the user — the cache-paint swap.
+    // Instead a history entry whose card is on screen in the
+    // feed stays only in the feed for this paint (it is marked
+    // seen below, and the continue disk copy keeps it for the
+    // next cold paint, where the feed excludes it from the
+    // start). Off-screen duplicates are still removed.
+    const view = root.closest("#view");
+    const vr = view?.getBoundingClientRect?.();
+    const visibleFeedIds = new Set();
+    if (vr) {
+      for (const el of feed.querySelectorAll("[data-video-id]")) {
+        if (el.closest(".yt-continue")) continue;
+        const r = el.getBoundingClientRect();
+        if (r.top >= vr.bottom) break; // DOM order: past the viewport
+        if (r.height && r.bottom > vr.top) visibleFeedIds.add(seenKey(el.dataset.videoId));
+      }
+    }
+    const inRow = new Set(
+      [...(feed.querySelector(".yt-continue")?.querySelectorAll("[data-video-id]") || [])]
+        .map((el) => seenKey(el.dataset.videoId)));
+    const entries = continueEntries.filter((e) => {
+      const key = seenKey(e.video?.id || e.id);
+      return !hero.has(key) && !(visibleFeedIds.has(key) && !inRow.has(key));
+    });
     const old = feed.querySelector(".yt-continue");
     const html = renderContinueShelf(entries);
     // Stable paint: when the visible ids/order already match, keep
@@ -1401,8 +1652,21 @@ export async function mountHome(root, deps = {}) {
         tmp.innerHTML = extra;
         tmp.querySelectorAll(".yt-card").forEach((c) => grid?.append(c));
       }
-    } else if (old && html) old.outerHTML = html;
-    else if (old) old.remove();
+    } else if (old && html) {
+      // Order changed (or placeholder -> real row): transplant
+      // the painted cards into the new section instead of
+      // recreating their imgs.
+      const tmp = document.createElement("div");
+      tmp.innerHTML = html;
+      transplantHomeCards(old, tmp);
+      old.replaceWith(tmp.firstElementChild);
+    } else if (old) {
+      // A reserved placeholder stays while history is in flight:
+      // render() calls paintContinue right after painting it, and
+      // removing it there un-reserved the row (feed jumped up,
+      // then back down when history landed).
+      if (!(old.classList.contains("yt-continue-placeholder") && historyPending)) old.remove();
+    }
     else if (html) feed.insertAdjacentHTML("afterbegin", html);
     if (!isIncognito()) writeContinueDisk(diskStore(), epoch, continueEntries);
     // Account history lands after the feed paint: its videos may
@@ -1419,10 +1683,12 @@ export async function mountHome(root, deps = {}) {
       }
       const keys = new Set(ids.map(seenKey));
       feed.querySelectorAll("[data-video-id]").forEach((el) => {
-        if (!el.closest(".yt-continue") && keys.has(seenKey(el.dataset.videoId))) el.remove();
+        if (el.closest(".yt-continue") || !keys.has(seenKey(el.dataset.videoId))) return;
+        if (visibleFeedIds.has(seenKey(el.dataset.videoId))) return; // on screen: never yank
+        el.remove();
       });
     }
-    paintPage(root);
+    fadeNewImgs(feed.querySelector(".yt-continue"));
     // Inserting/replacing Continue Watching shifts everything
     // below it; put the visible card back where it was.
     if (anchorApplied) applyAnchor();
@@ -1452,16 +1718,15 @@ export async function mountHome(root, deps = {}) {
         if (disposed) return;
         const added = ingestShortsSupply(st, feed);
         if (added) {
-          const html = renderFeedShelves([], { rhythm: st.rhythm, flush: false });
+          const html = renderFeedShelves([], { rhythm: st.rhythm, flush: false, eagerAll: true });
           if (html) {
             st.html = (st.html || "") + html;
             if (activeChip === chipIndex && feedEl()) {
               const anchorBefore = captureAnchor();
-              feedEl().insertAdjacentHTML("beforeend", html);
-              paintPage(root);
+              const nodes = appendFeedHtml(feedEl(), html);
               virtual?.refresh(true);
               restoreToAnchor(anchorBefore);
-              applyDeArrow(feedEl());
+              nodes.forEach((node) => applyDeArrow(node));
             }
           }
         }
@@ -1507,17 +1772,16 @@ export async function mountHome(root, deps = {}) {
       // Rhythm state carries across pages; at the end of the feed
       // the buffers flush so no video stays held back.
       st.rhythm = st.rhythm || createFeedRhythm();
-      const html = renderFeedShelves(shelves, { rhythm: st.rhythm, flush: !st.continuation && !reseeding });
+      const html = renderFeedShelves(shelves, { rhythm: st.rhythm, flush: !st.continuation && !reseeding, eagerAll: true });
       if (html) st.html = (st.html || "") + html; // model HTML, never read back from the bounded DOM
       if (activeChip === chipIndex && feedEl()) {
         if (html) {
           const anchorBefore = captureAnchor();
           feedEl().querySelector(".yt-feed-skeleton")?.remove();
-          feedEl().insertAdjacentHTML("beforeend", html);
-          paintPage(root);
+          const nodes = appendFeedHtml(feedEl(), html);
           virtual?.refresh(true);
           restoreToAnchor(anchorBefore);
-          applyDeArrow(feedEl());
+          nodes.forEach((node) => applyDeArrow(node));
         } else {
           feedEl().querySelector(".yt-feed-skeleton")?.remove();
         }
@@ -1570,8 +1834,7 @@ export async function mountHome(root, deps = {}) {
         if (activeChip === chipIndex && feedEl()) {
           feedEl().querySelector(".yt-feed-skeleton")?.remove();
           if (flushed) {
-            feedEl().insertAdjacentHTML("beforeend", flushed);
-            paintPage(root);
+            appendFeedHtml(feedEl(), flushed);
             virtual?.refresh(true);
           }
         }
@@ -1613,8 +1876,11 @@ export async function mountHome(root, deps = {}) {
         if (!feed) return;
         const cached = states.get(index);
         if (cached) {
-          feed.innerHTML = stripPaintClasses(cached.html) || skeletonFeedOnly();
-          paintPage(root);
+          const tmp = document.createElement("div");
+          tmp.innerHTML = stripPaintClasses(cached.html) || skeletonFeedOnly();
+          transplantHomeCards(feed, tmp);
+          feed.replaceChildren(...tmp.children);
+          fadeNewImgs(feed);
           paintContinue();
           virtual?.refresh(true);
           applyDeArrow(feed);
@@ -1628,19 +1894,22 @@ export async function mountHome(root, deps = {}) {
           // Disk-painted chips carry labels only (tokens are never
           // persisted). Refresh once for the real params, repaint,
           // then take the click the user just made.
-          paintedFromDisk = false;
-          feed.innerHTML = skeletonFeedOnly();
+          // Keep the disk paint on screen while the real chip
+          // params load: blanking to a skeleton and back was a
+          // full-feed flicker for one click.
+          setStatus(`<span class="yt-feed-loading">Loading…</span>`);
           try {
             const fresh = await api.home({ force: true });
             if (!isCurrent()) return;
+            paintedFromDisk = false;
             interacted = false;
             render(fresh);
             paintContinue();
             root.querySelector(`[data-chip-index="${index}"]`)?.click();
           } catch (e) {
             if (!isCurrent()) return;
-            feed.innerHTML = errorState({ message: e?.message || "", offline: isOfflineError(e) });
-            wireStateActions(feed, { onRetry: () => mountHome(root, deps) });
+            setStatus(`<span class="yt-feed-loading">Couldn't load that filter. Try again.</span>`);
+            deps.onError?.(e);
           }
           return;
         }
@@ -1683,7 +1952,7 @@ export async function mountHome(root, deps = {}) {
             rhythm,
             params,
           });
-          paintPage(root);
+          fadeNewImgs(feed);
           loading = false; // let maybeFillFeed pull the next page
           maybeFillFeed();
         } catch (e) {
@@ -1714,15 +1983,25 @@ export async function mountHome(root, deps = {}) {
     // fresh page out and the feed starts mid-list.
     if (rhythm && deps.forceRefresh) defaultSeen.clear();
     if (rhythm) markSeen(rhythm, null, [...defaultSeen, ...continueIds(), ...heroSlides(nextPage).map((v) => v.id)]);
-    root.innerHTML = renderHomePage(
+    const restoreChip = restore?.states && (restore.activeChip ?? defaultIndex) !== defaultIndex;
+    const tmp = document.createElement("div");
+    tmp.innerHTML = renderHomePage(
       page,
-      restore?.states && (restore.activeChip ?? defaultIndex) !== defaultIndex ? [] : continueEntries,
+      restoreChip ? [] : continueEntries,
       {
         rhythm: rhythm || undefined,
         flush: rhythm ? !page.continuation : undefined,
         feedHtml: restore?.states ? restore.feedHtml ?? "" : undefined,
+        continuePlaceholder: !restoreChip && reserveContinue(),
       }
     );
+    // Merge in place over a painted home (reload / online retry /
+    // session restore): painted cards and the hero backdrop are
+    // transplanted by video id, so thumbs never reload-flash.
+    // Over the boot splash there is nothing to transplant and
+    // the skeleton geometry already matches.
+    transplantHomeCards(root, tmp);
+    root.replaceChildren(tmp.firstElementChild);
     // Home replaces the boot splash / disk paint at the same
     // geometry: the page-enter translate would move every rect
     // for 320ms (the first-load flicker), so home paints still.
@@ -1855,14 +2134,13 @@ export async function mountHome(root, deps = {}) {
           // Seen must cover Continue Watching too, whichever chip
           // is showing when the fresh page lands.
           markSeen(st.rhythm, st, continueIds());
-          const html = renderFeedShelves(shelves, { rhythm: st.rhythm, flush: false });
+          const html = renderFeedShelves(shelves, { rhythm: st.rhythm, flush: false, eagerAll: true });
           if (html) {
             st.html = (st.html || "") + html;
             if (activeChip === defaultIndex && feedEl()) {
-              feedEl().insertAdjacentHTML("beforeend", html);
-              paintPage(root);
+              const nodes = appendFeedHtml(feedEl(), html);
               virtual?.refresh(true);
-              applyDeArrow(feedEl());
+              nodes.forEach((node) => applyDeArrow(node));
             }
           }
           ensureShortsSupply(defaultIndex);
@@ -1903,8 +2181,13 @@ export async function mountHome(root, deps = {}) {
       ? api.history().catch(() => null)
       : Promise.resolve(null);
   historyPromise.then((history) => {
-    if (!Array.isArray(history) || !isCurrent() || !root.isConnected) return;
-    continueEntries = mergeContinueStable(continueEntries, history, listContinue());
+    historyPending = false;
+    if (!isCurrent() || !root.isConnected) return;
+    if (Array.isArray(history)) {
+      continueEntries = mergeContinueStable(continueEntries, history, listContinue());
+    }
+    // Paint even when history failed/empty: a reserved continue
+    // placeholder must settle (fill or remove), never stick.
     paintContinue();
   });
 
@@ -1945,7 +2228,13 @@ export async function mountHome(root, deps = {}) {
         offerRetry();
       });
   } else {
-    root.innerHTML = skeletonHome();
+    // Cold, no cache: keep the boot splash when it is already on
+    // screen (first install) — replacing it with a second
+    // skeleton was a whole extra paint at different geometry.
+    // In-app arrivals get the same skeleton from renderHomeSkeleton.
+    if (!root.querySelector(".yt-boot-splash")) {
+      root.innerHTML = renderHomeSkeleton({ reserveContinue: reserveContinue() });
+    }
     try {
       page = await refresh;
     } catch (e) {
@@ -2004,67 +2293,73 @@ function wireHero(root, slides, deps) {
   const bgs = hero.querySelectorAll(".hero-bg");
   const info = hero.querySelector("#yt-hero-info");
   let index = 0;
-  let front = 0;
+  // A transplanted hero (repaint merge) may have either layer in
+  // front; start from the painted state, not an assumed 0.
+  let front = bgs[1]?.classList.contains("on") && !bgs[0]?.classList.contains("on") ? 1 : 0;
   let timer = null;
   let disposed = false;
   const reduced = document.body.classList.contains("reduce-motion");
+
+  const crossfadeTo = (thumb) => {
+    if (!thumb || disposed) return;
+    const back = bgs[1 - front];
+    if (!back) return;
+    back.style.backgroundImage = `url("${thumb.replace(/"/g, "%22")}")`;
+    back.classList.add("on");
+    bgs[front]?.classList.remove("on");
+    front = 1 - front;
+  };
+  // One accent callback per slide, with the best thumb that
+  // resolves promptly: calling it for the quick thumb and again
+  // for the hi-res one recoloured the whole page twice per slide
+  // (fallback tint, then sampled tint, then again for hi-res).
+  const accentOnce = (video, quick) => {
+    let called = false;
+    const call = (thumb) => {
+      if (called || disposed || slides[index] !== video) return;
+      called = true;
+      deps.onHeroSlide?.(video, thumb || quick);
+    };
+    const cap = setTimeout(() => call(quick), 700);
+    loadHeroThumb(video)
+      .then((hi) => { clearTimeout(cap); call(hi || quick); })
+      .catch(() => { clearTimeout(cap); call(quick); });
+  };
+  const preloadNext = () => {
+    const nextSlide = slides[(index + 1) % slides.length];
+    if (!nextSlide || nextSlide === slides[index]) return;
+    loadHeroThumb(nextSlide).then((url) => {
+      if (url && !disposed) { const img = new Image(); img.src = url; img.decode?.().catch(() => {}); }
+    }).catch(() => {});
+  };
 
   let firstShow = true;
   const show = (next) => {
     index = (next + slides.length) % slides.length;
     const video = slides[index];
+    const quick = bestThumbnail(video.thumbnails, 720);
     // First show: renderHero already painted this slide (backdrop
-    // inline + info). Only upgrade the backdrop to hi-res in place
-    // and preload the next slide — no crossfade, no info re-paint,
-    // no hero-in animation restart on first load.
+    // inline + info). Only crossfade the backdrop up to hi-res
+    // when it lands — no info re-paint, no hero-in restart, and
+    // no same-layer background swap (the sharpen pop).
     if (firstShow && index === 0) {
       firstShow = false;
-      const quick = bestThumbnail(video.thumbnails, 720);
-      deps.onHeroSlide?.(video, quick);
+      accentOnce(video, quick);
       loadHeroThumb(video).then((hi) => {
         if (disposed || !hi || hi === quick || slides[index] !== video) return;
-        if (bgs[front]) bgs[front].style.backgroundImage = `url("${hi.replace(/"/g, "%22")}")`;
-        deps.onHeroSlide?.(video, hi);
+        crossfadeTo(hi);
       }).catch(() => {});
-      const nextSlide = slides[1];
-      if (nextSlide) {
-        loadHeroThumb(nextSlide).then((url) => {
-          if (url && !disposed) { const img = new Image(); img.src = url; img.decode?.().catch(() => {}); }
-        }).catch(() => {});
-      }
+      preloadNext();
       return;
     }
     firstShow = false;
-    const back = bgs[1 - front];
-    const apply = (thumb) => {
-      if (!back || !thumb || disposed) return;
-      back.style.backgroundImage = `url("${thumb.replace(/"/g, "%22")}")`;
-      back.classList.add("on");
-      bgs[front]?.classList.remove("on");
-      front = 1 - front;
-      deps.onHeroSlide?.(video, thumb);
-    };
-    // Paint the backend thumbnail at once, then upgrade in place
-    // (same layer, no crossfade flash) when the hi-res one lands.
-    const quick = bestThumbnail(video.thumbnails, 720);
-    apply(quick);
-    const layer = back;
+    crossfadeTo(quick);
+    accentOnce(video, quick);
     loadHeroThumb(video).then((hi) => {
       if (disposed || !hi || hi === quick || slides[index] !== video) return;
-      if (layer) layer.style.backgroundImage = `url("${hi.replace(/"/g, "%22")}")`;
-      deps.onHeroSlide?.(video, hi);
-    });
-    // Preload the next slide's backdrop so rotation never flashes.
-    const nextSlide = slides[(index + 1) % slides.length];
-    if (nextSlide && nextSlide !== video) {
-      loadHeroThumb(nextSlide).then((url) => {
-        if (url && !disposed) {
-          const img = new Image();
-          img.src = url;
-          img.decode?.().catch(() => {});
-        }
-      }).catch(() => {});
-    }
+      crossfadeTo(hi);
+    }).catch(() => {});
+    preloadNext();
     if (info) {
       info.innerHTML = renderHeroInfo(video);
       info.classList.remove("hero-in");

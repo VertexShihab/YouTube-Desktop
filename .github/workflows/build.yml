@@ -65,33 +65,31 @@ jobs:
         with:
           name: YouTube ${{ github.ref_name }}
           body: |
-            ## What's new in 1.3.3
-            - No more flicker: the app opens on a splash in its
-              final layout instead of a black screen, and home
-              paints once without items swapping after refresh.
-            - Watch playback keeps the poster on screen until the
-              first frame, so there is no black flash before the
-              video starts.
-            - Home scrolling is smooth, cards match YouTube web
-              density, and the feed never ends: when YouTube's
-              continuation runs out, a fresh feed continues it
-              without repeating the same videos.
-            - Shorts open fast with the poster showing right away,
-              the player no longer moves when the video loads,
-              reopening Shorts is instant from cache, and baked-in
-              letterbox bars are cropped away.
-            - A Shorts row now appears in the home rhythm even
-              when the home feed itself carries no Shorts.
-            - Fresh clicks start at 0:00; only Continue watching
-              and History resume where you left off.
+            ## What's new in 1.3.4
+            - Normal video playback no longer flickers: the poster
+              stays until the first presented frame, the page fills
+              in place instead of re-rendering, and there is no
+              black flash or layout slide before the video starts.
+            - First load and first install no longer flicker: the
+              splash, cached home and fresh home share one layout,
+              and refresh merges in place without thumbnail flashes
+              or items swapping order.
+            - Shorts now opens on a different reel each app launch,
+              like youtube.com, instead of the same first reel every
+              time. Reopening Shorts within the same session is
+              still instant from cache.
+            - Home feed audited end to end: no hero overlap, the
+              feed never ends, scrolling stays smooth, and refresh
+              no longer recreates thumbnails.
 
             ## Honest notes
             - Sign-in uses YouTube's unofficial web API. It may
               break when YouTube changes it, and Google may ask
               you to sign in again.
-            - Flicker, Shorts speed and the never-ending home feed
-              were measured in a local harness; they still need
-              testing on a real PC, account and network.
+            - Flicker fixes were measured in a local harness with
+              slow simulated streams; they still need testing on a
+              real PC, account and network, especially first
+              install and normal video playback.
             - The installers are unsigned, so Windows SmartScreen
               may warn on first run. Choose "More info" then
               "Run anyway" if you trust this build.

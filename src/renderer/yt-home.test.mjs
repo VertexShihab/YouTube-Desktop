@@ -217,7 +217,7 @@ test("thumbnailSrcset carries backend variants plus mqdefault, sorted", () => {
   assert.equal(home.thumbnailSrcset({ id: "x", thumbnails: [{ url: "https://a/b.jpg", width: 360 }] }), "");
 });
 
-test("cards: srcset+sizes, first row eager, rest lazy async", () => {
+test("cards: srcset+sizes, first two rows eager (first row priority), rest lazy async", () => {
   const v = {
     ...video,
     id: "abc123XYZ_-",
@@ -233,8 +233,8 @@ test("cards: srcset+sizes, first row eager, rest lazy async", () => {
   assert.ok(lazy.includes('decoding="async"'));
   assert.ok(!lazy.includes("fetchpriority"));
 
-  const shelf = home.renderShelf({ title: "S", videos: Array(6).fill(v) }, 0, { eagerFirstRow: true });
-  assert.equal((shelf.match(/loading="eager"/g) || []).length, 4);
+  const shelf = home.renderShelf({ title: "S", videos: Array(10).fill(v) }, 0, { eagerFirstRow: true });
+  assert.equal((shelf.match(/loading="eager"/g) || []).length, 8);
   assert.equal((shelf.match(/fetchpriority="high"/g) || []).length, 4);
   assert.equal((shelf.match(/loading="lazy"/g) || []).length, 2);
 
@@ -931,4 +931,56 @@ test("fix4 continue disk: epoch-stamped round trip", () => {
 test("fix4 hero: first backdrop paints inline with the title", () => {
   const html = home.renderHero([video]);
   assert.ok(html.includes('class="hero-bg on" style="background-image:url(&quot;https://i/2.jpg&quot;)"'));
+});
+
+test("first-load skeleton: final geometry sections, continue only when reserved", () => {
+  const withCont = home.renderHomeSkeleton({ reserveContinue: true });
+  assert.ok(withCont.includes('class="hero sk"'));
+  assert.ok(withCont.includes("yt-chips-wrap"), "chips row reserved");
+  assert.ok(withCont.includes("yt-continue-placeholder"), "continue row reserved");
+  assert.ok(withCont.includes("yt-card-body"), "card body at final height");
+  assert.ok(withCont.includes("yt-sk-ava"), "avatar disc reserved");
+  const without = home.renderHomeSkeleton({ reserveContinue: false });
+  assert.ok(!without.includes("yt-continue"), "signed-out paint reserves no continue shelf");
+  assert.ok(without.includes("yt-chips-wrap"));
+  // Placeholder carries .yt-continue so paintContinue replaces it in place.
+  const ph = home.renderContinuePlaceholder();
+  assert.ok(ph.includes("yt-continue yt-continue-placeholder"));
+  assert.equal((ph.match(/yt-card sk/g) || []).length, home.CONTINUE_ROW_MAX);
+  // Home page paints the placeholder only when asked and no entries.
+  const page = { chips: [{ label: "All", params: "" }], shelves: [{ title: "", videos: [video] }] };
+  assert.ok(home.renderHomePage(page, [], { continuePlaceholder: true }).includes("yt-continue-placeholder"));
+  assert.ok(!home.renderHomePage(page, []).includes("yt-continue-placeholder"));
+});
+
+test("shouldReserveContinue: only signed-in with history in flight", () => {
+  assert.equal(home.shouldReserveContinue({ signedIn: true, historyPending: true }), true);
+  assert.equal(home.shouldReserveContinue({ signedIn: true, historyPending: false }), false);
+  assert.equal(home.shouldReserveContinue({ signedIn: false, historyPending: true }), false);
+  assert.equal(home.shouldReserveContinue({ signedIn: true, historyPending: true, knownCount: 2 }), false);
+  assert.equal(home.shouldReserveContinue({ signedIn: true, historyPending: true, incognito: true }), false);
+});
+
+test("planCardReuse: repaint reuses painted cards by kind+id, in order", () => {
+  const oldKeys = ["cont:c0", "cont:c1", "feed:n8", "feed:n9", "short:s0", "feed:n8"];
+  const newKeys = ["cont:c1", "cont:c0", "feed:n9", "feed:new1", "feed:n8", "short:s0"];
+  assert.deepEqual(home.planCardReuse(oldKeys, newKeys), [1, 0, 3, -1, 2, 4]);
+  // Same id in continue and feed are different slots.
+  assert.deepEqual(home.planCardReuse(["feed:x"], ["cont:x"]), [-1]);
+  assert.deepEqual(home.planCardReuse([], ["feed:x"]), [-1]);
+});
+
+test("first viewport thumbs eager, first row priority, appends eagerAll", () => {
+  const videos = Array.from({ length: 12 }, (_, i) => ({ ...video, id: `v${i}` }));
+  const shelf = home.renderShelf({ title: "", videos }, 0, { eagerFirstRow: true });
+  const imgs = [...shelf.matchAll(/<img src="https:\/\/i\/2\.jpg"[^>]*>/g)].map((m) => m[0]);
+  assert.equal(imgs.length, 12);
+  assert.ok(imgs.slice(0, 4).every((t) => t.includes('loading="eager"') && t.includes('fetchpriority="high"')));
+  assert.ok(imgs.slice(4, 8).every((t) => t.includes('loading="eager"') && !t.includes("fetchpriority")));
+  assert.ok(imgs.slice(8).every((t) => t.includes('loading="lazy"')));
+  const appended = home.renderFeedShelves(
+    [{ title: "", videos }], { rhythm: home.createFeedRhythm(), flush: true, eagerAll: true });
+  assert.ok(!appended.includes('loading="lazy"'), "append block decoded before scroll arrival");
+  const cont = home.renderContinueShelf([{ video, progress: 0.5, t: 60 }]);
+  assert.ok(cont.includes('loading="eager"') && cont.includes('fetchpriority="high"'));
 });

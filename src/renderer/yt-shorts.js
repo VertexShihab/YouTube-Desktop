@@ -21,7 +21,10 @@
 // sidebar open usually paints a poster and plays from cache. The
 // feed, resolved streams, crop results and like/save state live in
 // a session cache: reopening Shorts resumes the same Short with no
-// feed/watch reload while the cache is fresh.
+// feed/watch reload while the cache is fresh. Across app launches
+// the seedless feed is rotated once (see launch rotation below):
+// the feed order YouTube serves is near-deterministic, so always
+// starting at index 0 showed the same first reel every launch.
 //
 // Baked letterbox bands (blurred red/black bars inside a 9:16
 // frame) are detected from the poster, not the video: i.ytimg.com
@@ -47,7 +50,7 @@
 // it again, and the mini resuming pauses the Short. Hover previews
 // are muted and never claim. Prefetch never claims audio.
 
-import { escapeHtml, bestThumbnail, formatViews } from "./yt-state.js";
+import { escapeHtml, bestThumbnail, formatViews, isIncognito } from "./yt-state.js";
 import { icon } from "./icons.js";
 import { toast, confirmModal, emptyState, errorState, wireStateActions, initialDisc } from "./yt-shell.js";
 import { mountComments } from "./yt-comments.js";
@@ -181,6 +184,140 @@ export function dedupeAppend(existing, incoming) {
     added.push(item);
   }
   return added;
+}
+
+/* ------------------------- launch rotation ------------------------ */
+/* A fresh app launch must not open Shorts on the same first reel
+ * as the last launch. The seedless reel feed comes back in a
+ * near-identical order every time and the player always started
+ * at index 0, so the first reel never changed. Fix: rotate the
+ * whole seedless feed by a random offset inside its head (first
+ * SHORTS_ROTATE_WINDOW items, so the opener stays a top-ranked
+ * Short) exactly once per launch, remembering the recent first
+ * ids in localStorage so consecutive launches never repeat — and
+ * with a head wider than the memory, the last several launches
+ * all open differently. Rotating the whole list also means the
+ * next-scroll sequence is not last session's sequence replayed.
+ * Same-session reopens never re-rotate: they resume the session
+ * cache at the active Short. A seeded open (clicked card) is
+ * never rotated — that Short leads because the user picked it. */
+
+export const SHORTS_LAUNCH_KEY = "yt.shorts-launch.v1";
+export const SHORTS_ROTATE_WINDOW = 12;
+const SHORTS_LAUNCH_MEMORY = 6;
+
+export function normalizeShortsLaunchState(raw) {
+  const recent = (Array.isArray(raw?.recentFirstIds) ? raw.recentFirstIds : [])
+    .map((id) => String(id || ""))
+    .filter(Boolean)
+    .filter((id, i, all) => all.indexOf(id) === i)
+    .slice(0, SHORTS_LAUNCH_MEMORY);
+  const lastFirstId = String(raw?.lastFirstId || "");
+  if (lastFirstId && !recent.includes(lastFirstId)) recent.unshift(lastFirstId);
+  return {
+    count: Math.max(0, Math.floor(Number(raw?.count) || 0)),
+    recentFirstIds: recent.slice(0, SHORTS_LAUNCH_MEMORY),
+    lastFirstId: recent[0] || "",
+  };
+}
+
+/** Rotates `items` for a fresh launch. `launchState` is the
+ *  persisted state from previous launches, or null when there is
+ *  no memory to consult (incognito). With empty memory (first
+ *  launch with this fix, or incognito) the offset is still
+ *  non-zero: index 0 is the reel every previous launch opened
+ *  on, so keeping it once more would repeat the complaint.
+ *  Pure: returns {items, offset, firstId, state} with the state
+ *  to persist. Item objects are preserved, only order changes. */
+export function rotateShortsForLaunch(items, launchState, random = Math.random) {
+  const list = Array.isArray(items) ? items.slice() : [];
+  const state = normalizeShortsLaunchState(launchState);
+  if (!list.length) return { items: list, offset: 0, firstId: "", state };
+  const windowSize = Math.min(list.length, SHORTS_ROTATE_WINDOW);
+  const recent = new Set(state.recentFirstIds);
+  let offset = 0;
+  if (list.length > 1) {
+    let candidates = [];
+    for (let i = 0; i < windowSize; i++) {
+      if (recent.has(list[i]?.id)) continue;
+      if (!recent.size && i === 0) continue; // no memory: skip the stale head
+      candidates.push(i);
+    }
+    if (!candidates.length) {
+      // Head is all recent firsts (tiny feed): at least never
+      // repeat the immediately previous opener.
+      for (let i = 0; i < windowSize; i++) {
+        if (list[i]?.id !== state.lastFirstId) candidates.push(i);
+      }
+    }
+    if (!candidates.length) candidates = [0];
+    const roll = Math.min(0.999999, Math.max(0, Number(random()) || 0));
+    offset = candidates[Math.floor(roll * candidates.length)];
+  }
+  const rotated = offset ? [...list.slice(offset), ...list.slice(0, offset)] : list;
+  const firstId = rotated[0]?.id || "";
+  return {
+    items: rotated,
+    offset,
+    firstId,
+    state: {
+      count: state.count + 1,
+      recentFirstIds: [firstId, ...state.recentFirstIds.filter((id) => id !== firstId)]
+        .filter(Boolean)
+        .slice(0, SHORTS_LAUNCH_MEMORY),
+      lastFirstId: firstId,
+    },
+  };
+}
+
+function launchStore(store) {
+  if (store) return store;
+  try { return globalThis.localStorage || null; } catch { return null; }
+}
+export function readShortsLaunchState(store) {
+  try {
+    const raw = launchStore(store)?.getItem(SHORTS_LAUNCH_KEY);
+    return normalizeShortsLaunchState(raw ? JSON.parse(raw) : null);
+  } catch {
+    return normalizeShortsLaunchState(null);
+  }
+}
+export function writeShortsLaunchState(state, store) {
+  try {
+    launchStore(store)?.setItem(SHORTS_LAUNCH_KEY, JSON.stringify(normalizeShortsLaunchState(state)));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Once-per-launch rotation gate. The module holds one instance
+ *  for the app session; the first seedless feed of the launch is
+ *  rotated + recorded, every later call (stale refresh, reopen)
+ *  returns its input untouched so the session position is kept.
+ *  Incognito rotates from no memory and persists nothing. */
+export function createShortsLaunchRotation({ store = null, random = Math.random, incognito = isIncognito } = {}) {
+  let consumed = false;
+  let lastResult = null;
+  return {
+    get consumed() { return consumed; },
+    get lastResult() { return lastResult; },
+    /** Mark the launch's opener as already decided (a feed was
+     *  opened this session before any seedless fetch landed). */
+    consume() { consumed = true; },
+    rotate(items) {
+      if (consumed || !Array.isArray(items) || !items.length) return items;
+      consumed = true;
+      const priv = (() => { try { return !!incognito(); } catch { return false; } })();
+      lastResult = rotateShortsForLaunch(
+        items,
+        priv ? null : readShortsLaunchState(store),
+        random
+      );
+      if (!priv) writeShortsLaunchState(lastResult.state, store);
+      return lastResult.items;
+    },
+  };
 }
 
 /** Keyboard navigation: the index a key moves to, or null. */
@@ -419,6 +556,10 @@ const session = {
   warmed: new Map(), // id -> detached <video> buffered at frame 0 (or stashed on leave)
   prefetch: { status: "idle", at: 0, promise: null },
 };
+
+// One per app launch (module lifetime): rotates the first
+// seedless feed so this launch opens on a different reel.
+const launchRotation = createShortsLaunchRotation();
 
 const nowMs = () => Date.now();
 const fresh = (at, ttl) => at && nowMs() - at < ttl;
@@ -700,13 +841,38 @@ function invalidateStream(api, id) {
 
 /* ----------------------------- prefetch --------------------------- */
 
+/** Applies the once-per-launch rotation to a seedless feed and
+ *  warms the rotated opener's poster (plus the next two) at once,
+ *  so the instant first paint shows the rotated reel's poster,
+ *  never the un-rotated feed head's. Returns the input untouched
+ *  when this launch already decided its opener. */
+function rotateSeedlessFeed(items) {
+  const rotated = launchRotation.rotate(items);
+  if (rotated !== items) {
+    rotated.slice(0, 3).forEach((item, i) => {
+      warmPoster(posterUrl(item), i === 0 ? "high" : "low");
+    });
+  }
+  return rotated;
+}
+
 async function fetchFeedShared(api, seedId) {
   const key = seedId || "";
   if (!session.feedPromises.has(key)) {
     const p = (async () => {
       const feed = await api.shortsFeed(seedId || null, null);
+      let items = dedupeAppend([], feed?.items || []);
+      if (!seedId && items.length) {
+        // Seedless feed: rotate once per launch so a fresh app
+        // launch opens on a different reel. If a feed is already
+        // cached this session (seeded open, earlier prefetch),
+        // this fetch is a refresh/reopen — the opener is already
+        // decided and the active position must not move.
+        if (session.feed) launchRotation.consume();
+        else items = rotateSeedlessFeed(items);
+      }
       return {
-        items: dedupeAppend([], feed?.items || []),
+        items,
         continuation: feed?.continuation || null,
       };
     })();
@@ -755,7 +921,8 @@ function warmStreamBytes(entry, itemId) {
   } catch { /* warming is best-effort */ }
 }
 
-/** Idle/hover prefetch: seedless reel feed + first posters + first
+/** Idle/hover prefetch: seedless reel feed (launch-rotated, so
+ *  items[0] is this launch's opener) + first posters + first
  *  stream (resolved and byte-warmed) + first crop. Never claims
  *  audio, never runs on the Shorts page itself, respects data
  *  saver. A click during prefetch joins the same feed promise. */
@@ -872,6 +1039,9 @@ export function shortsCacheStats() {
     streams: session.streams.size,
     crops: session.crops.size,
     prefetch: session.prefetch.status,
+    launchRotated: launchRotation.consumed,
+    launchFirstId: launchRotation.lastResult?.firstId || null,
+    launchOffset: launchRotation.lastResult?.offset ?? null,
   };
 }
 
@@ -1353,6 +1523,9 @@ export async function mountShortsPlayer(root, deps = {}) {
       // unless a seed is already playing on its own.
       try {
         feedItems = dedupeAppend([], await homeShorts());
+        // Seedless fallback opener rotates like the reel feed;
+        // a seeded open keeps the clicked Short first.
+        if (!seedId) feedItems = rotateSeedlessFeed(feedItems);
       } catch (e) {
         feedError = feedError || e;
       }

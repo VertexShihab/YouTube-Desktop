@@ -179,11 +179,17 @@ export function bufferedAheadAt(ranges, t) {
  * start quality instead of swapping into a stall. Never after an
  * explicit user pick, never twice, and not near the end where the
  * switch would cost more than it gains.
+ * A non-seamless ramp (no MSE segment switch: progressive/HLS or
+ * MSE latched off) re-points video.src, which paints black until
+ * the new rendition presents — firing it 2s in read as start
+ * flicker. Those wait for a longer stable stretch and a deeper
+ * buffer; the seamless MSE switch keeps the early thresholds.
  */
 export function shouldRamp({ explicit = false, ramped = false, paused = false, ended = false,
-  playedSecs = 0, bufferedAhead = 0, currentTime = 0, duration = 0 } = {}) {
+  seamless = true, playedSecs = 0, bufferedAhead = 0, currentTime = 0, duration = 0 } = {}) {
   if (explicit || ramped || paused || ended) return false;
   if (duration > 0 && duration - currentTime < 20) return false;
+  if (!seamless) return playedSecs >= 8 && bufferedAhead >= 12;
   if (playedSecs >= 2 && bufferedAhead >= 8) return true;
   if (playedSecs >= 15 && bufferedAhead >= 4) return true;
   return false;
@@ -966,6 +972,10 @@ export async function attachPlayer(videoEl, audioEl, streams, opts) {
   /** Sets the video and (optional) audio sources. */
   const applySources = (videoSrc, audioSrc, separate = false) => {
     ensureAudio(audioSrc, separate);
+    // Re-pointing at the URL already loaded resets the element to
+    // black until it re-buffers; a same-URL re-attach keeps the
+    // presented frame instead.
+    if (videoSrc && videoEl.getAttribute("src") === videoSrc && videoEl.readyState >= 2) return;
     // Buffer policy for progressive / dash_pair: Chromium's default
     // preload is metadata-only until play; "auto" lets it run ahead.
     videoEl.preload = "auto";
@@ -1307,6 +1317,7 @@ export async function attachPlayer(videoEl, audioEl, streams, opts) {
       ramped,
       paused: !!videoEl.paused,
       ended: !!videoEl.ended,
+      seamless: !!(mse && mse.active),
       playedSecs,
       bufferedAhead: bufferedAheadAt(videoEl.buffered, t),
       currentTime: t,

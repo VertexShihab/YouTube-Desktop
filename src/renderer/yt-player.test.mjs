@@ -148,6 +148,13 @@ test("shouldRamp needs stable playback and respects explicit picks", () => {
   // Near the end the switch is not worth it.
   assert.equal(player.shouldRamp({ ...stable, currentTime: 590 }), false);
   assert.equal(player.shouldRamp(), false);
+  // Fix5: a src-swap ramp (no MSE) paints black until the new
+  // rendition presents, so it waits for a longer stable stretch
+  // and a deeper buffer than the seamless segment switch.
+  assert.equal(player.shouldRamp({ ...stable, seamless: false }), false);
+  assert.equal(player.shouldRamp({ playedSecs: 8, bufferedAhead: 11, currentTime: 30, duration: 600, seamless: false }), false);
+  assert.equal(player.shouldRamp({ playedSecs: 8, bufferedAhead: 12, currentTime: 30, duration: 600, seamless: false }), true);
+  assert.equal(player.shouldRamp({ playedSecs: 20, bufferedAhead: 12, currentTime: 30, duration: 600, seamless: false, explicit: true }), false);
 });
 
 test("bufferedAheadAt reads pairs and TimeRanges shapes", () => {

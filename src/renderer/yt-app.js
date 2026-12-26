@@ -23,7 +23,7 @@
 
 import { icon, winGlyph } from "./icons.js";
 import { setTheme, getTheme, resolvedTheme, onThemeChange } from "./theme.js";
-import { applyDefaultTint, reapplyStoredTint, applyVideoAccent } from "./accent.js";
+import { applyDefaultTint, reapplyStoredTint, applyVideoAccent, samplePosterMeta, setTint, setBackdrop } from "./accent.js";
 import "./themes.js"; // preset surfaces reapply at boot
 import {
   state, loadSettings, setMaxHeight, setSponsorBlock, escapeHtml,
@@ -355,6 +355,27 @@ async function route(opts = {}) {
   }
 }
 
+/* Home hero accent: sample the palette first, then paint tint +
+   backdrop once. applyVideoAccent paints a synchronous fallback
+   tint and replaces it when sampling lands, so the whole page
+   recoloured twice on first load (and again on the hi-res thumb
+   callback). Coalesced per slide; a newer slide supersedes. */
+let heroAccentSeq = 0;
+let heroAccentKey = "";
+function applyHeroAccent(video, thumb) {
+  const key = `${video?.id || ""}|${thumb || ""}`;
+  if (!thumb || key === heroAccentKey) return;
+  heroAccentKey = key;
+  const seq = ++heroAccentSeq;
+  samplePosterMeta(thumb, { title: video?.title || "" })
+    .then((palette) => {
+      if (seq !== heroAccentSeq || !palette) return;
+      setBackdrop(thumb);
+      setTint(palette.accent, palette);
+    })
+    .catch(() => {});
+}
+
 async function routeInner(opts = {}) {
   const hash = location.hash || "#/";
   // Settings is a sheet over the current page, not a page itself:
@@ -525,7 +546,7 @@ async function routeInner(opts = {}) {
       isCurrent,
       restoreScroll: restoreTop !== null,
       forceRefresh: !!opts.forceRefresh,
-      onHeroSlide: (video, thumb) => applyVideoAccent({ title: video.title, thumbnail: thumb }),
+      onHeroSlide: (video, thumb) => applyHeroAccent(video, thumb),
     });
   }
   if (!isCurrent()) {

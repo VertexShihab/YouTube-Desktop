@@ -16,6 +16,7 @@
     <link rel="modulepreload" href="yt-cache.js" />
     <link rel="modulepreload" href="theme.js" />
     <link rel="modulepreload" href="accent.js" />
+    <link rel="modulepreload" href="themes.js" />
     <link rel="preconnect" href="https://i.ytimg.com" />
     <link rel="preconnect" href="https://yt3.ggpht.com" />
     <link rel="preconnect" href="https://www.youtube.com" />
@@ -32,9 +33,37 @@
     <link rel="stylesheet" href="styles-watch.css" />
     <link rel="stylesheet" href="yt.css" />
     <link rel="stylesheet" href="styles-shorts-subs.css" />
+    <style>
+      /* Boot-splash-only rules: the continue row is reserved only
+         when boot.js knows it will exist (data-boot-continue), the
+         skeleton avatar matches the final 36px channel disc, and
+         the theme/sidebar buttons carry both icon variants until
+         yt-app wires them (no empty-slot icon pop on first paint). */
+      html[data-boot-continue="0"] .yt-boot-continue { display: none; }
+      /* Home shelves must not use the generic .section
+         content-visibility estimate (360px + padding): a newly
+         inserted Continue row painted 392px tall for ~150ms
+         before the browser marked it relevant and it snapped
+         to 330px, pushing the feed down then up. Cards keep
+         their own content-visibility, so offscreen cost stays
+         bounded without section-height guesses. Scoped to the
+         continue row: it is always at the top, and exempting
+         every shelf measurably cost scroll frames. */
+      .yt-home .yt-continue { content-visibility: visible; contain-intrinsic-size: none; }
+      .yt-sk-card-thumb { width: 100%; height: auto; aspect-ratio: 16 / 9; border-radius: var(--r); }
+      .yt-card.sk .yt-card-body { min-height: 71px; }
+      .yt-sk-ava { flex: 0 0 36px; width: 36px; height: 36px; border-radius: 50%; background: var(--card); animation: sk-breathe 1.5s ease-in-out infinite; }
+      html.reduce-motion .yt-boot-splash .sk-thumb,
+      html.reduce-motion .yt-boot-splash .sk-line,
+      html.reduce-motion .yt-boot-splash .sk-chip,
+      html.reduce-motion .yt-boot-splash .yt-sk-ava { animation: none; }
+      html[data-theme="dark"] .boot-ico-moon, html[data-theme="light"] .boot-ico-sun { display: none; }
+      html.sidebar-collapsed .boot-ico-collapse, html:not(.sidebar-collapsed) .boot-ico-expand { display: none; }
+    </style>
     <script type="module" src="theme.js"></script>
     <script type="module" src="fonts.js"></script>
     <script type="module" src="accent.js"></script>
+    <script type="module" src="themes.js"></script>
   </head>
   <body>
     <div id="app">
@@ -52,20 +81,20 @@
           <img class="mark" src="logo-dark.png" alt="YouTube" /><span class="brand-word">YouTube</span>
         </div>
         <nav id="nav" aria-label="Sections">
-          <a href="#/" data-nav="#/" data-icon="home" title="Home (Ctrl+1)"><span class="nav-ico"></span><span class="nav-label">Home</span></a>
-          <a href="#/shorts" data-nav="#/shorts" data-icon="bolt" title="Shorts (Ctrl+2)"><span class="nav-ico"></span><span class="nav-label">Shorts</span></a>
-          <a href="#/subscriptions" data-nav="#/subscriptions" data-icon="users" title="Subscriptions (Ctrl+3)"><span class="nav-ico"></span><span class="nav-label">Subscriptions</span></a>
-          <a href="#/library" data-nav="#/library" data-icon="bookmark" title="Library (Ctrl+4)"><span class="nav-ico"></span><span class="nav-label">Library</span></a>
-          <a href="#/history" data-nav="#/history" data-icon="clock" title="History (Ctrl+5)"><span class="nav-ico"></span><span class="nav-label">History</span></a>
-          <a href="#/downloads" data-nav="#/downloads" data-icon="download" title="Downloads (Ctrl+6)"><span class="nav-ico"></span><span class="nav-label">Downloads</span></a>
-          <a href="#/profile" data-nav="#/profile" data-icon="user" title="Profile (Ctrl+7)"><span class="nav-ico"></span><span class="nav-label">Profile</span></a>
+          <a href="#/" data-nav="#/" data-icon="home" title="Home (Ctrl+1)"><span class="nav-ico"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 11.5 12 4l8 7.5" /><path d="M6 10.5V20h12v-9.5" /><path d="M10 20v-5.5h4V20" /></svg></span><span class="nav-label">Home</span></a>
+          <a href="#/shorts" data-nav="#/shorts" data-icon="bolt" title="Shorts (Ctrl+2)"><span class="nav-ico"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 3 5.5 13.5H11l-.5 7.5L18.5 10H13z" /></svg></span><span class="nav-label">Shorts</span></a>
+          <a href="#/subscriptions" data-nav="#/subscriptions" data-icon="users" title="Subscriptions (Ctrl+3)"><span class="nav-ico"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="9" cy="8" r="3.2" /><path d="M3 20a6 6 0 0 1 12 0" /><path d="M16 5.2a3.2 3.2 0 0 1 0 5.6M17.6 14.4A5.6 5.6 0 0 1 21 19.6" /></svg></span><span class="nav-label">Subscriptions</span></a>
+          <a href="#/library" data-nav="#/library" data-icon="bookmark" title="Library (Ctrl+4)"><span class="nav-ico"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6.2 3.8h11.6v17l-5.8-3.9-5.8 3.9z" /></svg></span><span class="nav-label">Library</span></a>
+          <a href="#/history" data-nav="#/history" data-icon="clock" title="History (Ctrl+5)"><span class="nav-ico"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="8.2" /><path d="M12 7.4V12l3.1 1.9" /></svg></span><span class="nav-label">History</span></a>
+          <a href="#/downloads" data-nav="#/downloads" data-icon="download" title="Downloads (Ctrl+6)"><span class="nav-ico"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3.5v11.5M7.2 10.6 12 15.4l4.8-4.8M4 20h16" /></svg></span><span class="nav-label">Downloads</span></a>
+          <a href="#/profile" data-nav="#/profile" data-icon="user" title="Profile (Ctrl+7)"><span class="nav-ico"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="8" r="3.4" /><path d="M5 20a7 7 0 0 1 14 0" /></svg></span><span class="nav-label">Profile</span></a>
         </nav>
         <div class="side-foot">
           <button id="sidebar-toggle" class="side-settings side-collapse" type="button" title="Collapse sidebar (Ctrl+B)" aria-label="Collapse sidebar" aria-expanded="true">
-            <span class="nav-ico" id="sidebar-toggle-ico"></span><span class="nav-label">Collapse</span>
+            <span class="nav-ico" id="sidebar-toggle-ico"><span class="boot-ico-collapse"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m14.5 5.5-7 6.5 7 6.5" /></svg></span><span class="boot-ico-expand"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9.5 5.5 7 6.5-7 6.5" /></svg></span></span><span class="nav-label">Collapse</span>
           </button>
           <button id="settings-btn" class="side-settings" type="button" title="Settings (Ctrl+,)">
-            <span class="nav-ico" id="settings-ico"></span><span class="nav-label">Settings</span>
+            <span class="nav-ico" id="settings-ico"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3" /><path d="M19.5 14.6a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.7 1.7 0 0 0-1.87-.34 1.7 1.7 0 0 0-1.03 1.55v.17a2 2 0 1 1-4 0v-.09a1.7 1.7 0 0 0-1.11-1.55 1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.7 1.7 0 0 0 .34-1.87 1.7 1.7 0 0 0-1.55-1.03H3a2 2 0 1 1 0-4h.09A1.7 1.7 0 0 0 4.64 9.4a1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.7 1.7 0 0 0 1.87.34h.08a1.7 1.7 0 0 0 1.03-1.55V3a2 2 0 1 1 4 0v.09a1.7 1.7 0 0 0 1.03 1.55 1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.7 1.7 0 0 0-.34 1.87v.08a1.7 1.7 0 0 0 1.55 1.03H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.55 1.03z" /></svg></span><span class="nav-label">Settings</span>
           </button>
         </div>
       </aside>
@@ -73,14 +102,14 @@
       <div id="main">
         <header id="topbar" data-tauri-drag-region="deep">
           <div class="nav-arrows">
-            <button id="nav-back" class="icon-btn" type="button" title="Back" aria-label="Back"></button>
-            <button id="nav-fwd" class="icon-btn" type="button" title="Forward" aria-label="Forward"></button>
-            <button id="nav-reload" class="icon-btn" type="button" title="Reload (Ctrl+R)" aria-label="Reload"></button>
+            <button id="nav-back" class="icon-btn" type="button" title="Back" aria-label="Back"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m14.5 5.5-7 6.5 7 6.5" /></svg></button>
+            <button id="nav-fwd" class="icon-btn" type="button" title="Forward" aria-label="Forward"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9.5 5.5 7 6.5-7 6.5" /></svg></button>
+            <button id="nav-reload" class="icon-btn" type="button" title="Reload (Ctrl+R)" aria-label="Reload"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.34-5.66" /><path d="M20 3.5V8h-4.5" /></svg></button>
           </div>
           <form id="searchform" autocomplete="off">
-            <button id="search-toggle" class="icon-btn search-toggle" type="button" title="Search (Ctrl+K)" aria-label="Search"></button>
+            <button id="search-toggle" class="icon-btn search-toggle" type="button" title="Search (Ctrl+K)" aria-label="Search"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="6.2" /><path d="m16 16 4.5 4.5" /></svg></button>
             <input id="searchbox" type="search" placeholder="Search YouTube…" aria-label="Search YouTube" />
-            <button id="search-close" class="search-close" type="button" title="Close search (Esc)" aria-label="Close search"></button>
+            <button id="search-close" class="search-close" type="button" title="Close search (Esc)" aria-label="Close search"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18" /></svg></button>
             <!-- data-tauri-drag-region="false": the top bar is a "deep"
                  drag region and suggestion rows are plain divs, so without
                  this opt-out Tauri's drag script treats a mousedown on a
@@ -91,14 +120,14 @@
           <span class="topbar-flex" aria-hidden="true"></span>
           <span id="incognito-chip" class="net incognito-chip" hidden title="Incognito is on: history, searches and resume positions are not recorded">Incognito</span>
           <span id="net" class="net" hidden>Offline</span>
-          <button id="theme-btn" class="icon-btn" type="button" title="Switch theme" aria-label="Switch theme"></button>
+          <button id="theme-btn" class="icon-btn" type="button" title="Switch theme" aria-label="Switch theme"><span class="boot-ico-sun"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4" /><path d="M12 2.5v2.4M12 19.1v2.4M2.5 12h2.4M19.1 12h2.4M5 5l1.7 1.7M17.3 17.3 19 19M19 5l-1.7 1.7M6.7 17.3 5 19" /></svg></span><span class="boot-ico-moon"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 13.5A8 8 0 1 1 10.5 4 6.5 6.5 0 0 0 20 13.5z" /></svg></span></button>
           <div class="top-right-cluster" role="group" aria-label="Account and window controls">
-            <button id="account" class="account" title="Account"><span class="ac-mini guest" aria-hidden="true"></span></button>
+            <button id="account" class="account" title="Account"><span class="ac-mini guest" aria-hidden="true"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="8" r="3.4" /><path d="M5 20a7 7 0 0 1 14 0" /></svg></span></button>
             <span class="cluster-sep" aria-hidden="true"></span>
             <div class="win-controls" role="group" aria-label="Window controls">
-              <button id="win-min" class="win-btn" type="button" title="Minimise" aria-label="Minimise"></button>
-              <button id="win-max" class="win-btn" type="button" title="Maximise" aria-label="Maximise"></button>
-              <button id="win-close" class="win-btn close" type="button" title="Close" aria-label="Close"></button>
+              <button id="win-min" class="win-btn" type="button" title="Minimise" aria-label="Minimise"><svg viewBox="0 0 12 12" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1" aria-hidden="true"><path d="M1 6h10" /></svg></button>
+              <button id="win-max" class="win-btn" type="button" title="Maximise" aria-label="Maximise"><svg viewBox="0 0 12 12" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1" aria-hidden="true"><rect x="1" y="1" width="10" height="10" rx="2" /></svg></button>
+              <button id="win-close" class="win-btn close" type="button" title="Close" aria-label="Close"><svg viewBox="0 0 12 12" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1" aria-hidden="true"><path d="M1 1l10 10M11 1L1 11" /></svg></button>
             </div>
           </div>
         </header>
@@ -113,24 +142,24 @@
                before any module loads; mountHome replaces it in place.
                Non-home routes keep the plain loader (boot.js stamps
                data-boot-route on <html> pre-paint). -->
-          <div class="yt-boot-splash" aria-hidden="true">
+          <div class="yt-boot-splash" aria-hidden="true"><div class="yt-home">
             <div class="hero sk"><div class="hero-info"><div class="sk-line wide"></div><div class="sk-line"></div><div class="sk-line short"></div></div></div>
             <div class="yt-chips-wrap"><div class="yt-chips"><span class="sk-chip"></span><span class="sk-chip"></span><span class="sk-chip"></span><span class="sk-chip"></span><span class="sk-chip"></span><span class="sk-chip"></span></div></div>
-            <section class="section yt-shelf"><div class="yt-shelf-head"><div class="sk-line title"></div></div>
+            <section class="section yt-shelf yt-boot-continue"><div class="yt-shelf-head"><h2>Continue watching</h2><span class="sec-link">See more</span></div>
               <div class="yt-feed-grid">
-                <div class="yt-card sk"><div class="sk-thumb yt-sk-card-thumb"></div><div class="sk-line"></div><div class="sk-line short"></div></div>
-                <div class="yt-card sk"><div class="sk-thumb yt-sk-card-thumb"></div><div class="sk-line"></div><div class="sk-line short"></div></div>
-                <div class="yt-card sk"><div class="sk-thumb yt-sk-card-thumb"></div><div class="sk-line"></div><div class="sk-line short"></div></div>
-                <div class="yt-card sk"><div class="sk-thumb yt-sk-card-thumb"></div><div class="sk-line"></div><div class="sk-line short"></div></div>
+                <div class="yt-card sk"><div class="sk-thumb yt-sk-card-thumb"></div><div class="yt-card-body"><div class="yt-sk-ava"></div><div class="yt-card-text"><div class="sk-line"></div><div class="sk-line short"></div></div></div></div>
+                <div class="yt-card sk"><div class="sk-thumb yt-sk-card-thumb"></div><div class="yt-card-body"><div class="yt-sk-ava"></div><div class="yt-card-text"><div class="sk-line"></div><div class="sk-line short"></div></div></div></div>
+                <div class="yt-card sk"><div class="sk-thumb yt-sk-card-thumb"></div><div class="yt-card-body"><div class="yt-sk-ava"></div><div class="yt-card-text"><div class="sk-line"></div><div class="sk-line short"></div></div></div></div>
+                <div class="yt-card sk"><div class="sk-thumb yt-sk-card-thumb"></div><div class="yt-card-body"><div class="yt-sk-ava"></div><div class="yt-card-text"><div class="sk-line"></div><div class="sk-line short"></div></div></div></div>
               </div></section>
             <section class="section yt-shelf">
               <div class="yt-feed-grid">
-                <div class="yt-card sk"><div class="sk-thumb yt-sk-card-thumb"></div><div class="sk-line"></div><div class="sk-line short"></div></div>
-                <div class="yt-card sk"><div class="sk-thumb yt-sk-card-thumb"></div><div class="sk-line"></div><div class="sk-line short"></div></div>
-                <div class="yt-card sk"><div class="sk-thumb yt-sk-card-thumb"></div><div class="sk-line"></div><div class="sk-line short"></div></div>
-                <div class="yt-card sk"><div class="sk-thumb yt-sk-card-thumb"></div><div class="sk-line"></div><div class="sk-line short"></div></div>
+                <div class="yt-card sk"><div class="sk-thumb yt-sk-card-thumb"></div><div class="yt-card-body"><div class="yt-sk-ava"></div><div class="yt-card-text"><div class="sk-line"></div><div class="sk-line short"></div></div></div></div>
+                <div class="yt-card sk"><div class="sk-thumb yt-sk-card-thumb"></div><div class="yt-card-body"><div class="yt-sk-ava"></div><div class="yt-card-text"><div class="sk-line"></div><div class="sk-line short"></div></div></div></div>
+                <div class="yt-card sk"><div class="sk-thumb yt-sk-card-thumb"></div><div class="yt-card-body"><div class="yt-sk-ava"></div><div class="yt-card-text"><div class="sk-line"></div><div class="sk-line short"></div></div></div></div>
+                <div class="yt-card sk"><div class="sk-thumb yt-sk-card-thumb"></div><div class="yt-card-body"><div class="yt-sk-ava"></div><div class="yt-card-text"><div class="sk-line"></div><div class="sk-line short"></div></div></div></div>
               </div></section>
-          </div>
+          </div></div>
           <div class="loader">Loading…</div>
         </main>
       </div>
@@ -147,9 +176,9 @@
           <div class="p-tb-brand" aria-hidden="true" data-tauri-drag-region="false"><img class="p-tb-mark" src="logo-dark.png" alt=""><span class="p-tb-word">YouTube</span></div>
           <span class="grow"></span>
           <div class="win-controls" role="group" aria-label="Window controls">
-            <button id="p-win-min" class="win-btn" type="button" title="Minimise" aria-label="Minimise"></button>
-            <button id="p-win-max" class="win-btn" type="button" title="Maximise" aria-label="Maximise"></button>
-            <button id="p-win-close" class="win-btn close" type="button" title="Close" aria-label="Close"></button>
+            <button id="p-win-min" class="win-btn" type="button" title="Minimise" aria-label="Minimise"><svg viewBox="0 0 12 12" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1" aria-hidden="true"><path d="M1 6h10" /></svg></button>
+            <button id="p-win-max" class="win-btn" type="button" title="Maximise" aria-label="Maximise"><svg viewBox="0 0 12 12" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1" aria-hidden="true"><rect x="1" y="1" width="10" height="10" rx="2" /></svg></button>
+            <button id="p-win-close" class="win-btn close" type="button" title="Close" aria-label="Close"><svg viewBox="0 0 12 12" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1" aria-hidden="true"><path d="M1 1l10 10M11 1L1 11" /></svg></button>
           </div>
         </div>
 

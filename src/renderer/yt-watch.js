@@ -8,11 +8,13 @@
 // Loading paints the real shell immediately — poster + spinner in
 // the player slot, title/channel from whatever metadata is already
 // known (caller, resolved prefetch, bridge video-meta registry,
-// queue, disk home cache), skeleton rows only inside the Up next
-// column — then streams/comments/related fill in when the single
-// yt_watch call lands. That call chains serial backend fallbacks,
-// so it carries a stage deadline: on timeout or failure the slot
-// shows an error card with Retry, never a stuck skeleton.
+// queue, disk home cache), reserved geometry for the action pills,
+// description and comments, skeleton rows only inside the Up next
+// column — then the single yt_watch call fills that same shell in
+// place when it lands: no whole-page re-render, no visible poster
+// src swap, one backdrop call. That call chains serial backend
+// fallbacks, so it carries a stage deadline: on timeout or failure
+// the slot shows an error card with Retry, never a stuck skeleton.
 //
 // `renderWatchHeader`, `renderWatchDescription`, `renderRelatedVideo`,
 // `linkifyDescription` and the loading-shell renders are pure and
@@ -47,25 +49,12 @@ const pill = (id, iconName, label, extra = "") =>
   `<button type="button" class="wp-pill" id="${id}" ${extra}>` +
   `<span class="wp-pill-ico">${icon(iconName, 16)}</span><span class="wp-pill-label">${label}</span></button>`;
 
-/** The watch page header: title, meta, channel row, action pills. */
-export function renderWatchHeader(details) {
+/** Subscribe + action pills (the part of the header that only
+ *  exists once details land; the shell reserves its geometry). */
+export function renderWatchActions(details) {
   const d = details || {};
-  const avatar = bestThumbnail(d.channelThumbnails, 110);
-  const views = formatViews(d.viewCount);
-  const meta = [views ? `${views} views` : "", d.publishedTime || "", d.category || ""]
-    .filter(Boolean).join(" · ");
   const likeLabel = d.likeCount ? formatViews(d.likeCount) : "Like";
   return (
-    `<h1 class="wp-title">${escapeHtml(d.title || "")}</h1>` +
-    (meta ? `<div class="wp-meta">${escapeHtml(meta)}</div>` : "") +
-    `<div class="yt-watch-channel-row">` +
-    `<a class="yt-channel-link" href="#/channel/${escapeHtml(d.channelId || "")}">` +
-    (avatar
-      ? `<span class="yt-avatar yt-avatar-sm"><img src="${escapeHtml(avatar)}" alt="" loading="lazy" /></span>`
-      : initialDisc(d.channelName || "?", "yt-initial")) +
-    `<span class="yt-channel-text"><span class="yt-channel-name">${escapeHtml(d.channelName || "")}</span>` +
-    (d.subscriberCount ? `<span class="yt-channel-subs">${escapeHtml(d.subscriberCount)}</span>` : "") +
-    `</span></a>` +
     `<button type="button" class="wp-pill yt-subscribe-pill" id="yt-subscribe" data-channel-id="${escapeHtml(d.channelId || "")}">Subscribe</button>` +
     `<div class="wp-actions yt-watch-actions">` +
     pill("yt-like", "thumbUp", likeLabel, `data-video-id="${escapeHtml(d.id || "")}" title="Like"`) +
@@ -73,7 +62,27 @@ export function renderWatchHeader(details) {
     pill("yt-share", "share", "Share", `title="Copy link"`) +
     pill("yt-save", "bookmark", "Save", `data-video-id="${escapeHtml(d.id || "")}" title="Save to playlist" aria-haspopup="dialog"`) +
     pill("yt-download", "download", "Download", `data-video-id="${escapeHtml(d.id || "")}"`) +
-    `</div></div>` +
+    `</div>`
+  );
+}
+
+/** The watch page header: title, meta, channel row, action pills. */
+export function renderWatchHeader(details) {
+  const d = details || {};
+  const avatar = bestThumbnail(d.channelThumbnails, 110);
+  return (
+    `<h1 class="wp-title">${escapeHtml(d.title || "")}</h1>` +
+    `<div class="wp-meta">${escapeHtml(watchMetaLine(d))}</div>` +
+    `<div class="yt-watch-channel-row">` +
+    `<a class="yt-channel-link" href="#/channel/${escapeHtml(d.channelId || "")}">` +
+    (avatar
+      ? `<span class="yt-avatar yt-avatar-sm"><img src="${escapeHtml(avatar)}" alt="" loading="lazy" /></span>`
+      : initialDisc(d.channelName || "?", "yt-initial")) +
+    `<span class="yt-channel-text"><span class="yt-channel-name">${escapeHtml(d.channelName || "")}</span>` +
+    `<span class="yt-channel-subs">${escapeHtml(d.subscriberCount || "")}</span>` +
+    `</span></a>` +
+    renderWatchActions(d) +
+    `</div>` +
     `<span class="yt-dl-progress" id="yt-dl-progress"></span>`
   );
 }
@@ -157,18 +166,22 @@ export function renderWatchDescription(description) {
   );
 }
 
-/** One Up next row (AniFam .wp-rec: 168x94 thumb, title, meta). */
-export function renderRelatedVideo(video) {
+/** One Up next row (AniFam .wp-rec: 168x94 thumb, title, meta).
+ *  The first rows are on screen in the sticky column, so their
+ *  thumbs load eagerly — lazy left blank thumb boxes popping in
+ *  one by one after the skeleton swapped out. */
+export function renderRelatedVideo(video, index = 99) {
   const v = video || {};
   const thumb = bestThumbnail(v.thumbnails, 360);
   const live = !!v.isLive || /\bwatching\b/i.test(String(v.publishedTime || ""));
   const dur = live ? "LIVE" : v.durationSecs ? formatDuration(v.durationSecs) : "";
   const meta = [v.channelName || "", v.viewCount ? `${formatViews(v.viewCount)} views` : "", v.publishedTime || ""]
     .filter(Boolean).join(" · ");
+  const eager = Number(index) < 6;
   return (
     `<a class="wp-rec" href="#/watch/${escapeHtml(v.id)}" data-video-id="${escapeHtml(v.id)}">` +
     `<span class="wp-rec-thumb">` +
-    (thumb ? `<img src="${escapeHtml(thumb)}" alt="" loading="lazy" />` : "") +
+    (thumb ? `<img src="${escapeHtml(thumb)}" alt="" loading="${eager ? "eager" : "lazy"}" decoding="async" />` : "") +
     (dur ? `<span class="yt-card-dur${live ? " live" : ""}">${escapeHtml(dur)}</span>` : "") +
     `</span><span class="wp-rec-body">` +
     `<span class="wp-rec-title">${escapeHtml(v.title || "")}</span>` +
@@ -437,7 +450,10 @@ export function renderWatchLoadOverlay(meta, videoId, stage = "loading") {
   const poster = posterForMeta(meta, videoId);
   return (
     `<div class="yt-watch-load" id="yt-watch-loading" role="status" aria-label="Loading video">` +
-    (poster ? `<img class="yt-watch-load-poster" src="${escapeHtml(poster)}" alt="" fetchpriority="high" decoding="async" />` : "") +
+    // img-fade+loaded pre-applied: paintPage (yt-shell) tags every
+    // img it finds with img-fade (opacity 0 until load); the poster
+    // must never be faded by that pass.
+    (poster ? `<img class="yt-watch-load-poster img-fade loaded" src="${escapeHtml(poster)}" alt="" fetchpriority="high" decoding="async" />` : "") +
     `<div class="yt-watch-load-shade"></div>` +
     (stage
       ? `<div class="yt-watch-load-center">` +
@@ -448,36 +464,62 @@ export function renderWatchLoadOverlay(meta, videoId, stage = "loading") {
   );
 }
 
-/** Title/channel block for the shell, from known metadata only.
- *  No action pills: dead buttons during load are worse than none;
- *  the full header replaces this when details land. */
-export function renderWatchLoadingHeader(meta) {
-  const m = meta || {};
-  if (!m.title && !m.channelName) {
-    return `<div class="yt-watch-loading-head" aria-hidden="true">` +
-      `<div class="sk-line wide"></div><div class="sk-line short"></div></div>`;
-  }
-  const avatar = bestThumbnail(m.channelThumbnails, 110);
+/** Views/date/category line under the title (shell and full). */
+export function watchMetaLine(d) {
+  const m = d || {};
   const views = formatViews(m.viewCount);
-  const metaLine = [views ? `${views} views` : "", m.publishedTime || ""]
+  return [views ? `${views} views` : "", m.publishedTime || "", m.category || ""]
     .filter(Boolean).join(" · ");
+}
+
+const reservePill = (iconName, label) =>
+  `<span class="wp-pill yt-reserve" aria-hidden="true">` +
+  `<span class="wp-pill-ico">${icon(iconName, 16)}</span><span class="wp-pill-label">${label}</span></span>`;
+
+/** Invisible subscribe+actions with the real pills' geometry, so
+ *  the channel row (including its wrap at narrow widths) is the
+ *  same height before and after details land. Spans, not buttons:
+ *  nothing dead to click or tab to during load. */
+export function renderWatchActionsReserve() {
+  return (
+    `<span class="wp-pill yt-subscribe-pill yt-reserve" aria-hidden="true">Subscribe</span>` +
+    `<div class="wp-actions yt-watch-actions yt-reserve" aria-hidden="true">` +
+    reservePill("thumbUp", "Like") + reservePill("thumbDown", "Dislike") +
+    reservePill("share", "Share") + reservePill("bookmark", "Save") +
+    reservePill("download", "Download") +
+    `</div>`
+  );
+}
+
+/** Title/channel block for the shell, from known metadata only.
+ *  Same nodes the full header uses, with reserved geometry for
+ *  everything details will add (meta line, subscribe, actions):
+ *  fillWatchShell updates these nodes in place, so nothing below
+ *  the player moves when data lands. */
+export function renderWatchLoadingHeader(meta, { reserve = true } = {}) {
+  const m = meta || {};
+  const avatar = bestThumbnail(m.channelThumbnails, 110);
   const channelInner =
     (avatar
       ? `<span class="yt-avatar yt-avatar-sm"><img src="${escapeHtml(avatar)}" alt="" loading="lazy" /></span>`
       : initialDisc(m.channelName || "?", "yt-initial")) +
     `<span class="yt-channel-text"><span class="yt-channel-name">${escapeHtml(m.channelName || "")}</span>` +
-    (m.subscriberCount ? `<span class="yt-channel-subs">${escapeHtml(m.subscriberCount)}</span>` : "") +
+    `<span class="yt-channel-subs">${escapeHtml(m.subscriberCount || "")}</span>` +
     `</span>`;
   return (
-    (m.title ? `<h1 class="wp-title">${escapeHtml(m.title)}</h1>` : "") +
-    (metaLine ? `<div class="wp-meta">${escapeHtml(metaLine)}</div>` : "") +
-    (m.channelName
-      ? `<div class="yt-watch-channel-row">` +
-        (m.channelId
-          ? `<a class="yt-channel-link" href="#/channel/${escapeHtml(m.channelId)}">${channelInner}</a>`
-          : `<span class="yt-channel-link">${channelInner}</span>`) +
-        `</div>`
-      : "")
+    (m.title
+      ? `<h1 class="wp-title">${escapeHtml(m.title)}</h1>`
+      : reserve
+        ? `<h1 class="wp-title yt-title-reserve" aria-hidden="true"><span class="sk-line wide"></span></h1>`
+        : "") +
+    `<div class="wp-meta">${escapeHtml(watchMetaLine(m))}</div>` +
+    `<div class="yt-watch-channel-row">` +
+    (m.channelId
+      ? `<a class="yt-channel-link" href="#/channel/${escapeHtml(m.channelId)}">${channelInner}</a>`
+      : `<span class="yt-channel-link">${channelInner}</span>`) +
+    (reserve ? renderWatchActionsReserve() : "") +
+    `</div>` +
+    `<span class="yt-dl-progress" id="yt-dl-progress"></span>`
   );
 }
 
@@ -501,11 +543,22 @@ export function renderWatchLoadingShell({ videoId, meta, autoplay = true, queueS
     `<div class="wp-main">` +
     `<div class="wp-slot" id="yt-player-slot">${renderWatchLoadOverlay(meta, videoId)}</div>` +
     renderWatchLoadingHeader(meta) +
+    // Reserved description + comments geometry: the hosts keep
+    // their min-height after the fill, so late data grows the
+    // page below the fold instead of pushing visible blocks.
+    `<div class="yt-desc-host" id="yt-description-host">` +
+    `<div class="wp-panel yt-description yt-description-reserve" aria-hidden="true">` +
+    `<div class="sk-line wide"></div><div class="sk-line"></div><div class="sk-line short"></div>` +
+    `</div></div>` +
+    `<div id="yt-chapters-host"></div>` +
+    `<div id="yt-comments-root" class="yt-comments-root" aria-hidden="true">` +
+    `<div class="yt-comments-reserve"><div class="sk-line short"></div>` +
+    `<div class="sk-line wide"></div><div class="sk-line"></div></div></div>` +
     `</div>` +
     `<aside class="wp-side">` +
     `<div id="yt-queue-host">${queueState ? renderQueuePanel(queueState) : ""}</div>` +
     renderUpNextHead(autoplay) +
-    renderUpNextSkeleton() +
+    `<div id="yt-upnext-host">${renderUpNextSkeleton()}</div>` +
     `</aside></div>`
   );
 }
@@ -522,14 +575,14 @@ export function renderWatchErrorShell({ videoId, meta, message, retryLabel = "Re
     `<div class="wp-main">` +
     `<div class="wp-slot" id="yt-player-slot">` +
     `<div class="yt-watch-load yt-watch-load-failed" role="alert">` +
-    (poster ? `<img class="yt-watch-load-poster" src="${escapeHtml(poster)}" alt="" decoding="async" />` : "") +
+    (poster ? `<img class="yt-watch-load-poster img-fade loaded" src="${escapeHtml(poster)}" alt="" decoding="async" />` : "") +
     `<div class="yt-watch-load-shade"></div>` +
     `<div class="yt-watch-error-card">` +
     `<strong>Couldn't load this video</strong>` +
     `<span>${escapeHtml(message || "This page couldn't load. Check your connection and try again.")}</span>` +
     `<button type="button" class="wp-pill on" id="yt-watch-retry">${escapeHtml(retryLabel)}</button>` +
     `</div></div></div>` +
-    renderWatchLoadingHeader(meta) +
+    renderWatchLoadingHeader(meta, { reserve: false }) +
     `</div>` +
     `<aside class="wp-side">` +
     `<div id="yt-queue-host">${queueState ? renderQueuePanel(queueState) : ""}</div>` +
@@ -598,33 +651,105 @@ function wireShellAutoplay(root) {
 }
 
 /**
- * Single loading stage, end to end: the shell's poster + spinner
- * overlay stays over the slot through the full-page paint and the
- * player attach (chrome loads underneath it, invisible), and only
- * crossfades out when the first video frame is actually presented
- * (requestVideoFrameCallback, else canplay/playing). The old flow
- * removed it when attachPlayer resolved — src set, no frame yet —
- * which painted poster -> black + chrome spinner -> video
- * (fix4 harness: 1.4s of black samples on a slow stream).
- * A bounded timeout fades it anyway (autoplay blocked / paused
- * start), so the poster can never trap the player.
+ * Upgrades the overlay poster to a fresher URL only after the new
+ * image has decoded off-DOM. Swapping a visible <img> src blanks
+ * it until the new bytes arrive — the shell poster (card thumb)
+ * almost always differs from the details poster (maxres), so the
+ * old swap painted a black slot for the whole fetch (fix5 harness:
+ * 12 black samples / ~600ms on a 600ms poster; the PC video shows
+ * the same black frame). A failed or late decode keeps the shell
+ * poster; a fading/gone overlay is never touched.
  */
-export function fadeWatchOverlayOnFirstFrame(overlay, video, { timeoutMs = 8000 } = {}) {
+export function upgradePosterWhenDecoded(overlay, url, { createImage } = {}) {
+  if (!overlay || !url) return Promise.resolve(false);
+  const img = overlay.querySelector?.(".yt-watch-load-poster") || null;
+  if (img && img.getAttribute("src") === url) return Promise.resolve(false);
+  const make = createImage || (() => new Image());
+  let probe;
+  try { probe = make(); } catch { return Promise.resolve(false); }
+  probe.src = url;
+  const decoded = typeof probe.decode === "function"
+    ? probe.decode()
+    : new Promise((resolve, reject) => {
+        probe.onload = resolve;
+        probe.onerror = reject;
+      });
+  return Promise.resolve(decoded).then(() => {
+    if (overlay.isConnected === false) return false;
+    if (overlay.classList?.contains("yt-watch-load-out")) return false;
+    const current = overlay.querySelector?.(".yt-watch-load-poster") || null;
+    if (current) {
+      if (current.getAttribute("src") === url) return false;
+      current.src = url; // decoded already: paints in the same frame
+      return true;
+    }
+    // No poster in the shell (none known at click): insert the
+    // decoded one ahead of the shade, never a blank img.
+    const doc = overlay.ownerDocument;
+    if (!doc?.createElement) return false;
+    const el = doc.createElement("img");
+    el.className = "yt-watch-load-poster img-fade loaded";
+    el.alt = "";
+    el.src = url;
+    const shade = overlay.querySelector?.(".yt-watch-load-shade");
+    if (shade?.before) shade.before(el);
+    else overlay.prepend?.(el);
+    return true;
+  }).catch(() => false);
+}
+
+/**
+ * Single loading stage, end to end: the shell's poster + spinner
+ * overlay stays over the slot through the in-place fill and the
+ * player attach (chrome loads underneath it, invisible), and only
+ * crossfades out when a video frame has actually been presented
+ * (requestVideoFrameCallback after readyState >= 2). canplay /
+ * loadeddata alone are not enough: they fire while play() is
+ * still pending and the element still paints black — fading then
+ * was the poster -> black + chrome spinner -> video flicker.
+ * A short fallback after the ready event covers webviews where
+ * rVFC never fires for an occluded/paused element, and a bounded
+ * timeout fades it anyway so the poster can never trap the
+ * player (error stage, autoplay blocked with no frame).
+ * On fade, one synthetic mousemove wakes the chrome so its idle
+ * timer starts at the reveal: chrome appears once, with the
+ * video, instead of having idled away under the poster.
+ */
+export function fadeWatchOverlayOnFirstFrame(overlay, video, { timeoutMs = 8000, fallbackMs = 700 } = {}) {
   if (!overlay) return () => {};
   let done = false;
+  let ready = !!(video && video.readyState >= 2);
+  let rvfcArmed = false;
   const timers = [];
   const fade = () => {
     if (done) return;
     done = true;
     cleanup();
     overlay.classList.add("yt-watch-load-out");
+    try {
+      const rootEl = overlay.parentElement?.querySelector?.("#player-root");
+      rootEl?.dispatchEvent?.(new MouseEvent("mousemove", { bubbles: true }));
+    } catch { /* wake is best-effort */ }
     timers.push(setTimeout(() => overlay.remove(), 280));
   };
+  const armRvfc = () => {
+    if (rvfcArmed || !video || typeof video.requestVideoFrameCallback !== "function") return;
+    rvfcArmed = true;
+    video.requestVideoFrameCallback(() => {
+      rvfcArmed = false;
+      if (done) return;
+      // A presented frame only counts once the new stream has
+      // data; before that rVFC can report the previous video.
+      if (ready && video.readyState >= 2) fade();
+      else armRvfc();
+    });
+  };
   const onReady = () => {
-    if (video && typeof video.requestVideoFrameCallback === "function" &&
-        video.readyState >= 2 && !video.paused) {
-      video.requestVideoFrameCallback(() => fade());
-      timers.push(setTimeout(fade, 600)); // rVFC may not fire paused
+    if (done) return;
+    ready = true;
+    if (video && typeof video.requestVideoFrameCallback === "function") {
+      armRvfc();
+      timers.push(setTimeout(fade, fallbackMs));
     } else {
       fade();
     }
@@ -637,17 +762,161 @@ export function fadeWatchOverlayOnFirstFrame(overlay, video, { timeoutMs = 8000 
       }
     }
   };
-  if (video && video.readyState >= 3 && !video.paused) {
-    onReady();
-  } else if (video?.addEventListener) {
+  if (video?.addEventListener) {
     for (const ev of ["playing", "canplay", "loadeddata"]) {
       video.addEventListener(ev, onReady);
     }
     timers.push(setTimeout(fade, timeoutMs));
+    if (ready) onReady();
   } else {
     timers.push(setTimeout(fade, 0));
   }
   return () => { done = true; cleanup(); };
+}
+
+/**
+ * Fills the loading shell in place when watch data lands: same
+ * page/slot/title/meta/channel/up-next-head nodes, text updated
+ * only where it changed, reserved placeholders swapped for the
+ * real pills, description/comments/up-next filled into their
+ * reserved hosts. The old flow replaced root.innerHTML wholesale,
+ * which recreated every node (avatar/poster imgs blanked and
+ * repainted, channel row grew 40px -> 92px as actions wrapped,
+ * description/comments popped in) — the visible flicker.
+ * Returns false when there is no shell to fill (same-session
+ * re-mount, error shell), leaving the caller to paint fresh.
+ */
+export function fillWatchShell(root, { videoId, details, related, userQueue, chapters, thumb } = {}) {
+  const page = root.querySelector?.(".wp.yt-watch-loading");
+  if (!page) return false;
+  const d = details || {};
+  page.classList.remove("yt-watch-loading");
+  page.removeAttribute("aria-busy");
+  // Watch never plays the page-enter rise: paintPage would add it
+  // after mountWatch resolves, sliding the playing video 18px.
+  page.dataset.pageEntered = "1";
+
+  const slot = root.querySelector("#yt-player-slot");
+  if (slot && !slot.querySelector("#yt-mini-placeholder")) {
+    slot.insertAdjacentHTML("afterbegin",
+      `<div class="wp-mini-placeholder" id="yt-mini-placeholder" hidden>` +
+      (thumb ? `<div class="wp-mini-poster" style="background-image:url(&quot;${escapeHtml(thumb)}&quot;)"></div>` : "") +
+      `<div class="wp-mini-copy"><strong>${escapeHtml(d.title || "")}</strong>` +
+      `<span>Playing in the mini player</span>` +
+      `<button type="button" class="wp-pill on" id="yt-mini-restore">Back to player</button></div></div>`);
+  }
+  // Fresher poster only once decoded; the shell poster never blanks.
+  const overlay = root.querySelector("#yt-watch-loading");
+  if (overlay) upgradePosterWhenDecoded(overlay, posterForMeta(d, videoId));
+
+  const titleEl = root.querySelector(".wp-title");
+  if (titleEl && d.title && titleEl.textContent !== d.title) {
+    titleEl.textContent = d.title;
+    titleEl.removeAttribute("aria-hidden");
+    // yt-title-reserve stays: its min-height is the geometry the
+    // page already painted with.
+  }
+  const metaEl = root.querySelector(".wp-meta");
+  if (metaEl) {
+    const line = watchMetaLine(d);
+    if (metaEl.textContent !== line) metaEl.textContent = line;
+  }
+  const row = root.querySelector(".yt-watch-channel-row");
+  if (row) {
+    const nameEl = row.querySelector(".yt-channel-name");
+    if (nameEl && d.channelName && nameEl.textContent !== d.channelName) {
+      nameEl.textContent = d.channelName;
+    }
+    const textEl = row.querySelector(".yt-channel-text");
+    let subsEl = row.querySelector(".yt-channel-subs");
+    if (d.subscriberCount && textEl) {
+      if (!subsEl) {
+        subsEl = root.ownerDocument.createElement("span");
+        subsEl.className = "yt-channel-subs";
+        textEl.append(subsEl);
+      }
+      if (subsEl.textContent !== d.subscriberCount) subsEl.textContent = d.subscriberCount;
+    }
+    const link = row.querySelector(".yt-channel-link");
+    if (link && d.channelId) {
+      const href = `#/channel/${d.channelId}`;
+      if (link.tagName === "A") {
+        if (link.getAttribute("href") !== href) link.setAttribute("href", href);
+      } else {
+        const a = root.ownerDocument.createElement("a");
+        a.className = "yt-channel-link";
+        a.setAttribute("href", href);
+        while (link.firstChild) a.append(link.firstChild);
+        link.replaceWith(a);
+      }
+    }
+    // Avatar: decode-swap, never a blank disc. An initial disc is
+    // replaced only once the avatar image has decoded.
+    const avatar = bestThumbnail(d.channelThumbnails, 110);
+    if (avatar) {
+      const img = row.querySelector(".yt-avatar img");
+      if (img) {
+        if (img.getAttribute("src") !== avatar) {
+          const probe = new Image();
+          probe.src = avatar;
+          probe.decode?.()?.then(() => { img.src = avatar; }).catch(() => {});
+        }
+      } else {
+        const disc = row.querySelector(".yt-initial");
+        if (disc) {
+          const probe = new Image();
+          probe.src = avatar;
+          probe.decode?.()?.then(() => {
+            if (!disc.isConnected) return;
+            const span = root.ownerDocument.createElement("span");
+            span.className = "yt-avatar yt-avatar-sm";
+            const el = root.ownerDocument.createElement("img");
+            el.alt = "";
+            el.src = avatar;
+            span.append(el);
+            disc.replaceWith(span);
+          }).catch(() => {});
+        }
+      }
+    }
+    // Reserved placeholders out, real subscribe + actions in:
+    // same geometry, one paint.
+    if (!row.querySelector("#yt-like")) {
+      row.querySelectorAll(".yt-reserve").forEach((el) => el.remove());
+      row.insertAdjacentHTML("beforeend", renderWatchActions(d));
+    }
+  }
+  const descHost = root.querySelector("#yt-description-host");
+  if (descHost) {
+    const descHtml = renderWatchDescription(d.description);
+    descHost.innerHTML = descHtml;
+    descHost.classList.toggle("yt-desc-empty", !descHtml);
+  }
+  const chaptersHost = root.querySelector("#yt-chapters-host");
+  if (chaptersHost) {
+    chaptersHost.innerHTML = chapters?.length ? renderChapterList(chapters) : "";
+  }
+  const commentsRoot = root.querySelector("#yt-comments-root");
+  if (commentsRoot) commentsRoot.removeAttribute("aria-hidden");
+  const queueHost = root.querySelector("#yt-queue-host");
+  if (queueHost) {
+    const queueHtml = renderQueuePanel(userQueue);
+    if (queueHost.innerHTML !== queueHtml) queueHost.innerHTML = queueHtml;
+  }
+  const upNextHost = root.querySelector("#yt-upnext-host");
+  if (upNextHost) {
+    upNextHost.innerHTML = related?.length
+      ? related.map((v, i) => renderRelatedVideo(v, i)).join("")
+      : `<div class="yt-upnext-empty">No related videos came back for this video. Autoplay has nothing to play next.</div>`;
+  }
+  // Fresh autoplay button: drops the shell's persist-only listener
+  // so the full wiring (session state) is the one listener.
+  const autoBtn = root.querySelector("#yt-autoplay");
+  if (autoBtn) {
+    const fresh = autoBtn.cloneNode(true);
+    autoBtn.replaceWith(fresh);
+  }
+  return true;
 }
 
 // Monotonic mount generation: a slow mount that finishes after a
@@ -675,6 +944,12 @@ export async function mountWatch(root, videoId, deps = {}) {
   // comments, SponsorBlock, serial client fallbacks); it must fill
   // this shell in, never gate it.
   const meta = collectWatchMeta(videoId, deps);
+  // Backdrop + title fire once per mount: a second onBackdrop with
+  // the details poster re-crossfades the whole page backdrop and
+  // re-samples the tint (fallback colour, then sampled palette)
+  // right as the video starts — a page-wide flicker.
+  let backdropSent = false;
+  let titleSent = "";
   if (!sameSession) {
     root.innerHTML = renderWatchLoadingShell({
       videoId,
@@ -682,9 +957,14 @@ export async function mountWatch(root, videoId, deps = {}) {
       autoplay: autoplayPref(),
       queueState: youtubeQueue.getState(),
     });
-    if (meta.title) deps.onTitle && deps.onTitle(meta);
+    const page = root.querySelector(".wp");
+    if (page) page.dataset.pageEntered = "1";
+    if (meta.title) { titleSent = meta.title; deps.onTitle && deps.onTitle(meta); }
     const poster = posterForMeta(meta, videoId);
-    if (poster) deps.onBackdrop && deps.onBackdrop({ title: meta.title || "", thumbnail: poster });
+    if (poster) {
+      backdropSent = true;
+      deps.onBackdrop && deps.onBackdrop({ title: meta.title || "", thumbnail: poster });
+    }
     wireShellAutoplay(root);
   }
   const stageTimers = []; // single spinner stage, no text timers
@@ -728,6 +1008,8 @@ export async function mountWatch(root, videoId, deps = {}) {
       autoplay: autoplayPref(),
       queueState: youtubeQueue.getState(),
     });
+    const page = root.querySelector(".wp");
+    if (page) page.dataset.pageEntered = "1";
     wireShellAutoplay(root);
     root.querySelector("#yt-watch-retry")?.addEventListener("click", async (ev) => {
       ev.currentTarget.disabled = true;
@@ -747,9 +1029,15 @@ export async function mountWatch(root, videoId, deps = {}) {
   const startAt = incognitoNow() ? 0 : deps.startAt || 0;
 
   const details = watch.details || {};
-  deps.onTitle && deps.onTitle(details);
+  if (details.title && details.title !== titleSent) {
+    titleSent = details.title;
+    deps.onTitle && deps.onTitle(details);
+  }
   const thumb = bestThumbnail(details.thumbnails, 1280);
-  deps.onBackdrop && deps.onBackdrop({ title: details.title, thumbnail: thumb });
+  if (!backdropSent && thumb) {
+    backdropSent = true;
+    deps.onBackdrop && deps.onBackdrop({ title: details.title, thumbnail: thumb });
+  }
   const related = (Array.isArray(watch.related) ? watch.related : []).filter(
     (v, i, a) => v?.id && v.id !== videoId && a.findIndex((x) => x.id === v.id) === i
   );
@@ -784,45 +1072,44 @@ export async function mountWatch(root, videoId, deps = {}) {
   prewarmStream(api, watch.streams);
 
   let autoplay = autoplayPref();
-  // The shell overlay node itself carries over: same poster img,
-  // same spinner, no repaint. It is re-inserted into the new slot
-  // below and fades only on the first presented frame.
-  const shellOverlay = root.querySelector("#yt-watch-loading");
-  root.innerHTML =
-    `<div class="wp yt-watch">` +
-    `<div class="wp-main">` +
-    `<div class="wp-slot" id="yt-player-slot">` +
-    `<div class="wp-mini-placeholder" id="yt-mini-placeholder" hidden>` +
-    (thumb ? `<div class="wp-mini-poster" style="background-image:url(&quot;${escapeHtml(thumb)}&quot;)"></div>` : "") +
-    `<div class="wp-mini-copy"><strong>${escapeHtml(details.title || "")}</strong>` +
-    `<span>Playing in the mini player</span>` +
-    `<button type="button" class="wp-pill on" id="yt-mini-restore">Back to player</button></div></div>` +
-    // Fallback overlay markup; replaced by the carried-over shell
-    // node right after paint when there is one.
-    renderWatchLoadOverlay(details, videoId) +
-    `</div>` +
-    renderWatchHeader(details) +
-    renderWatchDescription(details.description) +
-    (chapters.length ? `<div id="yt-chapters-host">${renderChapterList(chapters)}</div>` : "") +
-    `<div id="yt-comments-root" class="yt-comments-root"></div>` +
-    `</div>` +
-    `<aside class="wp-side">` +
-    `<div id="yt-queue-host">${renderQueuePanel(userQueue)}</div>` +
-    renderUpNextHead(autoplay) +
-    (related.length
-      ? related.map(renderRelatedVideo).join("")
-      : `<div class="yt-upnext-empty">No related videos came back for this video. Autoplay has nothing to play next.</div>`) +
-    `</aside></div>`;
-
-  const slot = root.querySelector("#yt-player-slot");
-  if (shellOverlay && slot) {
-    root.querySelector("#yt-watch-loading")?.replaceWith(shellOverlay);
-    // Fresher poster only when it actually changed (no img swap
-    // flicker for the same thumbnail).
-    const poster = posterForMeta(details, videoId);
-    const img = shellOverlay.querySelector(".yt-watch-load-poster");
-    if (poster && img && img.getAttribute("src") !== poster) img.src = poster;
+  // Fill the shell in place (same nodes, reserved geometry). Only
+  // a mount with no shell — same-session re-mount from mini — paints
+  // fresh, and then a live frame is never covered by a poster
+  // overlay again.
+  const filled = fillWatchShell(root, {
+    videoId, details, related, userQueue, chapters, thumb,
+  });
+  if (!filled) {
+    let liveFrame = false;
+    try { liveFrame = sameSession && playerVideo().readyState >= 2; } catch { /* no player */ }
+    root.innerHTML =
+      `<div class="wp yt-watch">` +
+      `<div class="wp-main">` +
+      `<div class="wp-slot" id="yt-player-slot">` +
+      `<div class="wp-mini-placeholder" id="yt-mini-placeholder" hidden>` +
+      (thumb ? `<div class="wp-mini-poster" style="background-image:url(&quot;${escapeHtml(thumb)}&quot;)"></div>` : "") +
+      `<div class="wp-mini-copy"><strong>${escapeHtml(details.title || "")}</strong>` +
+      `<span>Playing in the mini player</span>` +
+      `<button type="button" class="wp-pill on" id="yt-mini-restore">Back to player</button></div></div>` +
+      (liveFrame ? "" : renderWatchLoadOverlay(details, videoId)) +
+      `</div>` +
+      renderWatchHeader(details) +
+      `<div class="yt-desc-host${renderWatchDescription(details.description) ? "" : " yt-desc-empty"}" id="yt-description-host">${renderWatchDescription(details.description)}</div>` +
+      `<div id="yt-chapters-host">${chapters.length ? renderChapterList(chapters) : ""}</div>` +
+      `<div id="yt-comments-root" class="yt-comments-root"></div>` +
+      `</div>` +
+      `<aside class="wp-side">` +
+      `<div id="yt-queue-host">${renderQueuePanel(userQueue)}</div>` +
+      renderUpNextHead(autoplay) +
+      `<div id="yt-upnext-host">` +
+      (related.length
+        ? related.map((v, i) => renderRelatedVideo(v, i)).join("")
+        : `<div class="yt-upnext-empty">No related videos came back for this video. Autoplay has nothing to play next.</div>`) +
+      `</div></aside></div>`;
+    const page = root.querySelector(".wp");
+    if (page) page.dataset.pageEntered = "1";
   }
+  const slot = root.querySelector("#yt-player-slot");
   const placeholder = root.querySelector("#yt-mini-placeholder");
   const setPlaceholder = (mini) => { if (placeholder) placeholder.hidden = !mini; };
   root.querySelector("#yt-mini-restore")?.addEventListener("click", () => {

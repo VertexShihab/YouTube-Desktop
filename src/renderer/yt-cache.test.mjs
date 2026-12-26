@@ -378,3 +378,16 @@ test("video-meta registry remembers payload videos, display fields only", async 
   reg.remember({ id: "v4", title: "Four", thumb: "t4.jpg" });
   assert.equal(reg.size, 3);
 });
+
+test("disk trim keeps the thumb variant the fresh paint picks", async () => {
+  const cache = await import("./yt-cache.js");
+  const thumbs = [120, 180, 240, 320, 360, 480, 720, 1280].map((w) => ({
+    url: `https://i.ytimg.com/vi/x/${w}.jpg`, width: w, height: Math.round(w * 9 / 16),
+  }));
+  const trimmed = cache.trimVideoForDisk({ id: "x", title: "T", thumbnails: thumbs });
+  assert.ok(trimmed.thumbnails.length <= 4);
+  assert.ok(trimmed.thumbnails.some((t) => t.width === 720), "720 card variant survives the trim");
+  assert.ok(trimmed.thumbnails.some((t) => t.width === 1280), "widest variant survives");
+  const widths = trimmed.thumbnails.map((t) => t.width);
+  assert.deepEqual(widths, [...widths].sort((a, b) => a - b), "width order stable for srcset");
+});

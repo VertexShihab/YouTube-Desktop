@@ -424,3 +424,119 @@ test("fix4 watch overlay: fades only on first frame, timeout as backstop", async
   await new Promise((r) => setTimeout(r, 320));
   assert.equal(removed, true);
 });
+
+/* ---- fix5: single-paint watch, no black stage ---- */
+
+test("fix5 shell reserves actions/description/comments geometry", () => {
+  const meta = {
+    id: "vid1", title: "Song", channelId: "UC1", channelName: "Artist",
+    thumbnails: [{ url: "https://i/card.jpg", width: 480, height: 270 }],
+    viewCount: 100, publishedTime: "1 day ago",
+  };
+  const html = watch.renderWatchLoadingShell({ videoId: "vid1", meta, autoplay: true });
+  // Reserved, invisible, non-interactive pill geometry.
+  assert.ok(html.includes("yt-reserve"));
+  assert.ok(!html.includes('id="yt-like"'), "no dead action buttons during load");
+  assert.ok(!html.includes('id="yt-subscribe"'));
+  // Description + comments hosts exist from the first paint.
+  assert.ok(html.includes('id="yt-description-host"'));
+  assert.ok(html.includes("yt-description-reserve"));
+  assert.ok(html.includes('id="yt-comments-root"'));
+  assert.ok(html.includes('id="yt-upnext-host"'));
+  // Poster is exempt from paintPage's img-fade pass.
+  assert.ok(html.includes("yt-watch-load-poster img-fade loaded"));
+  // Meta line node exists even before details (no insert-shift).
+  assert.ok(html.includes('<div class="wp-meta">100 views · 1 day ago</div>'));
+  // Unknown title/channel still reserves the full header geometry.
+  const bare = watch.renderWatchLoadingShell({ videoId: "vid1", meta: { id: "vid1" } });
+  assert.ok(bare.includes("yt-title-reserve"));
+  assert.ok(bare.includes("yt-watch-channel-row"));
+  assert.ok(bare.includes("yt-reserve"));
+  // Error shell: no reserve/skeleton left behind.
+  const err = watch.renderWatchErrorShell({ videoId: "vid1", meta: { id: "vid1" }, message: "x" });
+  assert.ok(!err.includes("yt-reserve"));
+  assert.ok(!err.includes("sk-line"));
+});
+
+test("fix5 related thumbs: first rows eager, later rows lazy", () => {
+  const v = { id: "r1", title: "R", thumbnails: [{ url: "https://i/r.jpg", width: 360 }] };
+  assert.ok(watch.renderRelatedVideo(v, 0).includes('loading="eager"'));
+  assert.ok(watch.renderRelatedVideo(v, 5).includes('loading="eager"'));
+  assert.ok(watch.renderRelatedVideo(v, 6).includes('loading="lazy"'));
+  assert.ok(watch.renderRelatedVideo(v).includes('loading="lazy"'));
+});
+
+test("fix5 poster upgrade swaps only after decode, never blanks", async () => {
+  const img = {
+    src: "card.jpg",
+    getAttribute(name) { return name === "src" ? this.src : null; },
+  };
+  const overlay = {
+    isConnected: true,
+    classList: { contains: () => false },
+    querySelector: () => img,
+  };
+  let resolveDecode;
+  const probe = { src: "", decode: () => new Promise((r) => { resolveDecode = r; }) };
+  const pending = watch.upgradePosterWhenDecoded(overlay, "max.jpg", { createImage: () => probe });
+  assert.equal(probe.src, "max.jpg");
+  assert.equal(img.src, "card.jpg", "visible poster untouched while decoding");
+  resolveDecode();
+  assert.equal(await pending, true);
+  assert.equal(img.src, "max.jpg");
+  // Same URL: no-op. Failed decode: shell poster stays.
+  assert.equal(await watch.upgradePosterWhenDecoded(overlay, "max.jpg", { createImage: () => probe }), false);
+  const failing = { src: "", decode: () => Promise.reject(new Error("no")) };
+  assert.equal(await watch.upgradePosterWhenDecoded(overlay, "other.jpg", { createImage: () => failing }), false);
+  assert.equal(img.src, "max.jpg");
+  // Fading overlay is never touched.
+  const fading = { ...overlay, classList: { contains: () => true } };
+  const ok = { src: "", decode: () => Promise.resolve() };
+  assert.equal(await watch.upgradePosterWhenDecoded(fading, "late.jpg", { createImage: () => ok }), false);
+  assert.equal(img.src, "max.jpg");
+});
+
+test("fix5 overlay fade waits for a presented frame, not canplay", async () => {
+  const classes = new Set();
+  const overlay = {
+    classList: { add: (c) => classes.add(c) },
+    remove: () => {},
+    parentElement: null,
+  };
+  const listeners = {};
+  let rvfcCb = null;
+  const video = {
+    readyState: 0, paused: true, // play() still pending at canplay
+    addEventListener: (ev, fn) => { listeners[ev] = fn; },
+    removeEventListener: (ev) => { delete listeners[ev]; },
+    requestVideoFrameCallback: (cb) => { rvfcCb = cb; },
+  };
+  watch.fadeWatchOverlayOnFirstFrame(overlay, video, { timeoutMs: 60000, fallbackMs: 60000 });
+  video.readyState = 3;
+  listeners.canplay();
+  assert.equal(classes.has("yt-watch-load-out"), false,
+    "canplay while paused must not fade to a black element");
+  assert.ok(rvfcCb, "rVFC armed");
+  rvfcCb(); // frame presented
+  assert.equal(classes.has("yt-watch-load-out"), true);
+});
+
+test("fix5 overlay fade fallback fires if rVFC never presents", async () => {
+  const classes = new Set();
+  const overlay = {
+    classList: { add: (c) => classes.add(c) },
+    remove: () => {},
+    parentElement: null,
+  };
+  const listeners = {};
+  const video = {
+    readyState: 3, paused: true,
+    addEventListener: (ev, fn) => { listeners[ev] = fn; },
+    removeEventListener: (ev) => { delete listeners[ev]; },
+    requestVideoFrameCallback: () => {},
+  };
+  watch.fadeWatchOverlayOnFirstFrame(overlay, video, { timeoutMs: 60000, fallbackMs: 30 });
+  assert.equal(classes.has("yt-watch-load-out"), false);
+  await new Promise((r) => setTimeout(r, 60));
+  assert.equal(classes.has("yt-watch-load-out"), true);
+});

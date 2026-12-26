@@ -429,10 +429,21 @@ function diskThumbUrl(url) {
 
 function trimThumbs(list) {
   if (!Array.isArray(list)) return [];
-  return list
-    .slice(0, 4)
+  const all = list
     .map((t) => ({ url: diskThumbUrl(t?.url), width: t?.width || 0, height: t?.height || 0 }))
-    .filter((t) => t.url);
+    .filter((t) => t.url)
+    .sort((a, b) => a.width - b.width);
+  if (all.length <= 4) return all;
+  // Keep the variants the fresh paint would pick — widest at or
+  // under the card slot (720) and the widest overall — plus the
+  // smallest for srcset. Slicing the first four could drop the
+  // 720 file, so the disk paint used a different thumb URL than
+  // the refresh and the card reloaded its image on repaint.
+  const under720 = [...all].reverse().find((t) => t.width <= 720) || all[0];
+  const keep = [all[0], under720, all[all.length - 1]];
+  const mid = all[Math.floor(all.length / 2)];
+  if (!keep.includes(mid)) keep.splice(1, 0, mid);
+  return [...new Set(keep)].sort((a, b) => a.width - b.width).slice(0, 4);
 }
 
 /** Display-field allowlist for one video, or null without an id. */
