@@ -21,33 +21,50 @@ pub async fn library(client: &InnertubeClient, session: Option<&Session>) -> Res
     let session = session.ok_or(YtError::NotSignedIn)?;
     let mut page = LibraryPage::default();
 
-    // History.
-    if let Ok(mut resp) = client.call(&WEB, "browse", json!({"browseId": "FEhistory"}), Some(session)).await {
+    // The five areas are independent browse calls: ask for them at once
+    // instead of paying five latencies in a row. Each section stays
+    // tolerant exactly as before — a failing area comes back empty and
+    // never fails the page — and results land in the same fields in the
+    // same order, whatever order the answers arrive in.
+    let (history, liked, watch_later, playlists, your_videos) = tokio::join!(
+        client.call(&WEB, "browse", json!({"browseId": "FEhistory"}), Some(session)),
+        client.call(&WEB, "browse", json!({"browseId": "VLLL"}), Some(session)),
+        client.call(&WEB, "browse", json!({"browseId": "VLWL"}), Some(session)),
+        client.call(&WEB, "browse", json!({"browseId": "FEplaylist_aggregation"}), Some(session)),
+        client.call(&WEB, "browse", json!({"browseId": "FEmy_videos"}), Some(session)),
+    );
+    if let Ok(mut resp) = history {
         strip_ads(&mut resp);
         page.history = videos_in(&resp);
     }
-    // Liked videos (playlist LL).
-    if let Ok(mut resp) = client.call(&WEB, "browse", json!({"browseId": "VLLL"}), Some(session)).await {
+    if let Ok(mut resp) = liked {
         strip_ads(&mut resp);
         page.liked = videos_in(&resp);
     }
-    // Watch later (playlist WL).
-    if let Ok(mut resp) = client.call(&WEB, "browse", json!({"browseId": "VLWL"}), Some(session)).await {
+    if let Ok(mut resp) = watch_later {
         strip_ads(&mut resp);
         page.watch_later = videos_in(&resp);
     }
-    // Playlists.
-    if let Ok(mut resp) = client.call(&WEB, "browse", json!({"browseId": "FEplaylist_aggregation"}), Some(session)).await {
+    if let Ok(mut resp) = playlists {
         strip_ads(&mut resp);
         page.playlists = playlists_in(&resp);
         page.continuation = parse::first_string(&resp["contents"], "token");
     }
-    // Your videos.
-    if let Ok(mut resp) = client.call(&WEB, "browse", json!({"browseId": "FEmy_videos"}), Some(session)).await {
+    if let Ok(mut resp) = your_videos {
         strip_ads(&mut resp);
         page.your_videos = videos_in(&resp);
     }
     Ok(page)
+}
+
+/// The account's watch history (`FEhistory` only), newest first, each video
+/// once. Resume progress rides along on each video (see
+/// [`parse::resume_progress`]), which is what Continue Watching renders.
+pub async fn history(client: &InnertubeClient, session: Option<&Session>) -> Result<Vec<Video>, YtError> {
+    let session = session.ok_or(YtError::NotSignedIn)?;
+    let mut resp = client.call(&WEB, "browse", json!({"browseId": "FEhistory"}), Some(session)).await?;
+    strip_ads(&mut resp);
+    Ok(videos_in(&resp))
 }
 
 /// Parses a playlist page (`VL<id>`, `LL`, `WL`).
@@ -93,6 +110,62 @@ pub async fn playlist(client: &InnertubeClient, playlist_id: &str, continuation:
         page.playlist.id = playlist_id.to_owned();
     }
     Ok(page)
+}
+
+/// The signed-in account's own playlists, for the playlist picker
+/// (`FEplaylist_aggregation`, the same list the library shows).
+pub async fn user_playlists(client: &InnertubeClient, session: Option<&Session>) -> Result<Vec<Playlist>, YtError> {
+    let session = session.ok_or(YtError::NotSignedIn)?;
+    let mut resp = client.call(&WEB, "browse", json!({"browseId": "FEplaylist_aggregation"}), Some(session)).await?;
+    strip_ads(&mut resp);
+    Ok(playlists_in(&resp))
+}
+
+/// The `(endpoint, body)` of a playlist creation. `privacy` is
+/// `public` | `unlisted` | `private` (anything else = private, the
+/// safe default); `video_id` seeds the new playlist when given.
+pub fn create_playlist_request(title: &str, privacy: &str, video_id: Option<&str>) -> (&'static str, Value) {
+    let privacy_status = match privacy.to_lowercase().as_str() {
+        "public" => "PUBLIC",
+        "unlisted" => "UNLISTED",
+        _ => "PRIVATE",
+    };
+    let mut body = json!({"title": title, "privacyStatus": privacy_status});
+    if let Some(video_id) = video_id.filter(|v| !v.is_empty()) {
+        body["videoIds"] = json!([video_id]);
+    }
+    ("playlist/create", body)
+}
+
+/// Creates a playlist and returns it (id + title; counts/thumbnails
+/// fill in on the next library load).
+pub async fn create_playlist(client: &InnertubeClient, session: Option<&Session>, title: &str, privacy: &str, video_id: Option<&str>) -> Result<Playlist, YtError> {
+    let session = session.ok_or(YtError::NotSignedIn)?;
+    let title = title.trim();
+    if title.is_empty() {
+        return Err(YtError::Other("playlist title is empty".into()));
+    }
+    let (endpoint, body) = create_playlist_request(title, privacy, video_id);
+    let resp = client.call(&WEB, endpoint, body, Some(session)).await?;
+    let id = resp
+        .get("playlistId")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| YtError::Parse("playlist/create answer carried no playlistId".into()))?
+        .to_owned();
+    Ok(Playlist { id, title: title.to_owned(), ..Default::default() })
+}
+
+/// Deletes a playlist of the signed-in account (`playlist/delete`).
+/// Watch Later / Liked (`WL`/`LL`) are refused locally — YouTube
+/// cannot delete them and the error would be opaque.
+pub async fn delete_playlist(client: &InnertubeClient, session: Option<&Session>, playlist_id: &str) -> Result<(), YtError> {
+    let session = session.ok_or(YtError::NotSignedIn)?;
+    if playlist_id.is_empty() || playlist_id == "WL" || playlist_id == "LL" {
+        return Err(YtError::Other("that playlist cannot be deleted".into()));
+    }
+    client.call(&WEB, "playlist/delete", json!({"playlistId": playlist_id}), Some(session)).await?;
+    Ok(())
 }
 
 /// All videos in a response, in order (videoRenderer / compactVideoRenderer /
@@ -232,5 +305,68 @@ mod tests {
         let client = InnertubeClient::new(reqwest::Client::new());
         let err = library(&client, None).await.unwrap_err();
         assert!(matches!(err, YtError::NotSignedIn));
+        let err = history(&client, None).await.unwrap_err();
+        assert!(matches!(err, YtError::NotSignedIn));
+    }
+
+    #[tokio::test]
+    async fn library_sections_load_in_parallel_and_tolerate_one_failure() {
+        use crate::youtube::innertube::test_server;
+        use std::time::{Duration, Instant};
+        // Every section answers after 300 ms; the liked section fails.
+        // Serial loading would take 1.5 s; parallel takes ~one delay.
+        let (origin, count) = test_server::serve_loop(Duration::from_millis(300), |_, req| {
+            let id = ["FEhistory", "VLLL", "VLWL", "FEplaylist_aggregation", "FEmy_videos"]
+                .iter()
+                .find(|id| req.contains(**id))
+                .copied()
+                .unwrap_or("?");
+            if id == "VLLL" {
+                return test_server::json_response("403 Forbidden", r#"{"error":{}}"#, "");
+            }
+            let body = json!({"contents": {"sectionListRenderer": {"contents": [
+                {"itemSectionRenderer": {"contents": [
+                    {"videoRenderer": {"videoId": id, "title": {"simpleText": id}, "thumbnail": {"thumbnails": []}}}
+                ]}}
+            ]}}})
+            .to_string();
+            test_server::json_response("200 OK", &body, "")
+        })
+        .await;
+        let http = reqwest::Client::builder().timeout(Duration::from_secs(10)).build().unwrap();
+        let client = InnertubeClient::with_origin(http, &origin);
+        let session = Session::new("SID=a; SAPISID=k".into(), 0, None);
+        let started = Instant::now();
+        let page = library(&client, Some(&session)).await.unwrap();
+        assert!(started.elapsed() < Duration::from_millis(1200), "took {:?}", started.elapsed());
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 5);
+        assert_eq!(page.history[0].id, "FEhistory");
+        assert!(page.liked.is_empty(), "the failing section is empty, the page survives");
+        assert_eq!(page.watch_later[0].id, "VLWL");
+        assert_eq!(page.your_videos[0].id, "FEmy_videos");
+    }
+
+    #[test]
+    fn history_videos_keep_order_dedupe_and_resume() {
+        let item = |id: &str, percent: u64| {
+            json!({"videoRenderer": {"videoId": id, "title": {"simpleText": id}, "thumbnail": {"thumbnails": []},
+                "thumbnailOverlays": [{"thumbnailOverlayResumePlaybackRenderer": {"percentDurationWatched": percent}}]}})
+        };
+        let resp = json!({"contents": {"sectionListRenderer": {"contents": [
+            {"itemSectionRenderer": {"contents": [item("h1", 30), item("h2", 80), item("h1", 30)]}}
+        ]}}});
+        let videos = videos_in(&resp);
+        assert_eq!(videos.iter().map(|v| v.id.as_str()).collect::<Vec<_>>(), ["h1", "h2"]);
+        assert_eq!(videos[0].resume_progress, Some(0.3));
+        assert_eq!(videos[1].resume_progress, Some(0.8));
+    }
+
+    #[test]
+    fn create_playlist_request_privacy_and_seed() {
+        let (ep, body) = create_playlist_request("My list", "unlisted", Some("v1"));
+        assert_eq!(ep, "playlist/create");
+        assert_eq!(body, json!({"title": "My list", "privacyStatus": "UNLISTED", "videoIds": ["v1"]}));
+        let (_, body) = create_playlist_request("Mine", "whatever", None);
+        assert_eq!(body, json!({"title": "Mine", "privacyStatus": "PRIVATE"}));
     }
 }

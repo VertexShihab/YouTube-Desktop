@@ -119,3 +119,157 @@ test("renderCommentsPage has count, comments and load more", () => {
   const empty = comments.renderCommentsPage({ comments: [], continuation: null });
   assert.ok(!empty.includes("yt-comments-more"));
 });
+
+test("nextPrefetchId picks the queue item after the current video", () => {
+  const queue = [{ id: "prev" }, { id: "cur" }, { id: "next" }, { id: "later" }];
+  assert.equal(watch.nextPrefetchId(queue, "cur"), "next");
+  assert.equal(watch.nextPrefetchId(queue, "later"), null);
+  assert.equal(watch.nextPrefetchId([], "cur"), null);
+  assert.equal(watch.nextPrefetchId(null, "cur"), null);
+});
+
+test("prefetchNextVideo guards the bridge, dedupes, and swallows errors", async () => {
+  const calls = [];
+  const api = { prefetchWatch: (...args) => { calls.push(args); return Promise.resolve(); } };
+  const seen = new Set();
+  assert.equal(watch.prefetchNextVideo(api, "next1", { maxHeight: 1080, sponsorBlock: true, seen }), true);
+  assert.deepEqual(calls, [["next1", 1080, true]]);
+  // Once per id.
+  assert.equal(watch.prefetchNextVideo(api, "next1", { maxHeight: 1080, sponsorBlock: true, seen }), false);
+  assert.equal(calls.length, 1);
+  // Bridge without the contract method: quiet no-op.
+  assert.equal(watch.prefetchNextVideo({}, "next2", { seen: new Set() }), false);
+  assert.equal(watch.prefetchNextVideo(null, "next2", {}), false);
+  assert.equal(watch.prefetchNextVideo(api, "", { seen: new Set() }), false);
+  // Sync throw and async rejection never escape.
+  const throwing = { prefetchWatch: () => { throw new Error("boom"); } };
+  assert.equal(watch.prefetchNextVideo(throwing, "next3", { seen: new Set() }), false);
+  const rejecting = { prefetchWatch: () => Promise.reject(new Error("boom")) };
+  assert.equal(watch.prefetchNextVideo(rejecting, "next4", { seen: new Set() }), true);
+  await new Promise((r) => setTimeout(r, 0));
+});
+
+test("effectiveQueue folds canonical queue state into the session queue", () => {
+  const q = {
+    items: [{ id: "a" }, { id: "cur" }, { id: "b" }],
+    currentId: "cur", currentIndex: 1, repeat: "off", shuffle: false,
+  };
+  // Queued current: only items after it, then related (deduped).
+  assert.deepEqual(
+    watch.effectiveQueue({ id: "cur" }, q, [{ id: "r1" }, { id: "b" }]).map((v) => v.id),
+    ["cur", "b", "r1"]);
+  // Unqueued current: whole queue plays before related.
+  assert.deepEqual(
+    watch.effectiveQueue({ id: "other" }, q, [{ id: "r1" }]).map((v) => v.id),
+    ["other", "a", "cur", "b", "r1"]);
+  // Repeat-all appends the queue again (minus current).
+  assert.deepEqual(
+    watch.effectiveQueue({ id: "cur" }, { ...q, repeat: "all" }, []).map((v) => v.id),
+    ["cur", "b", "a", "b"]);
+  assert.deepEqual(watch.effectiveQueue({ id: "cur" }, null, []).map((v) => v.id), ["cur"]);
+});
+
+test("canonical youtubeQueue from yt-state is consumed, not redefined", () => {
+  const q = watch.youtubeQueue;
+  q.clear();
+  q.setRepeat("off");
+  q.setShuffle(false);
+  const seen = [];
+  const off = q.subscribe((s) => seen.push(s.items.map((v) => v.id)));
+  q.add({ id: "q1", title: "One", channelName: "Ch", thumb: "t.jpg", durationSecs: 60 });
+  q.playNext({ id: "q0", title: "Zero" });
+  assert.deepEqual(q.list().map((v) => v.id), ["q0", "q1"]);
+  assert.equal(q.getState().items[1].thumb, "t.jpg");
+  assert.equal(q.cycleRepeat(), "all");
+  assert.equal(q.cycleRepeat(), "one");
+  assert.equal(q.cycleRepeat(), "off");
+  q.move(0, 1);
+  assert.deepEqual(q.list().map((v) => v.id), ["q1", "q0"]);
+  q.remove("q1");
+  assert.deepEqual(q.list().map((v) => v.id), ["q0"]);
+  assert.ok(seen.length >= 5);
+  off();
+  q.clear();
+  assert.deepEqual(q.list(), []);
+});
+
+test("incognitoNow reads the sessionStorage flag", () => {
+  globalThis.sessionStorage = { getItem: (k) => (k === "yt.incognito" ? "on" : null) };
+  assert.equal(watch.incognitoNow(), true);
+  globalThis.sessionStorage = { getItem: () => "off" };
+  assert.equal(watch.incognitoNow(), false);
+  delete globalThis.sessionStorage;
+});
+
+test("renderQueuePanel shows rows, toggles; empty queue renders nothing", () => {
+  assert.equal(watch.renderQueuePanel({ items: [], repeat: "off", shuffle: false }), "");
+  const html = watch.renderQueuePanel({
+    items: [{ id: "a", title: "Song <A>", channelName: "Ch", thumb: "t.jpg" }, { id: "b", title: "B" }],
+    currentId: "a", currentIndex: 0, repeat: "one", shuffle: true,
+  });
+  assert.ok(html.includes("Queue"));
+  assert.ok(html.includes("Song &lt;A&gt;"));
+  assert.ok(html.includes("Repeat one"));
+  assert.ok(html.includes('id="yt-queue-shuffle"'));
+  assert.ok(html.includes("yt-queue-toggle on"));
+  assert.ok(html.includes('data-queue-remove'));
+  assert.ok(html.includes("yt-queue-row on"));
+  assert.ok(html.includes("Now playing"));
+});
+
+test("normalizePlaylists: Watch later first, contains state, library shape", () => {
+  const lists = watch.normalizePlaylists({
+    playlists: [
+      { id: "PL1", title: "Favourites", videoCount: 12, containsVideo: true },
+      { id: "WL", title: "Watch later" },
+      { id: "PL2", name: "Later", videos: [{ id: "vid1" }, { id: "x" }] },
+    ],
+  }, "vid1");
+  assert.deepEqual(lists.map((p) => p.id), ["WL", "PL1", "PL2"]);
+  assert.equal(lists[1].contains, true);
+  assert.equal(lists[2].contains, true); // video inside its list
+  assert.equal(lists[2].videoCount, 2);
+  const fallback = watch.normalizePlaylists(null, "vid1");
+  assert.deepEqual(fallback.map((p) => p.id), ["WL"]);
+  const html = watch.renderSavePicker(lists, { note: "note text" });
+  assert.ok(html.includes("Save to playlist"));
+  assert.ok(html.includes("Favourites"));
+  assert.ok(html.includes("yt-save-row on"));
+  assert.ok(html.includes("New playlist name"));
+  assert.ok(html.includes("note text"));
+});
+
+test("renderChapterList marks the active chapter", () => {
+  const html = watch.renderChapterList([
+    { title: "Intro", start: 0, end: 60 },
+    { title: "Main <Part>", start: 60, end: 600 },
+  ], 60);
+  assert.ok(html.includes("Chapters"));
+  assert.ok(html.includes("0:00"));
+  assert.ok(html.includes("1:00"));
+  assert.ok(html.includes("Main &lt;Part&gt;"));
+  assert.ok(html.includes("yt-chapter-row on"));
+  assert.equal(watch.renderChapterList([]), "");
+});
+
+test("comment composer/sort/like payload shapes", () => {
+  const composer = comments.renderComposer({ name: "Shihab", handle: "@shihab", photo: "https://i/p.jpg" });
+  assert.ok(composer.includes("Add a comment"));
+  assert.ok(composer.includes("yt-comment-post"));
+  assert.ok(composer.includes("https://i/p.jpg"));
+  const sort = comments.renderSortToggle("newest");
+  assert.ok(sort.includes('data-sort="top"'));
+  assert.ok(sort.includes('data-sort="newest"'));
+  assert.ok(sort.includes("cmt-sort yt-comment-sort on"));
+  assert.deepEqual(comments.commentLikePayload("c1", "v1", false),
+    { kind: "likeComment", commentId: "c1", videoId: "v1" });
+  assert.deepEqual(comments.commentLikePayload("c1", "v1", true),
+    { kind: "unlikeComment", commentId: "c1", videoId: "v1" });
+  // Sort plan: token wins; arity-2 comments() can sort; else honest no.
+  assert.deepEqual(comments.sortPlan({}, { newest: "NT" }, "newest", "TT"),
+    { ok: true, continuation: "NT", passSort: false });
+  assert.deepEqual(comments.sortPlan({ comments: (a, b) => {} }, {}, "newest", "TT"),
+    { ok: true, continuation: "TT", passSort: true });
+  assert.equal(comments.sortPlan({ comments: (a) => {} }, {}, "newest", "TT").ok, false);
+  assert.equal(comments.sortPlan({ comments: (a) => {} }, {}, "top", "TT").ok, true);
+});

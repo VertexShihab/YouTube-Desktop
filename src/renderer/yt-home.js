@@ -1,14 +1,27 @@
-// Home feed view (round 3): AniFam hero (max 8 slides, 7s, dots and
-// arrows), backend chips wired to their continuation tokens,
-// horizontal shelves of 16:9 cards with channel initial discs,
-// Continue Watching from locally stored positions, hover preview.
+// Home feed view: AniFam hero (max 8 slides, 7s, dots and arrows)
+// over a YouTube-style feed — compact filter chips, Continue
+// watching from the signed-in account history merged with local
+// resume positions, a 4-across video grid with Shorts shelves
+// (5 across, portrait) inserted where YouTube puts them, and
+// unlimited scroll through the feed continuation (each chip keeps
+// its own continuation). Hovering a card plays a muted inline
+// preview inside the thumbnail, like youtube.com; there is no
+// floating preview cover.
 //
-// Pure render functions return HTML strings and are unit tested with
-// Node; mountHome renders into the given root and wires behaviour.
-// The hero source is the first shelf of the feed (the signed-in feed
-// when signed in, trending otherwise — the backend decides).
+// Pure render functions return HTML strings and are unit tested
+// with Node; mountHome renders into the given root and wires
+// behaviour. The hero source is the first shelf of the feed.
 
-import { escapeHtml, formatDuration, formatViews, bestThumbnail } from "./yt-state.js";
+import {
+  escapeHtml, formatDuration, formatViews, bestThumbnail, state,
+  youtubeQueue, isIncognito, fetchDeArrow,
+} from "./yt-state.js";
+import {
+  createPrefetchGate,
+  getCacheEpoch,
+  readDiskCache,
+  HOME_DISK_KEY,
+} from "./yt-cache.js";
 import {
   heroSlides,
   initialDisc,
@@ -19,78 +32,236 @@ import {
   wireStateActions,
   isOfflineError,
   paintPage,
+  openMenu,
+  toast,
 } from "./yt-shell.js";
 import { icon } from "./icons.js";
 
 export { heroSlides };
 
+/** Channel avatar image when the backend has one, else initial disc. */
+export function channelAvatar(video, cls = "") {
+  const url = bestThumbnail(video?.channelThumbnails, 88);
+  if (url) return `<img class="yt-chan-ava ${cls}" src="${escapeHtml(url)}" alt="" loading="lazy" decoding="async" />`;
+  return initialDisc(video?.channelName, cls ? `yt-initial ${cls}` : undefined);
+}
+
+/* Thumbnail right-size: the card slot is ~340px (4 across, stepping
+   down with the container), so a 720w file for every card wastes
+   bandwidth and decode. srcset carries the backend's real variants
+   (plus ytimg's 320w mqdefault for landscape cards, which exists
+   for effectively every video) and sizes mirrors the grid
+   breakpoints, so the browser picks slot x DPR. The featured hero
+   keeps its verified maxres chain (heroThumbCandidates). */
+export const CARD_THUMB_SIZES =
+  "(max-width: 820px) 92vw, (max-width: 1180px) 44vw, (max-width: 1540px) 30vw, 340px";
+export const SHORT_THUMB_SIZES =
+  "(max-width: 820px) 44vw, (max-width: 1180px) 30vw, (max-width: 1540px) 22vw, 240px";
+
+export function thumbnailSrcset(video, { portrait = false } = {}) {
+  const v = video || {};
+  const byWidth = new Map();
+  let hasYtimg = false;
+  for (const t of Array.isArray(v.thumbnails) ? v.thumbnails : []) {
+    const url = t?.url || "";
+    const width = Number(t?.width) || 0;
+    if (/i\.ytimg\.com\//.test(url)) hasYtimg = true;
+    if (!url || width < 120 || /[\s,]/.test(url) || byWidth.has(width)) continue;
+    byWidth.set(width, url);
+  }
+  if (!portrait && hasYtimg && /^[\w-]{6,}$/.test(v.id || "") && !byWidth.has(320)) {
+    byWidth.set(320, `https://i.ytimg.com/vi/${v.id}/mqdefault.jpg`);
+  }
+  if (byWidth.size < 2) return "";
+  return [...byWidth.entries()]
+    .sort((a, b) => a[0] - b[0])
+    .map(([width, url]) => `${escapeHtml(url)} ${width}w`)
+    .join(", ");
+}
+
+function thumbImg(video, thumb, { portrait = false, eager = false } = {}) {
+  const srcset = thumbnailSrcset(video, { portrait });
+  const sizes = portrait ? SHORT_THUMB_SIZES : CARD_THUMB_SIZES;
+  return (
+    `<img src="${escapeHtml(thumb)}"` +
+    (srcset ? ` srcset="${srcset}" sizes="${sizes}"` : "") +
+    ` alt="" loading="${eager ? "eager" : "lazy"}"` +
+    (eager ? ` fetchpriority="high"` : "") +
+    ` decoding="async" />`
+  );
+}
+
+/* Card registry: the last rendered copy of each video, so the
+   card menu / queue / DeArrow can act on full data without the
+   feed model. Bounded; oldest entries drop first. */
+const cardRegistry = new Map();
+export function registerCardVideo(video) {
+  if (!video?.id) return;
+  cardRegistry.delete(video.id);
+  cardRegistry.set(video.id, video);
+  while (cardRegistry.size > 1000) cardRegistry.delete(cardRegistry.keys().next().value);
+}
+export function getCardVideo(id) {
+  return cardRegistry.get(id) || null;
+}
+const cardMenuButton = (id) =>
+  `<button type="button" class="yt-card-menu" data-card-menu="${escapeHtml(id)}" aria-label="More actions" aria-haspopup="menu">${icon("more", 18)}</button>`;
+
 /** One video card (a link to the watch page). */
 export function renderVideoCard(video, opts = {}) {
+  registerCardVideo(video);
   const v = video || {};
-  const thumb = bestThumbnail(v.thumbnails, 480) || v.thumb || "";
+  const thumb = bestThumbnail(v.thumbnails, 720) || v.thumb || "";
   const dur = v.isLive ? "LIVE" : v.durationSecs ? formatDuration(v.durationSecs) : "";
   const views = formatViews(v.viewCount);
-  const meta = [views ? `${views} views` : "", v.publishedTime || ""].filter(Boolean).join(" · ");
+  const meta =
+    opts.meta ??
+    [views ? `${views} views` : "", v.publishedTime || ""].filter(Boolean).join(" · ");
   const href = opts.href || `#/watch/${escapeHtml(v.id)}`;
-  const progress =
-    opts.progress > 0
-      ? `<span class="yt-card-progress"><i style="width:${Math.round(opts.progress * 100)}%"></i></span>`
+  const progress = opts.progress ?? v.resumeProgress ?? 0;
+  const bar =
+    progress > 0.005 && progress < 0.995
+      ? `<span class="yt-card-progress"><i style="width:${Math.round(progress * 100)}%"></i></span>`
       : "";
   return (
     `<a class="yt-card" href="${href}" data-video-id="${escapeHtml(v.id)}" data-hover-preview>` +
     `<div class="yt-card-thumb">` +
-    (thumb ? `<img src="${escapeHtml(thumb)}" alt="" loading="lazy" />` : `<div class="yt-card-thumb-empty"></div>`) +
+    (thumb ? thumbImg(v, thumb, { eager: !!opts.eager }) : `<div class="yt-card-thumb-empty"></div>`) +
     (dur ? `<span class="yt-card-dur${v.isLive ? " live" : ""}">${escapeHtml(dur)}</span>` : "") +
-    progress +
+    bar +
     `</div>` +
     `<div class="yt-card-body">` +
-    initialDisc(v.channelName) +
+    channelAvatar(v) +
     `<div class="yt-card-text">` +
     `<div class="yt-card-title">${escapeHtml(v.title || "")}</div>` +
     (v.channelName ? `<div class="yt-card-channel">${escapeHtml(v.channelName)}</div>` : "") +
     (meta ? `<div class="yt-card-meta">${escapeHtml(meta)}</div>` : "") +
-    `</div></div></a>`
+    `</div>` + cardMenuButton(v.id) + `</div></a>`
   );
 }
 
-/** A horizontal shelf row with heading (AniFam .section shape). */
-export function renderShelf(shelf, index = 0) {
+/** One Shorts card: portrait thumb, title (2 lines), views below. */
+export function renderShortCard(video, opts = {}) {
+  registerCardVideo(video);
+  const v = video || {};
+  const thumb = bestThumbnail(v.thumbnails, 480) || v.thumb || "";
+  const views = formatViews(v.viewCount);
+  return (
+    `<a class="yt-short-card" href="#/watch/${escapeHtml(v.id)}" data-video-id="${escapeHtml(v.id)}" data-hover-preview>` +
+    `<div class="yt-short-thumb">` +
+    (thumb ? thumbImg(v, thumb, { portrait: true, eager: !!opts.eager }) : `<div class="yt-card-thumb-empty"></div>`) +
+    `</div>` +
+    `<div class="yt-short-title">${escapeHtml(v.title || "")}</div>` +
+    (views ? `<div class="yt-card-meta">${escapeHtml(views)} views</div>` : "") +
+    cardMenuButton(v.id) +
+    `</a>`
+  );
+}
+
+export function isShortsShelf(shelf) {
+  const s = shelf || {};
+  if (s.kind === "shorts") return true;
+  const videos = Array.isArray(s.videos) ? s.videos : [];
+  return videos.length > 0 && videos.every((v) => v?.isShort);
+}
+
+/** A feed section: normal videos in the 4-across grid, Shorts in
+ *  their 5-across portrait shelf. opts.eagerFirstRow marks the
+ *  first row eager + fetchpriority high; the rest stay lazy. */
+export function renderShelf(shelf, index = 0, opts = {}) {
   const s = shelf || {};
   const videos = Array.isArray(s.videos) ? s.videos : [];
   if (videos.length === 0) return "";
-  const title = s.title || (index === 0 ? "Recommended" : "");
+  if (isShortsShelf(s)) {
+    return (
+      `<section class="section yt-shelf yt-shorts-shelf">` +
+      `<div class="yt-shelf-head"><span class="yt-shorts-mark">${icon("bolt", 16)}</span><h2>Shorts</h2></div>` +
+      `<div class="yt-shorts-grid">${videos
+        .slice(0, 10)
+        .map((v, i) => renderShortCard(v, { eager: !!opts.eagerFirstRow && i < 5 }))
+        .join("")}</div>` +
+      `</section>`
+    );
+  }
+  const title = s.title || "";
   return (
     `<section class="section yt-shelf">` +
     (title ? `<div class="yt-shelf-head"><h2>${escapeHtml(title)}</h2></div>` : "") +
-    `<div class="yt-shelf-row">` +
-    videos.map((v) => renderVideoCard(v)).join("") +
-    `</div></section>`
+    `<div class="yt-feed-grid">${videos
+      .map((v, i) => renderVideoCard(v, { eager: !!opts.eagerFirstRow && i < 4 }))
+      .join("")}</div>` +
+    `</section>`
   );
 }
 
-/** Continue Watching shelf from stored positions (empty when none). */
+/**
+ * Continue Watching entries: account history first (videos with a
+ * resume point), local positions merged in (local time wins for the
+ * same video, local-only videos appended). Pure; unit tested.
+ * history: backend Video[] (resumeProgress 0..1 when known).
+ * local: listContinue() entries {id,title,channelName,thumb,t,durationSecs,progress}.
+ */
+export function mergeContinue(history, local, cap = 12) {
+  const hist = Array.isArray(history) ? history.filter((v) => v?.id) : [];
+  const loc = Array.isArray(local) ? local.filter((e) => e?.id) : [];
+  const localById = new Map(loc.map((e) => [e.id, e]));
+  const anyProgress = hist.some((v) => typeof v.resumeProgress === "number");
+  const picked = anyProgress
+    ? hist.filter((v) => v.resumeProgress > 0.02 && v.resumeProgress < 0.95)
+    : hist.slice(0, 8);
+  const out = [];
+  const seen = new Set();
+  for (const v of picked) {
+    if (seen.has(v.id)) continue;
+    seen.add(v.id);
+    const l = localById.get(v.id);
+    const durationSecs = v.durationSecs || l?.durationSecs || 0;
+    const progress = l?.progress > 0 ? l.progress : v.resumeProgress || 0;
+    const t = l?.t > 0 ? Math.floor(l.t) : progress > 0 && durationSecs ? Math.floor(progress * durationSecs) : 0;
+    out.push({ video: v, progress, t, durationSecs });
+    if (out.length >= cap) return out;
+  }
+  for (const e of loc) {
+    if (seen.has(e.id)) continue;
+    seen.add(e.id);
+    out.push({
+      video: {
+        id: e.id,
+        title: e.title,
+        channelName: e.channelName,
+        thumbnails: e.thumb ? [{ url: e.thumb, width: 480, height: 270 }] : [],
+        durationSecs: e.durationSecs,
+      },
+      progress: e.progress || 0,
+      t: Math.floor(e.t || 0),
+      durationSecs: e.durationSecs || 0,
+    });
+    if (out.length >= cap) break;
+  }
+  return out;
+}
+
+/** Continue Watching section from mergeContinue entries. */
 export function renderContinueShelf(entries) {
   const list = Array.isArray(entries) ? entries : [];
   if (!list.length) return "";
-  const cards = list
+  // Accept both mergeContinue entries and plain local entries.
+  const norm = list.map((e) =>
+    e.video ? e : { video: { id: e.id, title: e.title, channelName: e.channelName, thumbnails: e.thumb ? [{ url: e.thumb, width: 480, height: 270 }] : [], durationSecs: e.durationSecs }, progress: e.progress || 0, t: Math.floor(e.t || 0) }
+  );
+  const cards = norm
+    .slice(0, 8)
     .map((e) =>
-      renderVideoCard(
-        {
-          id: e.id,
-          title: e.title,
-          channelName: e.channelName,
-          thumbnails: e.thumb ? [{ url: e.thumb, width: 480, height: 270 }] : [],
-          durationSecs: e.durationSecs,
-          publishedTime: `${formatDuration(e.t)} watched`,
-        },
-        { href: `#/watch/${escapeHtml(e.id)}?t=${e.t}`, progress: e.progress }
-      )
+      renderVideoCard(e.video, {
+        href: `#/watch/${escapeHtml(e.video.id)}${e.t > 0 ? `?t=${e.t}` : ""}`,
+        progress: e.progress,
+      })
     )
     .join("");
   return (
     `<section class="section yt-shelf yt-continue">` +
     `<div class="yt-shelf-head"><h2>Continue watching</h2></div>` +
-    `<div class="yt-shelf-row">${cards}</div></section>`
+    `<div class="yt-feed-grid">${cards}</div></section>`
   );
 }
 
@@ -135,20 +306,85 @@ export function renderHeroInfo(video) {
   );
 }
 
+/**
+ * Featured backdrop candidates, best first. The feed only carries
+ * small thumbnails (360px), which stretch badly over the hero;
+ * ytimg serves the same frame at maxres/sd/hq720 by video id.
+ * Pure; the loader verifies each actually exists at that size
+ * (ytimg answers a 120px placeholder for missing maxres).
+ */
+export function heroThumbCandidates(video) {
+  const v = video || {};
+  const out = [];
+  if (/^[\w-]{6,}$/.test(v.id || "")) {
+    for (const name of ["maxresdefault", "sddefault", "hq720"]) {
+      out.push(`https://i.ytimg.com/vi/${v.id}/${name}.jpg`);
+    }
+  }
+  const backend = bestThumbnail(v.thumbnails, 1280);
+  if (backend && !out.includes(backend)) out.push(backend);
+  return out;
+}
+
+const heroThumbCache = new Map();
+/** Resolves the best real backdrop URL for a hero slide. */
+export function loadHeroThumb(video) {
+  const key = video?.id || "";
+  if (heroThumbCache.has(key)) return heroThumbCache.get(key);
+  const candidates = heroThumbCandidates(video);
+  const promise = (async () => {
+    for (const url of candidates) {
+      const ok = await new Promise((resolve) => {
+        const img = new Image();
+        img.onload = () => resolve(img.naturalWidth >= 640);
+        img.onerror = () => resolve(false);
+        img.src = url;
+      });
+      if (ok) return url;
+    }
+    return candidates[candidates.length - 1] || "";
+  })();
+  heroThumbCache.set(key, promise);
+  return promise;
+}
+
+/** Which chip is selected for the plain home feed: "All" when the
+ *  backend lists it (Custom feed sits before it on youtube.com but
+ *  is not the feed being shown), else the first chip. */
+export function defaultChipIndex(chips) {
+  const list = Array.isArray(chips) ? chips : [];
+  const all = list.findIndex((c) => /^all$/i.test((c.label || "").trim()));
+  return all >= 0 ? all : 0;
+}
+
 /** Chip row; chips carry backend continuation tokens. */
-export function renderChips(chips, activeIndex = 0) {
+export function renderChips(chips, activeIndex = defaultChipIndex(chips)) {
   const list = Array.isArray(chips) ? chips : [];
   if (!list.length) return "";
   return (
-    `<div class="yt-chips" role="tablist">` +
+    `<div class="yt-chips-wrap">` +
+    `<div class="yt-chips" role="tablist" aria-label="Feed filters">` +
     list
-      .map(
-        (c, i) =>
-          `<button type="button" class="yt-chip${i === activeIndex ? " active" : ""}" data-chip-index="${i}" data-chip-params="${escapeHtml(c.params || "")}">${escapeHtml(c.label)}</button>`
-      )
+      .map((c, i) => {
+        const label = c.label || "";
+        const plus = /custom feed/i.test(label) ? `<span class="yt-chip-plus">${icon("plus", 14)}</span>` : "";
+        return `<button type="button" class="yt-chip${i === activeIndex ? " active" : ""}" role="tab" aria-selected="${i === activeIndex}" data-chip-index="${i}" data-chip-params="${escapeHtml(c.params || "")}">${plus}<span>${escapeHtml(label)}</span></button>`;
+      })
       .join("") +
+    `</div>` +
+    `<button type="button" class="yt-chips-next" id="yt-chips-next" aria-label="More filters" hidden>${icon("chevronRight", 18)}</button>` +
     `</div>`
   );
+}
+
+/** Feed sections HTML (shelves in order). Only the first shelf's
+ *  first row is eager, and only when the caller says this paint is
+ *  the top of the page (appended pages stay lazy). */
+export function renderFeedShelves(shelves, opts = {}) {
+  return (Array.isArray(shelves) ? shelves : [])
+    .map((s, i) => renderShelf(s, i, { eagerFirstRow: !!opts.eagerFirstShelf && i === 0 }))
+    .filter(Boolean)
+    .join("");
 }
 
 /** The whole home page. */
@@ -156,173 +392,565 @@ export function renderHomePage(page, continueEntries = []) {
   const p = page || {};
   const shelves = Array.isArray(p.shelves) ? p.shelves : [];
   const slides = heroSlides(p);
-  const shelfHtml = shelves.map((s, i) => renderShelf(s, i)).filter(Boolean).join("");
-  const body = shelfHtml || emptyState({ iconName: "compass", title: "No videos to show", sub: "The feed came back empty. Try again in a moment." });
-  const more = p.continuation ? `<button type="button" class="yt-more" id="yt-home-more">Load more</button>` : "";
+  const body =
+    renderFeedShelves(shelves, { eagerFirstShelf: !(continueEntries || []).length }) ||
+    emptyState({ iconName: "compass", title: "No videos to show", sub: "The feed came back empty. Try again in a moment." });
   return (
     `<div class="yt-home">` +
     renderHero(slides) +
     renderChips(p.chips) +
     `<div id="yt-home-feed">${renderContinueShelf(continueEntries)}${body}</div>` +
-    more +
+    `<div id="yt-home-sentinel" class="yt-feed-sentinel" aria-hidden="true"></div>` +
+    `<div id="yt-home-status" class="yt-feed-status" role="status"></div>` +
     `</div>`
   );
 }
 
 /* --------------------------- hover preview -------------------------- */
-// 320ms rest on a card opens a floating panel with the real
-// thumbnail, title, channel and meta, plus Watch / Save actions
-// (Save only when the caller wires the backend action). No fake
-// video preview: the backend has no preview stream.
+// Resting on a card plays a muted preview inside its thumbnail,
+// youtube.com style: a short delay, one preview at a time, stops
+// the moment the pointer leaves, no layout shift (the video is
+// absolutely positioned over the thumbnail). The stream is the
+// cheapest the backend resolves (yt_preview, <=360p, video-only
+// when adaptive); if it cannot load the thumbnail simply stays.
 
-export function wireHoverPreview(root, { onSave } = {}) {
-  let timer = null;
-  let panel = null;
-  const close = () => {
-    clearTimeout(timer);
-    panel?.remove();
-    panel = null;
-  };
-  root.querySelectorAll("[data-hover-preview]").forEach((card) => {
-    if (card.dataset.hoverWired) return;
-    card.dataset.hoverWired = "1";
-    card.addEventListener("mouseenter", () => {
-      clearTimeout(timer);
-      timer = setTimeout(() => {
-        close();
-        const title = card.querySelector(".yt-card-title")?.textContent || "";
-        const channel = card.querySelector(".yt-card-channel")?.textContent || "";
-        const meta = card.querySelector(".yt-card-meta")?.textContent || "";
-        const thumb = card.querySelector(".yt-card-thumb img")?.src || "";
-        panel = document.createElement("div");
-        panel.className = "yt-hover-preview";
-        panel.innerHTML =
-          (thumb ? `<img src="${escapeHtml(thumb)}" alt="" />` : "") +
-          `<div class="yt-hover-body"><div class="yt-card-title">${escapeHtml(title)}</div>` +
-          (channel ? `<div class="yt-card-channel">${escapeHtml(channel)}</div>` : "") +
-          (meta ? `<div class="yt-card-meta">${escapeHtml(meta)}</div>` : "") +
-          `<div class="yt-hover-actions"><a class="btn primary" href="${escapeHtml(card.getAttribute("href"))}">${icon("play", 14)} Watch</a>` +
-          (onSave ? `<button type="button" class="btn" data-hover-save>Save</button>` : "") +
-          `</div></div>`;
-        document.body.append(panel);
-        const r = card.getBoundingClientRect();
-        const w = Math.min(340, window.innerWidth - 24);
-        panel.style.width = w + "px";
-        panel.style.left = Math.max(12, Math.min(r.left + r.width / 2 - w / 2, window.innerWidth - w - 12)) + "px";
-        panel.style.top = Math.max(64, Math.min(r.top - 12, window.innerHeight - panel.offsetHeight - 12)) + "px";
-        panel.addEventListener("mouseleave", close);
-        panel.querySelector("[data-hover-save]")?.addEventListener("click", () => {
-          onSave(card.dataset.videoId);
-          close();
-        });
-      }, 320);
-    });
-    card.addEventListener("mouseleave", () => {
-      clearTimeout(timer);
-      setTimeout(() => {
-        if (panel && !panel.matches(":hover")) close();
-      }, 120);
-    });
+const PREVIEW_DELAY_MS = 650;
+const previewCache = new Map(); // videoId -> Promise<url|null>
+
+function previewUrl(api, videoId) {
+  if (!previewCache.has(videoId)) {
+    if (previewCache.size > 60) previewCache.clear();
+    previewCache.set(
+      videoId,
+      (async () => {
+        try {
+          const stream = await api.preview(videoId);
+          if (!stream?.url) return null;
+          const proxied = await api.streamProxy(stream);
+          return proxied?.videoUrl || proxied?.hlsUrl || stream.url;
+        } catch {
+          return null;
+        }
+      })()
+    );
+  }
+  return previewCache.get(videoId);
+}
+
+/* Hover intent, two stages on the same card:
+   - 150ms rest: prefetch the watch data (metadata + streams) so
+     the click shares that one request instead of starting it.
+     Max 2 concurrent through the gate; leaving before the rest
+     cancels the intent, leaving after it started lets it finish
+     into the watch cache. Keyboard focus prefetches too.
+   - 650ms rest: the muted inline preview, as before.
+   Wiring is pointerover/pointerout delegation on the root, once
+   per root, so cards added by infinite scroll / chip switches /
+   other pages (library, channel import this) need no re-wiring.
+   One preview at a time across the whole app. */
+const PREFETCH_DELAY_MS = 150;
+const prefetchGate = createPrefetchGate({ maxConcurrent: 2, delayMs: PREFETCH_DELAY_MS });
+const hoverWiredRoots = new WeakSet();
+const hoverBackends = new WeakMap();
+
+let previewTimer = null;
+let previewActive = null; // {card, video}
+let previewGeneration = 0;
+
+function stopPreview() {
+  previewGeneration++;
+  clearTimeout(previewTimer);
+  previewTimer = null;
+  if (previewActive) {
+    previewActive.video.pause();
+    previewActive.video.removeAttribute("src");
+    previewActive.video.load();
+    previewActive.video.remove();
+    previewActive.card.classList.remove("previewing");
+    previewActive = null;
+  }
+}
+
+async function startPreview(card, backend) {
+  const gen = ++previewGeneration;
+  const videoId = card.dataset.videoId;
+  const thumbBox = card.querySelector(".yt-card-thumb, .yt-short-thumb");
+  if (!videoId || !thumbBox || !backend?.preview) return;
+  const url = await previewUrl(backend, videoId);
+  if (!url || gen !== previewGeneration || !card.isConnected || !card.matches(":hover")) return;
+  stopPreview();
+  previewGeneration = gen;
+  const video = document.createElement("video");
+  video.className = "yt-preview-video";
+  video.muted = true;
+  video.loop = true;
+  video.playsInline = true;
+  video.preload = "auto";
+  video.src = url;
+  thumbBox.append(video);
+  previewActive = { card, video };
+  video.addEventListener(
+    "playing",
+    () => {
+      if (previewActive?.video === video) card.classList.add("previewing");
+    },
+    { once: true }
+  );
+  video.addEventListener("error", () => {
+    // A cached preview URL can expire; drop it so the next
+    // hover mints a fresh stream instead of failing forever.
+    previewCache.delete(videoId);
+    if (previewActive?.video === video) stopPreview();
   });
-  return close;
+  try {
+    await video.play();
+  } catch {
+    previewCache.delete(videoId);
+    if (previewActive?.video === video) stopPreview();
+  }
+}
+
+function prefetchIntent(card, backend) {
+  const videoId = card?.dataset?.videoId;
+  if (!videoId || !backend?.prefetchWatch) return;
+  // Same arguments mountWatch passes, so the click hits this entry.
+  prefetchGate.intent(videoId, () =>
+    backend.prefetchWatch(videoId, state.maxHeight, state.sponsorBlock)
+  );
+}
+
+function onCardEnter(card, backend) {
+  prefetchIntent(card, backend);
+  if (document.body.classList.contains("reduce-motion")) return;
+  clearTimeout(previewTimer);
+  previewTimer = setTimeout(() => startPreview(card, backend), PREVIEW_DELAY_MS);
+}
+
+function onCardLeave(card) {
+  prefetchGate.cancel(card.dataset.videoId);
+  clearTimeout(previewTimer);
+  previewTimer = null;
+  if (previewActive?.card === card) stopPreview();
+  else previewGeneration++;
+}
+
+export function wireHoverPreview(root, { api, onSave } = {}) {
+  wireCardMenus(root, { api, onSave });
+  const backend = api || (typeof window !== "undefined" ? window.youtube : null);
+  if (!root || !backend || (!backend.preview && !backend.prefetchWatch)) return () => {};
+  hoverBackends.set(root, backend);
+  if (!hoverWiredRoots.has(root)) {
+    hoverWiredRoots.add(root);
+    const cardOf = (e) => {
+      const card = e.target?.closest?.("[data-hover-preview]");
+      return card && root.contains(card) ? card : null;
+    };
+    root.addEventListener("pointerover", (e) => {
+      const card = cardOf(e);
+      if (!card || card.contains(e.relatedTarget)) return;
+      onCardEnter(card, hoverBackends.get(root));
+    });
+    root.addEventListener("pointerout", (e) => {
+      const card = cardOf(e);
+      if (!card || card.contains(e.relatedTarget)) return;
+      onCardLeave(card);
+    });
+    root.addEventListener("focusin", (e) => {
+      const card = cardOf(e);
+      if (card) prefetchIntent(card, hoverBackends.get(root));
+    });
+  }
+  return stopPreview;
 }
 
 /* ------------------------------- mount ------------------------------ */
 
 function skeletonFeedOnly() {
-  return `<div class="section"><div class="sk-line title"></div><div class="yt-shelf-row">${Array.from(
-    { length: 5 },
+  return `<section class="section"><div class="yt-feed-grid">${Array.from(
+    { length: 8 },
     () => `<div class="yt-card sk"><div class="sk-thumb"></div><div class="sk-line"></div><div class="sk-line short"></div></div>`
-  ).join("")}</div></div>`;
+  ).join("")}</div></section>`;
+}
+
+/* Home session: leaving Home and coming back within the session
+   restores the exact feed — active chip, every chip's loaded
+   pages and continuation, Continue Watching — with no skeleton
+   and no refetch paint. The router restores the scroll position
+   on back/forward. A background refresh still runs (bridge SWR);
+   it repaints only when the user is at the top of the default
+   chip and has not interacted, so a restored place is never
+   yanked away. Stamped with the auth epoch: sign-in/out/switch
+   drops it. Cold start paints the disk copy instead (yt-cache). */
+let homeSession = null;
+const HOME_SESSION_MAX_HTML = 2000000;
+
+export function clearHomeSession() {
+  homeSession = null;
+}
+
+function diskStore() {
+  try {
+    return typeof localStorage !== "undefined" ? localStorage : null;
+  } catch {
+    return null;
+  }
 }
 
 /** Mounts the home view into `root`. Returns a cleanup function. */
 export async function mountHome(root, deps = {}) {
   const api = deps.youtube || window.youtube;
-  root.innerHTML = skeletonHome();
-  let page;
-  try {
-    page = await api.home();
-  } catch (e) {
-    root.innerHTML = `<div class="yt-page">${errorState({ message: e?.message || "", offline: isOfflineError(e) })}</div>`;
-    wireStateActions(root, { onRetry: () => mountHome(root, deps) });
-    deps.onError?.(e);
-    return () => {};
+  const epoch = getCacheEpoch();
+  if (homeSession && homeSession.epoch !== epoch) homeSession = null;
+  const session = homeSession;
+  const isCurrent = () => !disposed && (deps.isCurrent ? deps.isCurrent() : true);
+
+  let continueEntries = isIncognito()
+    ? [] // incognito: no account or local Continue Watching
+    : session?.continueEntries?.length ? session.continueEntries : mergeContinue([], listContinue());
+  let page = session?.page || readDiskCache(diskStore(), HOME_DISK_KEY) || null;
+  let paintedFromDisk = !session && !!page;
+  let disposed = false;
+  let interacted = false; // chip switch / load-more since this mount
+  let loading = false;
+  let activeChip = 0;
+  let defaultIndex = 0;
+  let states = new Map(); // chip index -> {html, continuation, seen}
+  let renderCleanups = [];
+  let virtual = null; // bounded DOM window over #yt-home-feed
+
+  const feedEl = () => root.querySelector("#yt-home-feed");
+  const statusEl = () => root.querySelector("#yt-home-status");
+  const seenOf = (shelves) => {
+    const seen = new Set();
+    for (const s of shelves || []) for (const v of s.videos || []) if (v?.id) seen.add(v.id);
+    return seen;
+  };
+  const setStatus = (html) => {
+    const el = statusEl();
+    if (el) el.innerHTML = html || "";
+  };
+
+  function paintContinue() {
+    if (isIncognito() || activeChip !== defaultIndex) return;
+    const feed = feedEl();
+    if (!feed) return;
+    const old = feed.querySelector(".yt-continue");
+    const html = renderContinueShelf(continueEntries);
+    if (old && html) old.outerHTML = html;
+    else if (old) old.remove();
+    else if (html) feed.insertAdjacentHTML("afterbegin", html);
+    paintPage(root);
   }
 
-  root.innerHTML = renderHomePage(page, listContinue());
-  paintPage(root);
-
-  const cleanups = [];
-  const slides = heroSlides(page);
-  if (slides.length) cleanups.push(wireHero(root, slides, deps));
-  cleanups.push(wireHoverPreview(root, { onSave: deps.onSave }));
-
-  // Chips: a chip's params token is a browse continuation; the first
-  // chip (usually "All") restores the original feed.
-  const originalFeed = root.querySelector("#yt-home-feed")?.innerHTML || "";
-  let chipBusy = false;
-  root.querySelectorAll("[data-chip-index]").forEach((chip) => {
-    chip.addEventListener("click", async () => {
-      const index = Number(chip.dataset.chipIndex);
-      const params = chip.dataset.chipParams;
-      root.querySelectorAll("[data-chip-index]").forEach((c) => c.classList.toggle("active", c === chip));
-      const feed = root.querySelector("#yt-home-feed");
-      if (!feed || chipBusy) return;
-      if (index === 0 || !params) {
-        feed.innerHTML = originalFeed;
-        paintPage(root);
-        cleanups.push(wireHoverPreview(feed, { onSave: deps.onSave }));
-        return;
-      }
-      chipBusy = true;
-      feed.innerHTML = skeletonFeedOnly();
-      try {
-        const shelf = await api.homeContinue(params);
-        const videos = Array.isArray(shelf?.videos) ? shelf.videos : [];
-        feed.innerHTML = videos.length
-          ? renderShelf({ title: chip.textContent.trim(), videos }, 0)
-          : emptyState({ iconName: "compass", title: "Nothing here yet", sub: "This topic has no videos right now." });
-        paintPage(root);
-        cleanups.push(wireHoverPreview(feed, { onSave: deps.onSave }));
-      } catch (e) {
-        feed.innerHTML = errorState({ message: e?.message || "", offline: isOfflineError(e) });
-        wireStateActions(feed, { onRetry: () => chip.click() });
-      } finally {
-        chipBusy = false;
-      }
-    });
-  });
-
-  let continuation = page.continuation || null;
-  const moreBtn = root.querySelector("#yt-home-more");
-  moreBtn?.addEventListener("click", async () => {
-    if (!continuation) return;
-    moreBtn.disabled = true;
-    moreBtn.textContent = "Loading…";
+  async function loadMore() {
+    const st = states.get(activeChip);
+    if (!st?.continuation || loading || disposed) return;
+    interacted = true;
+    loading = true;
+    setStatus(`<span class="yt-feed-loading">Loading more videos…</span>`);
     try {
-      const shelf = await api.homeContinue(continuation);
-      const feed = root.querySelector("#yt-home-feed");
-      feed?.insertAdjacentHTML("beforeend", renderShelf(shelf, 1));
-      paintPage(root);
-      if (feed) cleanups.push(wireHoverPreview(feed, { onSave: deps.onSave }));
-      continuation = shelf.continuation || null;
-      if (!continuation) moreBtn.remove();
-      else {
-        moreBtn.disabled = false;
-        moreBtn.textContent = "Load more";
+      const usedToken = st.continuation;
+      const next = await api.homeContinue(usedToken);
+      if (disposed) return;
+      const shelves = (next?.shelves || [])
+        .map((s) => ({ ...s, videos: (s.videos || []).filter((v) => v?.id && !st.seen.has(v.id)) }))
+        .filter((s) => s.videos.length);
+      for (const s of shelves) for (const v of s.videos) st.seen.add(v.id);
+      // A backend that hands back the token we just used would
+      // loop forever; treat it as the end of the feed.
+      st.continuation =
+        next?.continuation && next.continuation !== usedToken ? next.continuation : null;
+      const html = renderFeedShelves(shelves);
+      if (html && feedEl()) {
+        feedEl().insertAdjacentHTML("beforeend", html);
+        st.html = (st.html || "") + html; // model HTML, never read back from the bounded DOM
+        paintPage(root);
+        virtual?.refresh(true);
+        applyDeArrow(feedEl());
+      }
+      setStatus("");
+      // A page that added nothing but still has a continuation:
+      // keep going so the scroll never dead-ends on an empty page.
+      if (!html && st.continuation) {
+        loading = false;
+        return loadMore();
       }
     } catch (e) {
-      moreBtn.disabled = false;
-      moreBtn.textContent = "Try again";
-      deps.onError?.(e);
+      if (!disposed) {
+        setStatus(`<button type="button" class="yt-more" id="yt-home-retry">Couldn't load more. Try again</button>`);
+        statusEl()?.querySelector("#yt-home-retry")?.addEventListener("click", () => loadMore());
+        deps.onError?.(e);
+      }
+    } finally {
+      loading = false;
     }
+  }
+
+  function wireChips() {
+    root.querySelectorAll("[data-chip-index]").forEach((chip) => {
+      chip.addEventListener("click", async () => {
+        const index = Number(chip.dataset.chipIndex);
+        if (index === activeChip || loading) return;
+        interacted = true;
+        // The outgoing chip's model HTML is already kept in its
+        // state (the live DOM is a bounded window, not the record).
+        activeChip = index;
+        root.querySelectorAll("[data-chip-index]").forEach((c) => {
+          const on = c === chip;
+          c.classList.toggle("active", on);
+          c.setAttribute("aria-selected", String(on));
+        });
+        const feed = feedEl();
+        if (!feed) return;
+        const cached = states.get(index);
+        if (cached) {
+          feed.innerHTML = cached.html;
+          paintPage(root);
+          paintContinue();
+          virtual?.refresh(true);
+          applyDeArrow(feed);
+          setStatus("");
+          return;
+        }
+        const params = chip.dataset.chipParams;
+        if (!params && paintedFromDisk) {
+          // Disk-painted chips carry labels only (tokens are never
+          // persisted). Refresh once for the real params, repaint,
+          // then take the click the user just made.
+          paintedFromDisk = false;
+          feed.innerHTML = skeletonFeedOnly();
+          try {
+            const fresh = await api.home({ force: true });
+            if (!isCurrent()) return;
+            interacted = false;
+            render(fresh);
+            paintContinue();
+            root.querySelector(`[data-chip-index="${index}"]`)?.click();
+          } catch (e) {
+            if (!isCurrent()) return;
+            feed.innerHTML = errorState({ message: e?.message || "", offline: isOfflineError(e) });
+            wireStateActions(feed, { onRetry: () => mountHome(root, deps) });
+          }
+          return;
+        }
+        if (!params) {
+          feed.innerHTML = emptyState({ iconName: "compass", title: "Nothing here yet", sub: "This topic has no videos right now." });
+          states.set(index, { html: feed.innerHTML, continuation: null, seen: new Set() });
+          return;
+        }
+        loading = true;
+        feed.innerHTML = skeletonFeedOnly();
+        setStatus("");
+        try {
+          const next = await api.homeContinue(params);
+          if (disposed || activeChip !== index) return;
+          const shelves = next?.shelves || [];
+          const html = renderFeedShelves(shelves, { eagerFirstShelf: true });
+          feed.innerHTML =
+            html ||
+            emptyState({ iconName: "compass", title: "Nothing here yet", sub: "This topic has no videos right now." });
+          states.set(index, {
+            html: feed.innerHTML,
+            continuation: next?.continuation || null,
+            seen: seenOf(shelves),
+          });
+          paintPage(root);
+        } catch (e) {
+          if (disposed || activeChip !== index) return;
+          feed.innerHTML = errorState({ message: e?.message || "", offline: isOfflineError(e) });
+          wireStateActions(feed, { onRetry: () => { states.delete(index); activeChip = -1; chip.click(); } });
+        } finally {
+          loading = false;
+        }
+      });
+    });
+  }
+
+  function render(nextPage, restore = null) {
+    renderCleanups.forEach((fn) => fn?.());
+    renderCleanups = [];
+    page = nextPage;
+    root.innerHTML = renderHomePage(page, continueEntries);
+    paintPage(root);
+    defaultIndex = defaultChipIndex(page.chips);
+    // Model HTML excludes Continue Watching (painted separately),
+    // so chip/session restore never duplicates or loses it.
+    const modelHtml = (() => {
+      const feed = feedEl();
+      if (!feed) return "";
+      const cont = feed.querySelector(".yt-continue");
+      const html = cont ? feed.innerHTML.replace(cont.outerHTML, "") : feed.innerHTML;
+      return html;
+    })();
+    states =
+      restore?.states ||
+      new Map([
+        [
+          defaultIndex,
+          {
+            html: modelHtml,
+            continuation: page.continuation || null,
+            seen: seenOf(page.shelves),
+          },
+        ],
+      ]);
+    activeChip = restore?.activeChip ?? defaultIndex;
+    if (restore?.feedHtml && feedEl()) feedEl().innerHTML = restore.feedHtml;
+    if (activeChip !== defaultIndex) {
+      root.querySelectorAll("[data-chip-index]").forEach((c) => {
+        const on = Number(c.dataset.chipIndex) === activeChip;
+        c.classList.toggle("active", on);
+        c.setAttribute("aria-selected", String(on));
+      });
+    }
+    if (restore?.chipsScrollLeft) {
+      const row = root.querySelector(".yt-chips");
+      if (row) row.scrollLeft = restore.chipsScrollLeft;
+    }
+    if (typeof navigator !== "undefined" && navigator.onLine === false) {
+      root.querySelector(".yt-home")?.insertAdjacentHTML("afterbegin", offlineBannerHtml());
+    }
+    virtual?.destroy();
+    virtual = boundFeedDom(feedEl(), { scroller: root.closest("#view") || null, onMaterialize: () => applyDeArrow(feedEl()) });
+    renderCleanups.push(() => virtual?.destroy());
+    paintContinue();
+    requestAnimationFrame(() => virtual?.refresh(true));
+    applyDeArrow(feedEl());
+    const slides = heroSlides(page);
+    if (slides.length) renderCleanups.push(wireHero(root, slides, deps));
+    renderCleanups.push(wireHoverPreview(root, { api, onSave: deps.onSave }));
+    renderCleanups.push(wireChipsScroll(root));
+    const sentinel = root.querySelector("#yt-home-sentinel");
+    if (sentinel && typeof IntersectionObserver !== "undefined") {
+      const observer = new IntersectionObserver(
+        (entries) => {
+          if (entries.some((en) => en.isIntersecting)) loadMore();
+        },
+        { root: root.closest("#view") || null, rootMargin: "900px 0px" }
+      );
+      observer.observe(sentinel);
+      renderCleanups.push(() => observer.disconnect());
+    }
+    wireChips();
+  }
+
+  function maybeRepaint(fresh) {
+    if (!fresh || fresh === page || !isCurrent()) return;
+    const view = root.closest("#view");
+    const scrollTop = view ? view.scrollTop : 0;
+    // Never yank a restored place, a chosen chip, or loaded pages.
+    // The fresh page is in the bridge cache for the next top visit.
+    // An explicit reload (forceRefresh) does repaint, keeping the
+    // scroll position it had.
+    if (interacted || activeChip !== defaultIndex) return;
+    if (scrollTop > 80 && !deps.forceRefresh) return;
+    paintedFromDisk = false;
+    render(fresh);
+    paintContinue();
+    if (view && scrollTop > 0) view.scrollTop = scrollTop;
+  }
+
+  function saveSession() {
+    if (getCacheEpoch() !== epoch || !page) return;
+    let htmlChars = 0;
+    for (const st of states.values()) htmlChars += st.html?.length || 0;
+    const keepPages = htmlChars <= HOME_SESSION_MAX_HTML;
+    homeSession = {
+      epoch,
+      page,
+      continueEntries: isIncognito() ? [] : continueEntries,
+      activeChip: keepPages ? activeChip : defaultIndex,
+      states: keepPages ? states : null,
+      feedHtml: keepPages ? states.get(activeChip)?.html || null : null,
+      chipsScrollLeft: root.querySelector(".yt-chips")?.scrollLeft || 0,
+    };
+  }
+
+  // Continue watching: account history when signed in, merged with
+  // local positions; local only when signed out or history fails.
+  // Always ask: sign-in state may not have resolved when Home
+  // mounts at boot, and the backend simply errors when signed out.
+  const historyPromise =
+    api.history && !isIncognito()
+      ? api.history().catch(() => null)
+      : Promise.resolve(null);
+  historyPromise.then((history) => {
+    if (!Array.isArray(history) || !isCurrent() || !root.isConnected) return;
+    continueEntries = mergeContinue(history, listContinue());
+    paintContinue();
   });
 
-  return () => cleanups.forEach((fn) => fn?.());
+  const refresh = api.home({
+    force: !!deps.forceRefresh,
+    onRefresh: (fresh) => maybeRepaint(fresh),
+  });
+
+  if (page) {
+    // Session or disk paint: instant, refresh lands behind.
+    render(
+      page,
+      session
+        ? {
+            states: session.states,
+            activeChip: session.activeChip,
+            feedHtml: session.feedHtml,
+            chipsScrollLeft: session.chipsScrollLeft,
+          }
+        : null
+    );
+    refresh
+      .then((fresh) => maybeRepaint(fresh))
+      .catch(() => { /* stale paint stays; offline cache-first */ });
+  } else {
+    root.innerHTML = skeletonHome();
+    try {
+      page = await refresh;
+    } catch (e) {
+      if (!isCurrent()) return () => {};
+      root.innerHTML = `<div class="yt-page">${errorState({ message: e?.message || "", offline: isOfflineError(e) })}</div>`;
+      wireStateActions(root, { onRetry: () => mountHome(root, deps) });
+      deps.onError?.(e);
+      return () => {};
+    }
+    if (!isCurrent()) return () => {};
+    paintedFromDisk = false;
+    render(page);
+  }
+
+  return () => {
+    disposed = true;
+    saveSession();
+    renderCleanups.forEach((fn) => fn?.());
+    renderCleanups = [];
+  };
 }
 
-/** Hero rotation: 7s auto, arrows/dots, backdrop follows the slide. */
+/** Chips row scroll affordance: edge fade + next arrow. */
+function wireChipsScroll(root) {
+  const row = root.querySelector(".yt-chips");
+  const wrap = root.querySelector(".yt-chips-wrap");
+  const next = root.querySelector("#yt-chips-next");
+  if (!row || !wrap) return () => {};
+  const update = () => {
+    const max = row.scrollWidth - row.clientWidth;
+    wrap.classList.toggle("fade-r", max > 4 && row.scrollLeft < max - 4);
+    wrap.classList.toggle("fade-l", row.scrollLeft > 4);
+    if (next) next.hidden = !(max > 4 && row.scrollLeft < max - 4);
+  };
+  const onScroll = () => update();
+  row.addEventListener("scroll", onScroll, { passive: true });
+  next?.addEventListener("click", () => row.scrollBy({ left: row.clientWidth * 0.6, behavior: "smooth" }));
+  const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(update) : null;
+  ro?.observe(row);
+  update();
+  return () => {
+    row.removeEventListener("scroll", onScroll);
+    ro?.disconnect();
+  };
+}
+
+/** Hero rotation: 7s auto, arrows/dots, backdrop follows the slide.
+ *  The backdrop upgrades to the highest real ytimg size. */
 function wireHero(root, slides, deps) {
   const hero = root.querySelector("#yt-hero");
   if (!hero) return () => {};
@@ -331,18 +959,41 @@ function wireHero(root, slides, deps) {
   let index = 0;
   let front = 0;
   let timer = null;
+  let disposed = false;
   const reduced = document.body.classList.contains("reduce-motion");
 
   const show = (next) => {
     index = (next + slides.length) % slides.length;
     const video = slides[index];
-    const thumb = bestThumbnail(video.thumbnails, 1280);
     const back = bgs[1 - front];
-    if (back && thumb) {
+    const apply = (thumb) => {
+      if (!back || !thumb || disposed) return;
       back.style.backgroundImage = `url("${thumb.replace(/"/g, "%22")}")`;
       back.classList.add("on");
       bgs[front]?.classList.remove("on");
       front = 1 - front;
+      deps.onHeroSlide?.(video, thumb);
+    };
+    // Paint the backend thumbnail at once, then upgrade in place
+    // (same layer, no crossfade flash) when the hi-res one lands.
+    const quick = bestThumbnail(video.thumbnails, 720);
+    apply(quick);
+    const layer = back;
+    loadHeroThumb(video).then((hi) => {
+      if (disposed || !hi || hi === quick || slides[index] !== video) return;
+      if (layer) layer.style.backgroundImage = `url("${hi.replace(/"/g, "%22")}")`;
+      deps.onHeroSlide?.(video, hi);
+    });
+    // Preload the next slide's backdrop so rotation never flashes.
+    const nextSlide = slides[(index + 1) % slides.length];
+    if (nextSlide && nextSlide !== video) {
+      loadHeroThumb(nextSlide).then((url) => {
+        if (url && !disposed) {
+          const img = new Image();
+          img.src = url;
+          img.decode?.().catch(() => {});
+        }
+      }).catch(() => {});
     }
     if (info) {
       info.innerHTML = renderHeroInfo(video);
@@ -351,7 +1002,6 @@ function wireHero(root, slides, deps) {
       info.classList.add("hero-in");
     }
     hero.querySelectorAll("[data-hero-dot]").forEach((d, i) => d.classList.toggle("on", i === index));
-    deps.onHeroSlide?.(video, thumb);
   };
   const restart = () => {
     clearInterval(timer);
@@ -366,5 +1016,304 @@ function wireHero(root, slides, deps) {
   );
   hero.addEventListener("mouseenter", () => clearInterval(timer));
   hero.addEventListener("mouseleave", restart);
-  return () => clearInterval(timer);
+  return () => {
+    disposed = true;
+    clearInterval(timer);
+  };
+}
+
+/* ------------------------- virtual feed window -------------------- */
+// Speed 9: the infinite home grid keeps a bounded DOM window.
+// Cards far from the viewport are swapped for same-height spacer
+// placeholders (the card node itself is kept in a Map and
+// re-attached on the way back — node recycling), so document node
+// count stays bounded no matter how many continuation pages load,
+// while scroll height, chip cache (HTML strings, kept separately
+// from the live DOM), back scroll restore (placeholder heights),
+// hover preview/prefetch (delegation, materialised cards only)
+// all keep working. content-visibility on cards (yt.css) covers
+// the materialised-but-offscreen remainder.
+
+export const VIRTUAL_MAX_CARDS = 480;
+export const VIRTUAL_MARGIN_PX = 2200;
+
+/**
+ * Which item indices stay materialised: those within marginPx of
+ * the viewport, capped at maxCards nearest the viewport centre.
+ * rects: [{top, bottom}] in viewport coordinates. Pure.
+ */
+export function planCardWindow(rects, viewportHeight, { maxCards = VIRTUAL_MAX_CARDS, marginPx = VIRTUAL_MARGIN_PX } = {}) {
+  const list = Array.isArray(rects) ? rects : [];
+  if (list.length <= maxCards) return new Set(list.map((_, i) => i));
+  const centre = viewportHeight / 2;
+  const near = list
+    .map((r, i) => ({ i, d: Math.abs((r.top + r.bottom) / 2 - centre), inMargin: r.bottom >= -marginPx && r.top <= viewportHeight + marginPx }))
+    .filter((x) => x.inMargin)
+    .sort((a, b) => a.d - b.d)
+    .slice(0, maxCards);
+  return new Set(near.map((x) => x.i));
+}
+
+const CARD_SELECTOR = ".yt-card[data-video-id], .yt-short-card[data-video-id], .yt-card-spacer";
+
+/**
+ * Bounds the card DOM inside `feed`. Returns
+ * { refresh(), materializeAll(), counts(), destroy() }.
+ * opts: { scroller, maxCards, marginPx, viewportHeight() }
+ */
+export function boundFeedDom(feed, opts = {}) {
+  const maxCards = opts.maxCards || VIRTUAL_MAX_CARDS;
+  const marginPx = opts.marginPx || VIRTUAL_MARGIN_PX;
+  const detached = new Map(); // spacer element -> card element
+  let destroyed = false;
+  let raf = 0;
+  let lastScrollTop = -1;
+
+  const items = () =>
+    feed && typeof feed.querySelectorAll === "function"
+      ? [...feed.querySelectorAll(CARD_SELECTOR)]
+      : [];
+  const viewportHeight = () =>
+    opts.viewportHeight?.() ||
+    opts.scroller?.clientHeight ||
+    (typeof window !== "undefined" ? window.innerHeight : 900);
+
+  function refresh(force = false) {
+    if (destroyed || !feed) return counts();
+    const list = items();
+    if (list.length <= maxCards) return counts();
+    const rects = list.map((el) => {
+      const r = el.getBoundingClientRect();
+      return { top: r.top, bottom: r.bottom, height: r.height };
+    });
+    const keep = planCardWindow(rects, viewportHeight(), { maxCards, marginPx });
+    // Dematerialise first (frees nodes), then materialise.
+    list.forEach((el, i) => {
+      if (keep.has(i) || el.classList.contains("yt-card-spacer")) return;
+      if (el.classList.contains("previewing") || el.matches?.(":hover, :focus-within")) return;
+      const spacer = document.createElement("div");
+      spacer.className = "yt-card-spacer";
+      spacer.dataset.videoId = el.dataset.videoId || "";
+      spacer.setAttribute("aria-hidden", "true");
+      const h = Math.max(1, Math.round(rects[i].height || el.offsetHeight || 1));
+      spacer.style.height = `${h}px`;
+      spacer.style.minHeight = `${h}px`;
+      detached.set(spacer, el);
+      el.replaceWith(spacer);
+    });
+    items().forEach((el, i) => {
+      if (!el.classList.contains("yt-card-spacer")) return;
+      // Recompute membership by position: spacers near the viewport
+      // come back. Index drift after dematerialising is handled by
+      // checking the spacer's own rect directly.
+      const r = el.getBoundingClientRect();
+      const vh = viewportHeight();
+      if (r.bottom < -marginPx || r.top > vh + marginPx) return;
+      const card = detached.get(el);
+      if (!card) return;
+      detached.delete(el);
+      el.replaceWith(card);
+    });
+    opts.onMaterialize?.();
+    return counts();
+  }
+
+  function counts() {
+    const list = items();
+    const materialized = list.filter((el) => !el.classList.contains("yt-card-spacer")).length;
+    return { total: list.length, materialized, spacers: list.length - materialized };
+  }
+
+  function materializeAll() {
+    for (const [spacer, card] of [...detached]) {
+      detached.delete(spacer);
+      spacer.replaceWith(card);
+    }
+    return counts();
+  }
+
+  const scroller = opts.scroller || null;
+  const onScroll = () => {
+    const top = scroller?.scrollTop ?? 0;
+    if (Math.abs(top - lastScrollTop) < 300) return;
+    lastScrollTop = top;
+    if (raf) return;
+    const run = () => {
+      raf = 0;
+      refresh();
+    };
+    raf = typeof requestAnimationFrame !== "undefined" ? requestAnimationFrame(run) : setTimeout(run, 16);
+  };
+  scroller?.addEventListener?.("scroll", onScroll, { passive: true });
+  const onResize = () => refresh(true);
+  if (typeof window !== "undefined") window.addEventListener("resize", onResize);
+
+  return {
+    refresh,
+    materializeAll,
+    counts,
+    destroy() {
+      destroyed = true;
+      scroller?.removeEventListener?.("scroll", onScroll);
+      if (typeof window !== "undefined") window.removeEventListener("resize", onResize);
+      if (raf && typeof cancelAnimationFrame !== "undefined") cancelAnimationFrame(raf);
+    },
+  };
+}
+
+/* ----------------------------- card menu -------------------------- */
+// Play next / Add to queue / Save / Download / Share on every card
+// (home, library, search rows, channel). Delegated once per root.
+
+const menuWiredRoots = new WeakSet();
+const menuBackends = new WeakMap();
+
+export function cardMenuItems(video, { api, onSave } = {}) {
+  const v = video || {};
+  const queueState = youtubeQueue.getState();
+  return [
+    {
+      label: "Play next",
+      icon: "next",
+      onClick: () => {
+        youtubeQueue.playNext(v);
+        toast("Playing next");
+      },
+    },
+    {
+      label: "Add to queue",
+      icon: "listView",
+      onClick: () => {
+        youtubeQueue.add(v);
+        toast(`Added to queue (${youtubeQueue.length})`);
+      },
+    },
+    {
+      label: "Save to Watch later",
+      icon: "bookmark",
+      onClick: async () => {
+        if (onSave) return onSave(v.id);
+        try {
+          await api?.action({ kind: "addToWatchLater", videoId: v.id });
+          toast("Saved to Watch later");
+        } catch {
+          toast("Sign in to save videos");
+        }
+      },
+    },
+    {
+      label: "Download",
+      icon: "download",
+      onClick: async () => {
+        try {
+          await api?.downloadStart(v.id, state.maxHeight);
+          toast("Download started");
+        } catch {
+          toast("Download could not start");
+        }
+      },
+    },
+    {
+      label: "Share",
+      icon: "share",
+      onClick: async () => {
+        const url = `https://www.youtube.com/watch?v=${v.id}`;
+        try {
+          await navigator.clipboard.writeText(url);
+          toast("Link copied");
+        } catch {
+          toast(url);
+        }
+      },
+    },
+    { divider: true },
+    {
+      label: `Repeat: ${queueState.repeat}`,
+      icon: "refresh",
+      hint: "Queue",
+      onClick: () => toast(`Repeat ${youtubeQueue.cycleRepeat()}`),
+    },
+    {
+      label: queueState.shuffle ? "Shuffle: on" : "Shuffle: off",
+      icon: "sort",
+      hint: "Queue",
+      onClick: () => toast(youtubeQueue.toggleShuffle() ? "Shuffle on" : "Shuffle off"),
+    },
+    ...(queueState.items.length
+      ? [
+          {
+            label: `Clear queue (${queueState.items.length})`,
+            icon: "trash",
+            danger: true,
+            onClick: () => {
+              youtubeQueue.clear();
+              toast("Queue cleared");
+            },
+          },
+        ]
+      : []),
+  ];
+}
+
+export function wireCardMenus(root, { api, onSave } = {}) {
+  if (!root) return;
+  menuBackends.set(root, { api: api || (typeof window !== "undefined" ? window.youtube : null), onSave });
+  if (menuWiredRoots.has(root)) return;
+  menuWiredRoots.add(root);
+  const openFor = (anchor, videoId) => {
+    const video = getCardVideo(videoId) || { id: videoId };
+    const deps = menuBackends.get(root) || {};
+    openMenu(anchor, cardMenuItems(video, deps), { width: 260 });
+  };
+  root.addEventListener("click", (e) => {
+    const btn = e.target?.closest?.("[data-card-menu]");
+    if (!btn || !root.contains(btn)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    openFor(btn, btn.dataset.cardMenu);
+  });
+  root.addEventListener("contextmenu", (e) => {
+    const card = e.target?.closest?.("[data-video-id]");
+    if (!card || !root.contains(card) || e.target.closest?.("[data-card-menu]")) return;
+    e.preventDefault();
+    openFor(card, card.dataset.videoId);
+  });
+}
+
+/* ------------------------------ DeArrow --------------------------- */
+// Applies DeArrow titles/thumbnails to materialised cards when the
+// opt-in is on. Bounded batch, failures keep the original card.
+
+export function applyDeArrow(root, { fetchFn } = {}) {
+  if (!root || !state.dearrow || typeof root.querySelectorAll !== "function") return;
+  const cards = [...root.querySelectorAll("[data-video-id]")]
+    .filter((el) => !el.classList.contains("yt-card-spacer") && !el.dataset.dearrowDone)
+    .slice(0, 40);
+  for (const card of cards) {
+    card.dataset.dearrowDone = "1";
+    const id = card.dataset.videoId;
+    fetchDeArrow(id, { fetchFn }).then((branding) => {
+      if (!branding || !card.isConnected) return;
+      if (branding.title) {
+        const titleEl = card.querySelector(".yt-card-title, .yt-short-title");
+        if (titleEl) titleEl.textContent = branding.title;
+      }
+      if (branding.thumbnail) {
+        const img = card.querySelector(".yt-card-thumb img, .yt-short-thumb img");
+        if (img) {
+          img.removeAttribute("srcset");
+          img.src = branding.thumbnail;
+        }
+      }
+    }).catch(() => { /* original card stays */ });
+  }
+}
+
+/** Offline banner shown over cached paint (Speed 30). */
+export function offlineBannerHtml() {
+  return (
+    `<div class="yt-offline-banner" role="status">` +
+    `<span>You're offline. Showing saved videos.</span>` +
+    `<a class="btn small" href="#/downloads">Downloads</a></div>`
+  );
 }

@@ -13,7 +13,7 @@
 // report; the file is saved through the backend save_log_file
 // (Downloads folder) with a browser-download fallback.
 
-import { buildLogReport, logFileName } from "./diagnostics.js";
+import { buildLogReport, logFileName, sanitizeText } from "./diagnostics.js";
 
 export const BACKUP_FORMAT = "youtube-desktop-backup";
 export const BACKUP_VERSION = 1;
@@ -150,11 +150,29 @@ export async function exportDiagnostics({ api, desktop } = {}) {
   try { native = await desktop?.diagnosticsInfo?.(); } catch { native = null; }
   let probe = null;
   try { probe = await api?.probeReport?.(); } catch { probe = null; }
+  let backendLog = null;
+  try {
+    backendLog = await (desktop?.diagnosticsLog?.() || api?.diagnosticsLog?.());
+  } catch { backendLog = null; }
   let text = buildLogReport({
     settings: diagnosticsSettings(),
     native,
     appVersion: native?.app_version || native?.appVersion || null,
   });
+  const previousCrash = backendLog?.previous_crash ?? native?.previous_crash;
+  if (previousCrash != null || backendLog?.tail) {
+    text += `\n\nBackend diagnostics\nprevious_crash: ${!!previousCrash}\n`;
+    const marks = backendLog?.startup_marks || native?.startup_marks;
+    if (Array.isArray(marks) && marks.length) {
+      text += `startup_marks: ${marks.map((m) => `${sanitizeText(m.name, 40)}=${Number(m.ms) || 0}ms`).join(", ")}\n`;
+    }
+    if (backendLog?.tail) {
+      // Sanitised line by line: signed URLs / tokens never export.
+      const tail = String(backendLog.tail).slice(-65536)
+        .split("\n").map((l) => sanitizeText(l, 1000)).join("\n");
+      text += `\nLog tail:\n${tail}\n`;
+    }
+  }
   if (probe) {
     const lines = Object.entries(probe)
       .filter(([, v]) => v != null && v !== "")

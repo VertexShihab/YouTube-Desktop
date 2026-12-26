@@ -14,7 +14,11 @@
 // font, accent, preset, sidebar, quality and SponsorBlock keep
 // their stored values and are read by the same modules as before.
 
-import { escapeHtml } from "./yt-state.js";
+import {
+  escapeHtml, isIncognito, setIncognito, state as ytState, setDeArrow,
+  getProxySetting, setProxySetting, PROXY_TYPES,
+  buildDataExport, parseDataImport, applyDataImport, getStartupMarks,
+} from "./yt-state.js";
 import { getTheme, setTheme, resolvedTheme } from "./theme.js";
 import { FONTS, getFont, setFont, fontFamily } from "./fonts.js";
 import { getAccentMode, getCustomAccent, setAccentMode, applyDefaultTint } from "./accent.js";
@@ -29,6 +33,7 @@ import {
   PREF_KEYS,
   applyReduceMotion,
   resetSettings,
+  manualCheckForUpdates,
 } from "./yt-shell.js";
 import { icon } from "./icons.js";
 import { exportBackup, parseBackup, applyBackup, exportDiagnostics } from "./yt-data.js";
@@ -74,6 +79,12 @@ export const SETTINGS_INDEX = [
   { page: "data", label: "Import backup", hint: "settings preferences json restore" },
   { page: "data", label: "Export diagnostics log", hint: "log errors playback report" },
   { page: "shortcuts", label: "Keyboard shortcuts", hint: "ctrl keys" },
+  { page: "general", label: "Incognito", hint: "private history searches resume not recorded" },
+  { page: "general", label: "Proxy", hint: "http socks5 host port network" },
+  { page: "playback", label: "DeArrow", hint: "clickbait titles thumbnails sponsorblock" },
+  { page: "data", label: "Export subscriptions and history", hint: "data json queue playlists import" },
+  { page: "data", label: "Import subscriptions and history", hint: "data json queue playlists export" },
+  { page: "about", label: "Check for updates", hint: "version github release whats new" },
   { page: "about", label: "About", hint: "version probe diagnostics" },
 ];
 
@@ -95,17 +106,38 @@ const section = (title, inner, note = "") =>
 
 /* ------------------------------ sections ---------------------------- */
 
-/** The account section: sign-in button when signed out, sign-out when signed in. */
-export function renderAccountSection(status) {
+/** The account section (Aeri system): name/handle, channel picker
+ *  when the Google account has more than one channel, sign out. */
+export function renderAccountSection(status, account) {
   const s = status || {};
+  const a = account || {};
   if (s.signedIn) {
+    const name = a.name || s.channel || "";
+    const sub = [a.handle || "", a.email || ""].filter(Boolean).join(" · ");
+    const channels = Array.isArray(a.channels) ? a.channels : [];
+    const picker =
+      channels.length > 1
+        ? `<div class="stg-divider"></div>` +
+          row(
+            "Channel",
+            "Act as this channel for your feed, subscriptions and history.",
+            `<select id="yt-setting-channel" class="yt-stg-select">` +
+              channels
+                .map(
+                  (ch, i) =>
+                    `<option value="${i}"${ch.selected ? " selected" : ""}>${escapeHtml(ch.handle ? `${ch.name} (${ch.handle})` : ch.hasChannel ? ch.name : `${ch.name} (no channel)`)}</option>`
+                )
+                .join("") +
+              `</select>`
+          )
+        : "";
     return section(
       "Account",
       row(
-        s.channel ? `Signed in as ${s.channel}` : "Signed in",
-        "Your feed, subscriptions, likes and history come from this account.",
+        name ? `Signed in as ${name}` : "Signed in",
+        sub || "Your feed, subscriptions, likes and history come from this account.",
         `<button type="button" class="btn" id="yt-sign-out">Sign out</button>`
-      )
+      ) + picker
     );
   }
   return section(
@@ -136,8 +168,15 @@ export function renderPlaybackSection(maxHeight, sponsorBlock, extra = {}) {
       toggleRow(
         "yt-setting-sb",
         "Skip SponsorBlock segments",
-        "Sponsor, intro and outro segments are skipped automatically, with a pill on the player.",
+        "Sponsor, intro and outro segments are skipped automatically, with a pill on the player. The video ID is sent to SponsorBlock to look up segments.",
         sponsorBlock
+      ) +
+      `<div class="stg-divider"></div>` +
+      toggleRow(
+        "yt-setting-dearrow",
+        "DeArrow titles and thumbnails",
+        "Replaces clickbait titles and thumbnails with community ones. Off by default. The video ID is sent to SponsorBlock (DeArrow) for each card shown.",
+        !!extra.dearrow
       ) +
       `<div class="stg-divider"></div>` +
       toggleRow(
@@ -175,7 +214,7 @@ export function renderDownloadsSection(dataDir) {
 }
 
 /** The About section with the APK probe report. */
-export function renderAboutSection(report, appVersion) {
+export function renderAboutSection(report, appVersion, extra = {}) {
   const r = report || {};
   const lines = [
     ["App version", appVersion || ""],
@@ -198,9 +237,57 @@ export function renderAboutSection(report, appVersion) {
     `<div class="stg-row stg-about-brand"><img class="stg-about-mark" src="logo-dark.png" alt="" />` +
     `<span class="pf-sw-text"><b>YouTube</b><em>Version ${escapeHtml(appVersion || "")}</em></span></div>` +
     `<div class="stg-divider"></div>` +
+    row(
+      "Check for updates",
+      "Checks GitHub releases for a newer YouTube. Updates are checked automatically on launch; nothing is installed without you.",
+      `<button type="button" class="btn" id="yt-check-update">Check for updates</button>`
+    ) +
+    `<div class="stg-divider"></div>` +
     `<table class="yt-probe-table">` +
     lines.map(([k, v]) => `<tr><th>${escapeHtml(k)}</th><td>${escapeHtml(v)}</td></tr>`).join("") +
-    `</table></div></section>`
+    `</table></div>` +
+    ((extra.startupMarks || []).length
+      ? `<div class="stg-card yt-startup-marks"><div class="stg-row"><span class="pf-sw-text"><b>Startup timing</b><em>Milliseconds from launch, for diagnostics.</em></span></div>` +
+        `<table class="yt-probe-table">` +
+        extra.startupMarks.map((m) => `<tr><th>${escapeHtml(m.name)}</th><td>${escapeHtml(String(m.ms))} ms</td></tr>`).join("") +
+        `</table></div>`
+      : "") +
+    `</section>`
+  );
+}
+
+/** Privacy section: incognito toggle. */
+export function renderPrivacySection(incognito) {
+  return section(
+    "Privacy",
+    toggleRow(
+      "yt-setting-incognito",
+      "Incognito",
+      "While on, watch history, searches and resume positions are not recorded, and Continue watching is hidden.",
+      !!incognito
+    )
+  );
+}
+
+/** Proxy section: host/port/type, saved for the backend worker.
+ *  Stored at localStorage yt.proxy.v1 {enabled,type,host,port}. */
+export function renderProxySection(proxy) {
+  const p = proxy || { enabled: false, type: "http", host: "", port: null };
+  const typeOpts = PROXY_TYPES.map(
+    (t) => `<option value="${t}"${t === p.type ? " selected" : ""}>${t.toUpperCase()}</option>`
+  ).join("");
+  return section(
+    "Proxy",
+    toggleRow("yt-proxy-enabled", "Use a proxy", "Route YouTube traffic through a proxy server.", !!p.enabled) +
+      `<div class="stg-divider"></div>` +
+      `<div class="stg-row yt-proxy-row"><span class="pf-sw-text"><b>Proxy server</b><em>Host, port and type. Saved on this computer and applied by the app backend.</em></span>` +
+      `<span class="stg-ctl yt-proxy-ctl">` +
+      `<select id="yt-proxy-type" class="yt-stg-select" aria-label="Proxy type">${typeOpts}</select>` +
+      `<input id="yt-proxy-host" class="yt-stg-input" type="text" placeholder="127.0.0.1" value="${escapeHtml(p.host || "")}" aria-label="Proxy host" />` +
+      `<input id="yt-proxy-port" class="yt-stg-input yt-proxy-port" type="number" min="1" max="65535" placeholder="8080" value="${p.port ? escapeHtml(String(p.port)) : ""}" aria-label="Proxy port" />` +
+      `<button type="button" class="btn" id="yt-proxy-save">Save</button>` +
+      `</span></div>` +
+      `<div class="stg-row yt-proxy-note-row" id="yt-proxy-note" hidden><span class="pf-sw-text"><em>Restart YouTube to apply the new proxy. The running app keeps the proxy it started with.</em></span></div>`
   );
 }
 
@@ -327,6 +414,21 @@ export function renderMyDataSection(counts = { errors: 0, attempts: 0 }) {
         )
     ) +
     section(
+      "Subscriptions and history",
+      row(
+        "Export subscriptions and history",
+        "Subscriptions, local watch history, queue and playlists as one JSON file.",
+        `<button type="button" class="btn" id="yt-data-export-library">Export</button>`
+      ) +
+        `<div class="stg-divider"></div>` +
+        row(
+          "Import subscriptions and history",
+          "Restores subscriptions, local history, queue and playlists from an export file. Account data on YouTube is not changed.",
+          `<button type="button" class="btn" id="yt-data-import-library">Import</button>` +
+            `<input type="file" id="yt-data-library-file" accept="application/json,.json" hidden />`
+        )
+    ) +
+    section(
       "Diagnostics",
       row(
         "Export diagnostics log",
@@ -367,6 +469,10 @@ export async function openSettings(deps = {}, startPage = "appearance") {
   let dataDir = {};
   let appVersion = "";
   try { status = await api.status(); } catch { /* ignore */ }
+  let account = state.account || null;
+  if (status.signedIn && api.account) {
+    try { account = await api.account(); } catch { /* name falls back */ }
+  }
   try { report = await api.probeReport(); } catch { /* ignore */ }
   try { dataDir = await api.dataDir(); } catch { /* ignore */ }
   if (deps.appVersion) {
@@ -422,7 +528,7 @@ export async function openSettings(deps = {}, startPage = "appearance") {
       case "appearance":
         return renderAppearancePage();
       case "general":
-        return renderGeneralPage(deps);
+        return renderGeneralPage(deps) + renderPrivacySection(isIncognito()) + renderProxySection(getProxySetting());
       case "playback":
         let playerPrefs = {};
         try { playerPrefs = JSON.parse(localStorage.getItem("youtube.player.prefs") || "{}"); } catch { /* ignore */ }
@@ -432,15 +538,16 @@ export async function openSettings(deps = {}, startPage = "appearance") {
           autoplayNext,
           ambient: playerPrefs.ambient,
           seekPreview: playerPrefs.seekPreview,
+          dearrow: ytState.dearrow,
         }) + renderDownloadsSection(dataDir);
       case "account":
-        return renderAccountSection(status);
+        return renderAccountSection(status, account);
       case "data":
         return renderMyDataSection(diagnosticsCounts());
       case "shortcuts":
         return renderShortcutsPage();
       case "about":
-        return renderAboutSection(report, appVersion);
+        return renderAboutSection(report, appVersion, { startupMarks: getStartupMarks() });
       default:
         return "";
     }
@@ -562,6 +669,44 @@ export async function openSettings(deps = {}, startPage = "appearance") {
     column.querySelector("#yt-setting-sb")?.addEventListener("change", (e) => {
       deps.setSponsorBlock?.(e.target.checked);
     });
+    column.querySelector("#yt-setting-dearrow")?.addEventListener("change", (e) => {
+      setDeArrow(e.target.checked);
+      toast(e.target.checked ? "DeArrow on — titles and thumbnails will be replaced" : "DeArrow off");
+      deps.onDeArrowToggle?.(e.target.checked);
+    });
+    column.querySelector("#yt-setting-incognito")?.addEventListener("change", (e) => {
+      const on = setIncognito(e.target.checked);
+      toast(on ? "Incognito on — nothing will be recorded" : "Incognito off");
+      deps.onIncognitoToggle?.(on);
+    });
+    column.querySelector("#yt-proxy-save")?.addEventListener("click", async () => {
+      const proxy = setProxySetting({
+        enabled: !!column.querySelector("#yt-proxy-enabled")?.checked,
+        type: column.querySelector("#yt-proxy-type")?.value,
+        host: column.querySelector("#yt-proxy-host")?.value,
+        port: Number(column.querySelector("#yt-proxy-port")?.value) || null,
+      });
+      if (proxy.enabled && (!proxy.host || !proxy.port)) {
+        toast("Enter a proxy host and port, or turn the proxy off");
+        return;
+      }
+      let restartRequired = true; // backend clients are built at launch
+      try {
+        const res = await api.setProxy?.(proxy);
+        if (res && typeof res === "object") {
+          restartRequired = !!(res.restart_required ?? res.restartRequired ?? true);
+        }
+      } catch { /* saved locally; backend applies it on next start */ }
+      const note = column.querySelector("#yt-proxy-note");
+      if (note) note.hidden = !restartRequired;
+      toast(
+        (proxy.enabled ? `Proxy saved (${proxy.type}://${proxy.host}:${proxy.port})` : "Proxy off") +
+          (restartRequired ? " — restart YouTube to apply it" : "")
+      );
+    });
+    column.querySelector("#yt-check-update")?.addEventListener("click", (e) => {
+      manualCheckForUpdates(e.currentTarget);
+    });
     column.querySelector("#yt-setting-autoplay-next")?.addEventListener("change", (e) => {
       try { localStorage.setItem("yt.autoplay-next", e.target.checked ? "1" : "0"); } catch { /* private mode */ }
     });
@@ -620,6 +765,74 @@ export async function openSettings(deps = {}, startPage = "appearance") {
       btn.disabled = false;
     });
 
+    column.querySelector("#yt-data-export-library")?.addEventListener("click", async (e) => {
+      const btn = e.currentTarget;
+      btn.disabled = true;
+      try {
+        // Refresh local copies from the account when reachable;
+        // offline, the last saved copies are exported instead.
+        let subscriptions = null;
+        let playlists = null;
+        try {
+          const exported = await api.subscriptionsExport?.();
+          const channels = exported?.channels || exported?.subscriptions;
+          if (Array.isArray(channels) && channels.length) subscriptions = channels;
+        } catch { /* fall through to the feed-derived list */ }
+        try {
+          if (subscriptions) throw new Error("have backend list");
+          const videos = await api.subscriptions();
+          const channels = new Map();
+          for (const v of Array.isArray(videos) ? videos : []) {
+            if (v?.channelId && !channels.has(v.channelId)) {
+              channels.set(v.channelId, { id: v.channelId, title: v.channelName || "", thumbnails: v.channelThumbnails });
+            }
+          }
+          if (channels.size) subscriptions = [...channels.values()];
+        } catch { /* local copy */ }
+        try {
+          const lib = await api.library();
+          if (Array.isArray(lib?.playlists)) playlists = lib.playlists;
+        } catch { /* local copy */ }
+        const data = buildDataExport({ subscriptions, playlists });
+        const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = "youtube-subscriptions-history.json";
+        document.body.append(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 4000);
+        toast(`Exported ${data.subscriptions.length} subscriptions, ${data.playlists.length} playlists`);
+      } catch {
+        toast("Could not export subscriptions and history");
+      }
+      btn.disabled = false;
+    });
+    const libraryFile = column.querySelector("#yt-data-library-file");
+    column.querySelector("#yt-data-import-library")?.addEventListener("click", () => libraryFile?.click());
+    libraryFile?.addEventListener("change", async () => {
+      const file = libraryFile.files?.[0];
+      libraryFile.value = "";
+      if (!file) return;
+      let parsed;
+      try {
+        parsed = parseDataImport(JSON.parse(await file.text()));
+      } catch (err) {
+        toast(err?.message || "That file is not a YouTube data export.");
+        return;
+      }
+      const ok = await confirmModal({
+        title: "Import subscriptions and history?",
+        body: `${parsed.subscriptions.length} subscriptions, ${parsed.playlists.length} playlists, ${Object.keys(parsed.history.positions).length} history entries and a queue of ${parsed.queue.items.length} replace the local copies. Account data on YouTube is not changed.`,
+        confirmLabel: "Import",
+      });
+      if (!ok) return;
+      const counts = applyDataImport(parsed);
+      deps.onDataImported?.(counts);
+      toast(`Imported ${counts.subscriptions} subscriptions, ${counts.playlists} playlists`);
+    });
+
     // Account
     column.querySelector("#yt-sign-in")?.addEventListener("click", async (e) => {
       const btn = e.currentTarget;
@@ -632,6 +845,20 @@ export async function openSettings(deps = {}, startPage = "appearance") {
         toast(status.signedIn ? "Signed in" : "Sign-in was not completed");
       } catch (err) {
         toast(err?.message || "Sign-in failed");
+      }
+      showPage(currentPage);
+    });
+    column.querySelector("#yt-setting-channel")?.addEventListener("change", async (e) => {
+      const ch = (account?.channels || [])[Number(e.currentTarget.value)];
+      if (!ch || ch.selected) return;
+      e.currentTarget.disabled = true;
+      try {
+        account = await api.switchChannel(ch.pageId ?? null);
+        if (state) state.account = account;
+        toast(`Switched to ${ch.name}`);
+        deps.onSwitchChannel?.(account);
+      } catch (err) {
+        toast(err?.message || "Could not switch channel");
       }
       showPage(currentPage);
     });

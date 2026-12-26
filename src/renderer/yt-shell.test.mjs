@@ -110,3 +110,49 @@ test("channelInitial and avatarHue are deterministic", () => {
 test("offline retry delays are AniFam's", () => {
   assert.deepEqual(shell.OFFLINE_RETRY_DELAYS, [5, 10, 15, 20, 30]);
 });
+
+// --- speed/feature round ---
+const stateMod = await import("./yt-state.js");
+
+test("incognito: no history/search/resume writes", () => {
+  const store = fakeStore();
+  stateMod.setIncognito(true, fakeStore());
+  shell.savePosition({ id: "v1", title: "One", durationSecs: 200 }, 100, store);
+  shell.addRecentSearch("secret query", store);
+  assert.deepEqual(shell.listContinue(store), []);
+  assert.deepEqual(shell.listRecentSearches(store), []);
+  stateMod.setIncognito(false, fakeStore());
+  shell.savePosition({ id: "v1", title: "One", durationSecs: 200 }, 100, store);
+  shell.addRecentSearch("lofi", store);
+  assert.equal(shell.listContinue(store).length, 1);
+  assert.deepEqual(shell.listRecentSearches(store), ["lofi"]);
+});
+
+test("updater: version compare, GitHub release parse, error kinds", () => {
+  assert.equal(shell.compareVersions("1.2.0", "1.10.0"), -1);
+  assert.equal(shell.compareVersions("v2.0.0", "2.0.0"), 0);
+  assert.equal(shell.compareVersions("1.1.1", "1.1.0"), 1);
+  const res = shell.parseGithubRelease(
+    {
+      tag_name: "v1.2.0",
+      html_url: "https://github.com/VertexShihab/YouTube/releases/tag/v1.2.0",
+      body: "## What's new\n- Faster home\n- [Fix](https://x) playback",
+      assets: [
+        { name: "YouTube_1.2.0_x64_en-US.msi", browser_download_url: "https://x/a.msi", size: 10 },
+        { name: "YouTube_1.2.0_x64-setup.exe", browser_download_url: "https://x/YouTube_1.2.0_x64-setup.exe", size: 123, digest: "sha256:abc" },
+      ],
+    },
+    "1.1.0"
+  );
+  assert.equal(res.update_available, true);
+  assert.equal(res.latest, "1.2.0");
+  assert.ok(res.download_url.endsWith("YouTube_1.2.0_x64-setup.exe"));
+  assert.equal(res.download_size, 123);
+  assert.ok(res.notes.includes("Faster home"));
+  assert.ok(!res.notes.includes("##"));
+  const same = shell.parseGithubRelease({ tag_name: "v1.1.0", assets: [] }, "1.1.0");
+  assert.equal(same.update_available, false);
+  assert.match(shell.updateErrorMessage({ error_kind: "rate_limited", retry_after_secs: 600 }), /rate-limiting/);
+  assert.match(shell.updateErrorMessage({ error_kind: "not_found" }), /No YouTube release/);
+  assert.ok(shell.errorState({ offline: true }).includes("#/downloads"));
+});

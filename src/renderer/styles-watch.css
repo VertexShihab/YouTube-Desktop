@@ -568,3 +568,141 @@ body.reduce-motion .wp-rec-thumb img { transition: none; }
   overflow: hidden;
   text-overflow: ellipsis;
 }
+
+/* ---------------- queue panel (Feature 6) ---------------- */
+.yt-queue-panel { margin-bottom: 22px; }
+.yt-queue-head { align-items: center; }
+.yt-queue-head .grow { flex: 1; }
+.yt-queue-count { font-size: 12.5px; font-weight: 650; color: var(--muted); }
+.yt-queue-toggle {
+  padding: 6px 11px; border-radius: 999px; border: 1px solid transparent;
+  font: inherit; font-size: 12px; font-weight: 650; cursor: pointer;
+  background: var(--ov-1); color: var(--text);
+  transition: background-color var(--fast) var(--ease), color var(--fast) var(--ease);
+}
+.yt-queue-toggle:hover { background: var(--ov-2); }
+.yt-queue-toggle.on { background: var(--solid); color: var(--solid-ink); }
+[data-theme="dark"] .yt-queue-toggle {
+  background: rgb(255 255 255 / 0.10);
+  border-color: rgb(255 255 255 / 0.10);
+}
+[data-theme="dark"] .yt-queue-toggle.on { background: var(--solid); border-color: transparent; }
+[data-theme="light"] .yt-queue-toggle { background: var(--ov-2); border-color: var(--line); }
+[data-theme="light"] .yt-queue-toggle.on { background: var(--solid); color: var(--solid-ink); border-color: transparent; }
+.yt-queue-row {
+  display: flex; align-items: center; gap: 6px;
+  padding: 6px; margin: 0 -6px; border-radius: var(--r);
+}
+.yt-queue-row:hover { background: var(--ov-1); }
+.yt-queue-main {
+  display: flex; align-items: center; gap: 10px; flex: 1; min-width: 0;
+  color: inherit; text-decoration: none;
+}
+.yt-queue-no {
+  flex: 0 0 20px; text-align: center;
+  font-size: 12px; font-weight: 750; color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.yt-queue-thumb {
+  width: 84px; height: 47px; flex: none; border-radius: 8px;
+  overflow: hidden; background: var(--bg-2); display: block;
+}
+.yt-queue-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.yt-queue-text { flex: 1; min-width: 0; display: block; }
+.yt-queue-title {
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+  overflow: hidden; font-size: 13.5px; font-weight: 600; line-height: 1.35;
+  color: var(--text-strong);
+}
+.yt-queue-meta { display: block; font-size: 12px; color: var(--muted); margin-top: 2px; }
+.yt-queue-acts { display: flex; flex: none; }
+.yt-queue-btn {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 28px; height: 28px; border: 0; border-radius: 8px;
+  background: transparent; color: var(--muted); cursor: pointer;
+}
+.yt-queue-btn:hover:not(:disabled) { background: var(--ov-2); color: var(--text-strong); }
+.yt-queue-btn:disabled { opacity: 0.35; cursor: default; }
+
+/* ---------------- chapters panel (Speed 20) ---------------- */
+.yt-chapters { margin-top: 16px; }
+.yt-chapter-row {
+  display: flex; align-items: baseline; gap: 14px; width: 100%;
+  padding: 8px 10px; margin: 0 -10px; border: 0; border-radius: 10px;
+  background: transparent; font: inherit; text-align: left; cursor: pointer;
+  color: var(--text);
+}
+.yt-chapter-row:hover { background: var(--ov-1); }
+.yt-chapter-row.on { background: var(--ov-2); }
+.yt-chapter-time {
+  flex: 0 0 52px; font-size: 12.5px; font-weight: 700;
+  color: var(--muted); font-variant-numeric: tabular-nums;
+}
+.yt-chapter-row.on .yt-chapter-time { color: var(--text-strong); }
+.yt-chapter-title { font-size: 13.5px; font-weight: 600; color: var(--text-strong); }
+
+/* ---------------- save-to-playlist picker (Feature 8) ---------------- */
+.yt-watch-actions { position: relative; }
+.yt-save-picker {
+  position: absolute; top: calc(100% + 8px); right: 0; z-index: 40;
+  width: 300px; max-width: min(90vw, 320px);
+  padding: 12px; border-radius: var(--r-lg);
+  border: 1px solid var(--line);
+  background: var(--card); color: var(--text);
+  box-shadow: var(--shadow-lg);
+}
+[data-theme="dark"] .yt-save-picker {
+  border-color: rgb(255 255 255 / 0.15);
+  background: rgb(28 24 32 / 0.97);
+}
+[data-theme="light"] .yt-save-picker { background: rgb(252 251 253 / 0.98); }
+.yt-save-head {
+  display: flex; align-items: center; justify-content: space-between;
+  margin-bottom: 8px; font-size: 14px; color: var(--text-strong);
+}
+.yt-save-close {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 28px; height: 28px; border: 0; border-radius: 8px;
+  background: transparent; color: var(--muted); cursor: pointer;
+}
+.yt-save-close:hover { background: var(--ov-2); color: var(--text-strong); }
+.yt-save-note { font-size: 12px; line-height: 1.45; color: var(--muted); margin-bottom: 8px; }
+.yt-save-list { max-height: 264px; overflow-y: auto; scrollbar-width: thin; }
+.yt-save-row {
+  display: flex; align-items: center; gap: 10px; width: 100%;
+  padding: 9px 10px; border: 0; border-radius: 10px;
+  background: transparent; font: inherit; text-align: left; cursor: pointer;
+  color: var(--text); font-size: 13.5px; font-weight: 600;
+}
+.yt-save-row:hover:not(:disabled) { background: var(--ov-1); }
+.yt-save-row:disabled { opacity: 0.55; cursor: default; }
+.yt-save-check {
+  flex: 0 0 20px; height: 20px; display: inline-flex;
+  align-items: center; justify-content: center;
+  border-radius: 6px; border: 1px solid var(--line-2); color: var(--solid-ink);
+}
+.yt-save-row.on .yt-save-check { background: var(--solid); border-color: transparent; }
+.yt-save-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.yt-save-count { font-size: 12px; font-weight: 600; color: var(--muted); font-variant-numeric: tabular-nums; }
+.yt-save-create {
+  display: flex; gap: 8px; margin-top: 10px; padding-top: 10px;
+  border-top: 1px solid var(--line);
+}
+.yt-save-new-name {
+  flex: 1; min-width: 0; padding: 8px 12px; border-radius: 999px;
+  border: 1px solid var(--line); background: var(--bg);
+  color: var(--text); font: inherit; font-size: 13px; outline: none;
+}
+.yt-save-new-name:focus { border-color: var(--accent); }
+.yt-save-create-btn { flex: none; }
+.yt-save-create-btn:disabled { opacity: 0.55; cursor: default; }
+
+/* ---------------- comments extras (Feature 10) ---------------- */
+.yt-comments-panel { margin-top: 24px; }
+.yt-comments-topbar { align-items: center; }
+.yt-comment-sorts { display: inline-flex; gap: 6px; }
+.yt-comment-composer { margin-bottom: 6px; }
+.yt-comment-tools .wp-pill { padding: 7px 14px; }
+.yt-comment-post:disabled { opacity: 0.45; cursor: default; }
+.yt-comment-signin { font-size: 13px; }
+.yt-queue-row.on { background: var(--ov-2); }

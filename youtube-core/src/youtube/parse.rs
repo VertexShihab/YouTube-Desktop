@@ -72,6 +72,86 @@ pub fn thumbnails_of(node: &Value) -> Vec<Thumbnail> {
     thumbnails(&node["thumbnail"])
 }
 
+/// Thumbnails from a view-model `sources` array (`[{url,width,height}]`).
+/// Missing → empty.
+pub fn sources_thumbnails(node: &Value) -> Vec<Thumbnail> {
+    node.as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|t| {
+                    let url = absolute_url(t.get("url").and_then(Value::as_str)?);
+                    if url.is_empty() {
+                        return None;
+                    }
+                    Some(Thumbnail { url, width: t["width"].as_u64().unwrap_or(0) as u32, height: t["height"].as_u64().unwrap_or(0) as u32 })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// First numeric value found under `key` anywhere inside `node` (depth-first).
+fn first_number(node: &Value, key: &str) -> Option<f64> {
+    match node {
+        Value::Object(map) => {
+            if let Some(n) = map.get(key).and_then(Value::as_f64) {
+                return Some(n);
+            }
+            map.values().find_map(|v| first_number(v, key))
+        }
+        Value::Array(items) => items.iter().find_map(|v| first_number(v, key)),
+        _ => None,
+    }
+}
+
+/// How much of a video was already watched (0..1), from a resume-playback
+/// overlay anywhere inside the item: the classic
+/// `thumbnailOverlayResumePlaybackRenderer.percentDurationWatched`, or a
+/// lockup progress bar's `startPercent` (`progressBarViewModel` /
+/// `thumbnailOverlayProgressBarViewModel`). Both are percents, 0-100.
+pub fn resume_progress(node: &Value) -> Option<f64> {
+    let percent = first_number(node, "percentDurationWatched").or_else(|| first_number(node, "startPercent"))?;
+    if percent.is_finite() {
+        Some((percent / 100.0).clamp(0.0, 1.0))
+    } else {
+        None
+    }
+}
+
+/// The channel avatar thumbnails of a classic renderer
+/// (`channelThumbnailSupportedRenderers.channelThumbnailWithLinkRenderer`).
+fn classic_channel_thumbnails(r: &Value) -> Vec<Thumbnail> {
+    for path in [
+        "/channelThumbnailSupportedRenderers/channelThumbnailWithLinkRenderer/thumbnail",
+        "/channelThumbnailWithLinkRenderer/thumbnail",
+    ] {
+        if let Some(t) = r.pointer(path) {
+            let thumbs = thumbnails(t);
+            if !thumbs.is_empty() {
+                return thumbs;
+            }
+        }
+    }
+    Vec::new()
+}
+
+/// The channel avatar thumbnails of a lockup's metadata image
+/// (`avatarViewModel`, possibly under `decoratedAvatarViewModel.avatar`).
+fn lockup_channel_thumbnails(md: &Value) -> Vec<Thumbnail> {
+    for path in [
+        "/image/avatarViewModel/image/sources",
+        "/image/decoratedAvatarViewModel/avatar/avatarViewModel/image/sources",
+    ] {
+        if let Some(sources) = md.pointer(path) {
+            let thumbs = sources_thumbnails(sources);
+            if !thumbs.is_empty() {
+                return thumbs;
+            }
+        }
+    }
+    Vec::new()
+}
+
 /// Pick a thumbnail URL from a list: the one closest to `want_width`, else the
 /// largest, else empty.
 pub fn best_thumb(thumbs: &[Thumbnail], want_width: u32) -> String {
@@ -268,6 +348,8 @@ pub fn parse_video_renderer(r: &Value) -> Option<Video> {
         description: snippet,
         is_live,
         is_short: false,
+        channel_thumbnails: classic_channel_thumbnails(r),
+        resume_progress: resume_progress(r),
     })
 }
 
@@ -299,6 +381,8 @@ pub fn parse_compact_video_renderer(r: &Value) -> Option<Video> {
         description: String::new(),
         is_live,
         is_short: false,
+        channel_thumbnails: classic_channel_thumbnails(r),
+        resume_progress: resume_progress(r),
     })
 }
 
@@ -316,21 +400,7 @@ pub fn parse_lockup_view_model(l: &Value) -> Option<Video> {
         return None;
     }
     // Thumbnails: contentImage.thumbnailViewModel.image.sources
-    let thumbnails: Vec<Thumbnail> = l
-        .pointer("/contentImage/thumbnailViewModel/image/sources")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|t| {
-                    let url = absolute_url(t.get("url").and_then(Value::as_str)?);
-                    if url.is_empty() {
-                        return None;
-                    }
-                    Some(Thumbnail { url, width: t["width"].as_u64().unwrap_or(0) as u32, height: t["height"].as_u64().unwrap_or(0) as u32 })
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let thumbnails: Vec<Thumbnail> = l.pointer("/contentImage/thumbnailViewModel/image/sources").map(sources_thumbnails).unwrap_or_default();
     // Duration: a thumbnailBadgeViewModel text that looks like a duration.
     let mut duration = 0u64;
     if let Some(overlays) = l.pointer("/contentImage/thumbnailViewModel/overlays").and_then(Value::as_array) {
@@ -365,7 +435,21 @@ pub fn parse_lockup_view_model(l: &Value) -> Option<Video> {
     // Channel id from any browseEndpoint in the metadata.
     let channel_id = first_string(&md["image"], "browseId").unwrap_or_default();
     let is_live = published_time.to_lowercase().contains("watching") || l.to_string().contains("LIVE");
-    Some(Video { id: content_id.to_owned(), title, channel_id, channel_name, thumbnails, duration_secs: duration, view_count, published_time, description: String::new(), is_live, is_short: false })
+    Some(Video {
+        id: content_id.to_owned(),
+        title,
+        channel_id,
+        channel_name,
+        thumbnails,
+        duration_secs: duration,
+        view_count,
+        published_time,
+        description: String::new(),
+        is_live,
+        is_short: false,
+        channel_thumbnails: lockup_channel_thumbnails(md),
+        resume_progress: resume_progress(l),
+    })
 }
 
 /// Parses a `reelItemRenderer` / `shortsLockupViewModel` into a short [`Video`].
@@ -377,7 +461,9 @@ pub fn parse_shorts_item(r: &Value) -> Option<Video> {
             title: runs_text(&reel["headline"]),
             thumbnails: thumbnails_of(reel),
             duration_secs: duration_secs(&runs_text(&reel["lengthText"])),
+            view_count: parse_count(&runs_text(&reel["viewCountText"])),
             is_short: true,
+            resume_progress: resume_progress(reel),
             ..Default::default()
         });
     }
@@ -386,12 +472,10 @@ pub fn parse_shorts_item(r: &Value) -> Option<Video> {
             .or_else(|| lockup.get("entityId").and_then(Value::as_str))?
             .to_owned();
         let title = lockup.pointer("/overlayMetadata/primaryText/content").and_then(Value::as_str).unwrap_or_default().to_owned();
-        let thumbnails = lockup
-            .pointer("/thumbnail/thumbnailViewModel/image/sources")
-            .and_then(Value::as_array)
-            .map(|arr| arr.iter().filter_map(|t| Some(Thumbnail { url: absolute_url(t.get("url")?.as_str()?), width: t["width"].as_u64().unwrap_or(0) as u32, height: t["height"].as_u64().unwrap_or(0) as u32 })).collect())
-            .unwrap_or_default();
-        return Some(Video { id, title, thumbnails, is_short: true, ..Default::default() });
+        let thumbnails = lockup.pointer("/thumbnail/thumbnailViewModel/image/sources").map(sources_thumbnails).unwrap_or_default();
+        // Views: overlayMetadata.secondaryText ("1.2M views").
+        let view_count = parse_count(&text_of(&lockup["overlayMetadata"]["secondaryText"]));
+        return Some(Video { id, title, thumbnails, view_count, is_short: true, resume_progress: resume_progress(lockup), ..Default::default() });
     }
     None
 }
@@ -454,6 +538,9 @@ pub fn parse_video_item(item: &Value) -> Option<Video> {
     }
     if let Some(r) = item.get("reelItemRenderer") {
         return parse_shorts_item(&wrap("reelItemRenderer", r));
+    }
+    if item.get("shortsLockupViewModel").is_some() {
+        return parse_shorts_item(item);
     }
     None
 }
@@ -683,12 +770,66 @@ mod tests {
 
     #[test]
     fn shorts_items() {
-        let reel = json!({"reelItemRenderer": {"videoId": "sh1", "headline": {"simpleText": "Short"}, "thumbnail": {"thumbnails": []}, "lengthText": {"simpleText": "0:30"}}});
+        let reel = json!({"reelItemRenderer": {"videoId": "sh1", "headline": {"simpleText": "Short"}, "thumbnail": {"thumbnails": []}, "lengthText": {"simpleText": "0:30"}, "viewCountText": {"simpleText": "3.4M views"}}});
         let v = parse_video_item(&reel).unwrap();
         assert_eq!((v.id.as_str(), v.is_short), ("sh1", true));
         assert_eq!(v.duration_secs, 30);
-        let lockup = json!({"shortsLockupViewModel": {"entityId": "sh2", "overlayMetadata": {"primaryText": {"content": "S2"}}, "thumbnail": {"thumbnailViewModel": {"image": {"sources": [{"url": "https://i/s.jpg", "width": 1, "height": 1}]}}}}});
+        assert_eq!(v.view_count, Some(3_400_000));
+        let lockup = json!({"shortsLockupViewModel": {"entityId": "sh2", "overlayMetadata": {"primaryText": {"content": "S2"}, "secondaryText": {"content": "1.2M views"}}, "thumbnail": {"thumbnailViewModel": {"image": {"sources": [{"url": "https://i/s.jpg", "width": 1, "height": 1}]}}}}});
         let v = parse_shorts_item(&lockup).unwrap();
         assert_eq!((v.id.as_str(), v.title.as_str(), v.is_short), ("sh2", "S2", true));
+        assert_eq!(v.view_count, Some(1_200_000));
+        // Also reachable through the generic dispatch (rich shelves).
+        assert_eq!(parse_video_item(&lockup).unwrap().id, "sh2");
+    }
+
+    #[test]
+    fn resume_progress_and_channel_thumbnails_classic() {
+        let r = json!({
+            "videoId": "h1",
+            "title": {"simpleText": "Watched"},
+            "thumbnail": {"thumbnails": []},
+            "thumbnailOverlays": [
+                {"thumbnailOverlayTimeStatusRenderer": {"text": {"simpleText": "10:00"}}},
+                {"thumbnailOverlayResumePlaybackRenderer": {"percentDurationWatched": 42}}
+            ],
+            "channelThumbnailSupportedRenderers": {"channelThumbnailWithLinkRenderer": {
+                "thumbnail": {"thumbnails": [{"url": "//yt3/avatar.jpg", "width": 68, "height": 68}]},
+                "navigationEndpoint": {"browseEndpoint": {"browseId": "UC1"}}
+            }}
+        });
+        let v = parse_video_renderer(&r).unwrap();
+        assert_eq!(v.resume_progress, Some(0.42));
+        assert_eq!(v.channel_thumbnails[0].url, "https://yt3/avatar.jpg");
+        // Out-of-range percents clamp; absent overlay stays None.
+        assert_eq!(resume_progress(&json!({"x": {"percentDurationWatched": 140}})), Some(1.0));
+        assert_eq!(resume_progress(&json!({"x": {}})), None);
+    }
+
+    #[test]
+    fn resume_progress_and_channel_thumbnails_lockup() {
+        let l = json!({
+            "contentId": "h2",
+            "contentType": "LOCKUP_CONTENT_TYPE_VIDEO",
+            "contentImage": {"thumbnailViewModel": {
+                "image": {"sources": [{"url": "https://i/h2.jpg", "width": 336, "height": 188}]},
+                "overlays": [{"thumbnailBottomOverlayViewModel": {
+                    "badges": [{"thumbnailBadgeViewModel": {"text": "8:00"}}],
+                    "progressBar": {"thumbnailOverlayProgressBarViewModel": {"startPercent": 25}}
+                }}]
+            }},
+            "metadata": {"lockupMetadataViewModel": {
+                "title": {"content": "Half watched"},
+                "image": {"decoratedAvatarViewModel": {"avatar": {"avatarViewModel": {"image": {"sources": [{"url": "https://yt3/a2.jpg", "width": 68, "height": 68}]}}}}},
+                "metadata": {"contentMetadataViewModel": {"metadataRows": [{"metadataParts": [{"text": {"content": "Chan"}}]}]}}
+            }}
+        });
+        let v = parse_lockup_view_model(&l).unwrap();
+        assert_eq!(v.resume_progress, Some(0.25));
+        assert_eq!(v.channel_thumbnails[0].url, "https://yt3/a2.jpg");
+        // Plain avatarViewModel shape too.
+        let mut l2 = l.clone();
+        l2["metadata"]["lockupMetadataViewModel"]["image"] = json!({"avatarViewModel": {"image": {"sources": [{"url": "https://yt3/a3.jpg", "width": 1, "height": 1}]}}});
+        assert_eq!(parse_lockup_view_model(&l2).unwrap().channel_thumbnails[0].url, "https://yt3/a3.jpg");
     }
 }

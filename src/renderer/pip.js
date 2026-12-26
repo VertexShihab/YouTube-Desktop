@@ -63,6 +63,8 @@ function statePayload() {
     volume: video.volume,
     muted: video.muted,
     qualityHeight: engine?.height || S?.qualityHeight || 0,
+    audioTracks: engine?.audioTracks || S?.audioTracks || [],
+    selectedAudioTrackId: engine?.audioTrack?.id || S?.selectedAudioTrackId || null,
   };
 }
 function report() {
@@ -118,6 +120,11 @@ async function loadSession(payload, { startAt, resumePlay } = {}) {
   $("pip-error").hidden = true;
   engine = await attachPlayer(video, null, S.streams || [], {
     youtube: window.youtube,
+    audioTracks: S.audioTracks || [],
+    selectedAudioTrackId: S.selectedAudioTrackId || null,
+    storyboard: S.storyboard || null,
+    chapters: S.chapters || [],
+    heatmap: S.heatmap || null,
     maxHeight: S.qualityHeight || 1080,
     sponsorSegments: S.sponsorSegments || [],
     sponsorBlock: S.sponsorBlock !== false,
@@ -154,6 +161,11 @@ async function freshSession(id) {
     channelName: fresh.details?.channelName || S.channelName,
     thumb: (fresh.details?.thumbnails || []).slice(-1)[0]?.url || S.thumb,
     streams: fresh.streams || [],
+    audioTracks: fresh.audioTracks || [],
+    selectedAudioTrackId: null,
+    storyboard: fresh.storyboard || fresh.storyboardSpec || null,
+    chapters: fresh.chapters || [],
+    heatmap: fresh.heatmap || fresh.mostReplayed || null,
     subtitles: fresh.subtitles || [],
     sponsorSegments: fresh.sponsorSegments || [],
   };

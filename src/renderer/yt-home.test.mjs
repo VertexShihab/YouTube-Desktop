@@ -27,7 +27,7 @@ test("renderVideoCard has link, escaped title, channel, duration and views", () 
   assert.ok(html.includes("Test Channel"));
   assert.ok(html.includes("2:05"));
   assert.ok(html.includes("1,200 views"));
-  assert.ok(html.includes("https://i/1.jpg"));
+  assert.ok(html.includes("https://i/2.jpg")); // widest thumb up to 720
   assert.ok(html.includes("2 days ago"));
 });
 
@@ -46,7 +46,7 @@ test("renderShelf is empty for an empty shelf and lists videos otherwise", () =>
   assert.ok(html.includes("yt-card"));
 });
 
-test("renderHomePage has chips, shelves, empty state and load more", () => {
+test("renderHomePage has chips, shelves, empty state and scroll sentinel", () => {
   const html = home.renderHomePage({
     chips: [{ label: "All", params: "" }, { label: "Music", params: "Eg" }],
     shelves: [{ title: "Shelf 1", videos: [video] }],
@@ -55,7 +55,8 @@ test("renderHomePage has chips, shelves, empty state and load more", () => {
   assert.ok(html.includes("yt-chip"));
   assert.ok(html.includes("Music"));
   assert.ok(html.includes("Shelf 1"));
-  assert.ok(html.includes('id="yt-home-more"'));
+  assert.ok(html.includes('id="yt-home-sentinel"')); // infinite scroll, no Load more button
+  assert.ok(!html.includes("Load more"));
   const empty = home.renderHomePage({ shelves: [], chips: [] });
   assert.ok(empty.includes("No videos to show"));
 });
@@ -102,8 +103,8 @@ test("renderHomePage hero uses first shelf, max 8 slides, chips carry params", (
   assert.ok(html.includes("Watch now"));
   assert.equal((html.match(/data-hero-dot=/g) || []).length, 8);
   assert.ok(html.includes('data-chip-params="CHIP_TOKEN"'));
-  assert.ok(html.includes("Recommended"));
   assert.ok(html.includes("Second"));
+  assert.ok(html.includes("yt-feed-grid"));
 });
 
 test("heroSlides skips shorts and thumbnail-less, first shelf only", () => {
@@ -131,4 +132,223 @@ test("renderVideoCard shows channel initial disc and LIVE badge", () => {
   assert.ok(html.includes("yt-initial"));
   assert.ok(html.includes(">T<"));
   assert.ok(html.includes("LIVE"));
+});
+
+test("chips: All is selected by default, Custom feed gets a plus", () => {
+  const chips = [
+    { label: "Custom feed", params: "CF" },
+    { label: "All", params: "ALL" },
+    { label: "Gaming", params: "G" },
+  ];
+  assert.equal(home.defaultChipIndex(chips), 1);
+  const html = home.renderChips(chips);
+  assert.ok(html.includes('yt-chip active" role="tab" aria-selected="true" data-chip-index="1"'));
+  assert.ok(html.includes("yt-chip-plus"));
+  assert.ok(html.includes('id="yt-chips-next"'));
+});
+
+test("shorts shelf renders portrait cards with views, capped at 10", () => {
+  const shorts = Array.from({ length: 14 }, (_, i) => ({
+    id: `s${i}`, title: `Short ${i}`, isShort: true, viewCount: 2500000,
+    thumbnails: [{ url: "https://i/s.jpg", width: 360, height: 640 }],
+  }));
+  const html = home.renderShelf({ title: "Shorts", kind: "shorts", videos: shorts });
+  assert.ok(html.includes("yt-shorts-grid"));
+  assert.ok(html.includes("yt-shorts-mark"));
+  assert.equal((html.match(/yt-short-card/g) || []).length, 10);
+  assert.ok(html.includes("2,500,000 views"));
+});
+
+test("mergeContinue: account history first, local wins, finished excluded", () => {
+  const history = [
+    { id: "a", title: "A", durationSecs: 600, resumeProgress: 0.5 },
+    { id: "b", title: "B", durationSecs: 600, resumeProgress: 0.99 },
+    { id: "c", title: "C", durationSecs: 600, resumeProgress: 0.25 },
+  ];
+  const local = [
+    { id: "a", title: "A", t: 120, durationSecs: 600, progress: 0.2 },
+    { id: "d", title: "D", t: 60, durationSecs: 300, progress: 0.2, thumb: "https://i/d.jpg" },
+  ];
+  const merged = home.mergeContinue(history, local);
+  assert.deepEqual(merged.map((e) => e.video.id), ["a", "c", "d"]);
+  assert.equal(merged[0].t, 120); // local position wins over account progress
+  assert.equal(merged[1].t, 150); // 25% of 600 from account history
+  const html = home.renderContinueShelf(merged);
+  assert.ok(html.includes("Continue watching"));
+  assert.ok(html.includes('href="#/watch/c?t=150"'));
+});
+
+test("heroThumbCandidates prefers maxres chain over small feed thumb", () => {
+  const c = home.heroThumbCandidates({ id: "abc123XYZ_-", thumbnails: [{ url: "https://i/small.jpg", width: 360, height: 202 }] });
+  assert.equal(c[0], "https://i.ytimg.com/vi/abc123XYZ_-/maxresdefault.jpg");
+  assert.equal(c[1], "https://i.ytimg.com/vi/abc123XYZ_-/sddefault.jpg");
+  assert.equal(c[c.length - 1], "https://i/small.jpg");
+});
+
+test("renderVideoCard uses real channel avatar and resume progress", () => {
+  const html = home.renderVideoCard({
+    ...video,
+    channelThumbnails: [{ url: "https://yt3/ava.jpg", width: 88, height: 88 }],
+    resumeProgress: 0.4,
+  });
+  assert.ok(html.includes("yt-chan-ava"));
+  assert.ok(html.includes("https://yt3/ava.jpg"));
+  assert.ok(html.includes("width:40%"));
+  assert.ok(!html.includes("yt-hover-preview"));
+});
+
+test("thumbnailSrcset carries backend variants plus mqdefault, sorted", () => {
+  const v = {
+    id: "abc123XYZ_-",
+    thumbnails: [
+      { url: "https://i.ytimg.com/vi/abc123XYZ_-/hq720.jpg", width: 720, height: 404 },
+      { url: "https://i.ytimg.com/vi/abc123XYZ_-/hq720.jpg?sqp=x", width: 360, height: 202 },
+    ],
+  };
+  const srcset = home.thumbnailSrcset(v);
+  assert.ok(srcset.includes("mqdefault.jpg 320w"));
+  assert.ok(srcset.includes("360w"));
+  assert.ok(srcset.includes("720w"));
+  assert.ok(srcset.indexOf("320w") < srcset.indexOf("720w"));
+  // Portrait (Shorts) never derives the landscape mqdefault.
+  assert.ok(!home.thumbnailSrcset(v, { portrait: true }).includes("mqdefault"));
+  // Single variant: no srcset needed.
+  assert.equal(home.thumbnailSrcset({ id: "x", thumbnails: [{ url: "https://a/b.jpg", width: 360 }] }), "");
+});
+
+test("cards: srcset+sizes, first row eager, rest lazy async", () => {
+  const v = {
+    ...video,
+    id: "abc123XYZ_-",
+    thumbnails: [
+      { url: "https://i.ytimg.com/vi/abc123XYZ_-/a.jpg", width: 360, height: 202 },
+      { url: "https://i.ytimg.com/vi/abc123XYZ_-/b.jpg", width: 720, height: 404 },
+    ],
+  };
+  const lazy = home.renderVideoCard(v);
+  assert.ok(lazy.includes("srcset="));
+  assert.ok(lazy.includes('sizes="(max-width: 820px)'));
+  assert.ok(lazy.includes('loading="lazy"'));
+  assert.ok(lazy.includes('decoding="async"'));
+  assert.ok(!lazy.includes("fetchpriority"));
+
+  const shelf = home.renderShelf({ title: "S", videos: Array(6).fill(v) }, 0, { eagerFirstRow: true });
+  assert.equal((shelf.match(/loading="eager"/g) || []).length, 4);
+  assert.equal((shelf.match(/fetchpriority="high"/g) || []).length, 4);
+  assert.equal((shelf.match(/loading="lazy"/g) || []).length, 2);
+
+  // Appended pages (no eagerFirstShelf) stay fully lazy.
+  const appended = home.renderFeedShelves([{ title: "S", videos: [v, v] }]);
+  assert.ok(!appended.includes('loading="eager"'));
+  const firstPage = home.renderFeedShelves([{ title: "S", videos: [v, v] }], { eagerFirstShelf: true });
+  assert.equal((firstPage.match(/loading="eager"/g) || []).length, 2);
+});
+
+// --- speed/feature round ---
+test("cards carry a menu button; offline banner links Downloads", () => {
+  const html = home.renderVideoCard(video);
+  assert.ok(html.includes('data-card-menu="abc123"'));
+  assert.ok(home.offlineBannerHtml().includes("#/downloads"));
+  assert.ok(home.getCardVideo("abc123").title.includes("Test"));
+});
+
+test("planCardWindow bounds materialised cards near the viewport", () => {
+  const rects = Array.from({ length: 900 }, (_, i) => ({ top: i * 300, bottom: i * 300 + 300 }));
+  const keep = home.planCardWindow(rects, 900, { maxCards: 480, marginPx: 2200 });
+  assert.ok(keep.size <= 480);
+  assert.ok(keep.has(0) && keep.has(5));
+  assert.ok(!keep.has(899));
+  const small = home.planCardWindow(rects.slice(0, 10), 900, {});
+  assert.equal(small.size, 10);
+});
+
+test("boundFeedDom: 900 cards -> bounded DOM, scroll restore re-materialises", () => {
+  // Minimal fake DOM: cards 300px tall in a scrolling feed.
+  class FakeEl {
+    constructor(cls = "") {
+      this._classes = new Set(cls.split(" ").filter(Boolean));
+      this.classList = {
+        contains: (c) => this._classes.has(c),
+        add: (c) => this._classes.add(c),
+        remove: (c) => this._classes.delete(c),
+      };
+      this.dataset = {};
+      this.style = {};
+      this.parent = null;
+      this._index = 0;
+      this.offsetHeight = 300;
+    }
+    set className(v) { this._classes = new Set(String(v).split(" ").filter(Boolean)); }
+    get className() { return [...this._classes].join(" "); }
+    setAttribute() {}
+    matches() { return false; }
+    getBoundingClientRect() {
+      const top = this._index * 300 - this.parent._scroll;
+      return { top, bottom: top + 300, height: 300 };
+    }
+    replaceWith(next) {
+      next._index = this._index;
+      next.parent = this.parent;
+      const at = this.parent.children.indexOf(this);
+      this.parent.children[at] = next;
+    }
+  }
+  const feed = {
+    children: [],
+    _scroll: 0,
+    querySelectorAll() { return [...this.children]; },
+  };
+  for (let i = 0; i < 900; i++) {
+    const card = new FakeEl("yt-card");
+    card.dataset.videoId = `v${i}`;
+    card._index = i;
+    card.parent = feed;
+    feed.children.push(card);
+  }
+  globalThis.document = { createElement: () => new FakeEl() };
+  const nodesBefore = feed.children.length * 6; // card + thumb/img/body/text/title approx
+  const virtual = home.boundFeedDom(feed, { viewportHeight: () => 900 });
+  const after = virtual.refresh(true);
+  const nodesAfter = after.materialized * 6 + after.spacers;
+  console.log(`virtual feed DOM: ${nodesBefore} nodes before -> ${nodesAfter} after (${after.materialized}/${after.total} cards materialised)`);
+  assert.equal(after.total, 900);
+  assert.ok(after.materialized <= home.VIRTUAL_MAX_CARDS);
+  assert.ok(nodesAfter < nodesBefore / 3);
+  // Scroll deep (back-restore position): that window materialises,
+  // the top dematerialises, total and bound hold.
+  feed._scroll = 500 * 300;
+  const deep = virtual.refresh(true);
+  assert.equal(deep.total, 900);
+  assert.ok(deep.materialized <= home.VIRTUAL_MAX_CARDS);
+  assert.ok(!feed.children[500].classList.contains("yt-card-spacer"));
+  assert.ok(feed.children[0].classList.contains("yt-card-spacer"));
+  assert.equal(feed.children[500].dataset.videoId, "v500");
+  virtual.destroy();
+  delete globalThis.document;
+});
+
+test("search filters UI renders groups and applies client-side", () => {
+  const html = search.renderSearchFilters({ date: "week", duration: "short", type: "video", sort: "views" }, true);
+  for (const label of ["Upload date", "Duration", "Type", "Sort by", "This week", "Under 4 minutes", "Apply filters"]) {
+    assert.ok(html.includes(label), label);
+  }
+  assert.ok(html.includes('data-filter-group="sort"'));
+  const page = {
+    videos: [
+      { id: "a", title: "A", durationSecs: 100, viewCount: 5, publishedTime: "2 days ago", thumbnails: [] },
+      { id: "b", title: "B", durationSecs: 2000, viewCount: 50, publishedTime: "1 year ago", thumbnails: [] },
+      { id: "c", title: "C", durationSecs: 120, viewCount: 500, publishedTime: "3 days ago", thumbnails: [] },
+    ],
+    channels: [{ id: "UC1", title: "Chan", thumbnails: [] }],
+    playlists: [],
+  };
+  const filtered = search.applySearchFilters(page, { date: "week", duration: "short", type: "video", sort: "views" });
+  assert.deepEqual(filtered.videos.map((v) => v.id), ["c", "a"]);
+  assert.equal(filtered.channels.length, 0);
+  const rendered = search.renderSearchPage(page, "x", { type: "channel" });
+  assert.ok(rendered.includes("Filters (1)"));
+  assert.ok(!rendered.includes('data-video-id="a"'));
+  assert.deepEqual(search.normalizeSearchFilters({ date: "bogus", sort: "views" }), {
+    date: "", duration: "", type: "", sort: "views",
+  });
 });

@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 use crate::youtube::clients::WEB;
 use crate::youtube::error::YtError;
 use crate::youtube::innertube::InnertubeClient;
-use crate::youtube::models::Video;
+use crate::youtube::models::{ExportedChannel, SubscriptionsExport, SubscriptionsImport, Video};
 use crate::youtube::sanitize::strip_ads;
 use crate::youtube::session::Session;
 
@@ -58,6 +58,82 @@ pub async fn subscriptions(client: &InnertubeClient, session: Option<&Session>) 
     Ok(videos)
 }
 
+/// Parses subscribed channels from a `FEchannels` response
+/// (`gridChannelRenderer` / `channelRenderer` / channel lockups).
+pub fn parse_subscribed_channels(resp: &Value) -> Vec<ExportedChannel> {
+    fn walk(v: &Value, out: &mut Vec<ExportedChannel>) {
+        match v {
+            Value::Object(map) => {
+                for key in ["gridChannelRenderer", "channelRenderer"] {
+                    if let Some(child) = map.get(key) {
+                        if let Some(channel) = crate::youtube::parse::parse_channel_item(&json!({key: child})) {
+                            push_channel(out, channel.id, channel.title, channel.handle);
+                        }
+                    }
+                }
+                if let Some(lockup) = map.get("lockupViewModel") {
+                    if lockup.get("contentType").and_then(Value::as_str) == Some("LOCKUP_CONTENT_TYPE_CHANNEL") {
+                        if let Some(id) = lockup.get("contentId").and_then(Value::as_str) {
+                            let title = crate::youtube::parse::text_of(&lockup["metadata"]["lockupMetadataViewModel"]["title"]);
+                            push_channel(out, id.to_owned(), title, String::new());
+                        }
+                    }
+                }
+                for (k, child) in map {
+                    if matches!(k.as_str(), "gridChannelRenderer" | "channelRenderer" | "lockupViewModel") {
+                        continue;
+                    }
+                    walk(child, out);
+                }
+            }
+            Value::Array(items) => items.iter().for_each(|x| walk(x, out)),
+            _ => {}
+        }
+    }
+    fn push_channel(out: &mut Vec<ExportedChannel>, id: String, title: String, handle: String) {
+        if id.is_empty() || out.iter().any(|c| c.channel_id == id) {
+            return;
+        }
+        let url = format!("https://www.youtube.com/channel/{id}");
+        out.push(ExportedChannel { channel_id: id, title, handle, url });
+    }
+    let mut out = Vec::new();
+    walk(&resp["contents"], &mut out);
+    out
+}
+
+/// The signed-in account's subscribed channels, as an export document
+/// the frontend can save to a file (import/export, feature 33).
+pub async fn export_subscriptions(client: &InnertubeClient, session: Option<&Session>) -> Result<SubscriptionsExport, YtError> {
+    let session = session.ok_or(YtError::NotSignedIn)?;
+    let mut resp = client.call(&WEB, "browse", json!({"browseId": "FEchannels"}), Some(session)).await?;
+    strip_ads(&mut resp);
+    let exported_at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    Ok(SubscriptionsExport { exported_at, channels: parse_subscribed_channels(&resp) })
+}
+
+/// Subscribes the account to `channel_ids` (an import file's list).
+/// Sent in batches; a failed batch's ids are reported, not hidden,
+/// and the rest still go through.
+pub async fn import_subscriptions(client: &InnertubeClient, session: Option<&Session>, channel_ids: &[String]) -> Result<SubscriptionsImport, YtError> {
+    let session = session.ok_or(YtError::NotSignedIn)?;
+    let mut ids: Vec<String> = Vec::new();
+    for id in channel_ids {
+        let id = id.trim().to_owned();
+        if !id.is_empty() && !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    let mut result = SubscriptionsImport::default();
+    for batch in ids.chunks(20) {
+        match client.call(&WEB, "subscription/subscribe", json!({"channelIds": batch}), Some(session)).await {
+            Ok(_) => result.subscribed += batch.len() as u32,
+            Err(_) => result.failed_channel_ids.extend(batch.iter().cloned()),
+        }
+    }
+    Ok(result)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -99,5 +175,21 @@ mod tests {
         let client = InnertubeClient::new(reqwest::Client::new());
         let err = subscriptions(&client, None).await.unwrap_err();
         assert!(matches!(err, YtError::NotSignedIn));
+    }
+
+    #[test]
+    fn parses_subscribed_channels_for_export() {
+        let resp = json!({"contents": {"sectionListRenderer": {"contents": [
+            {"itemSectionRenderer": {"contents": [
+                {"gridChannelRenderer": {"channelId": "UC1", "title": {"simpleText": "One"}}},
+                {"channelRenderer": {"channelId": "UC2", "title": {"simpleText": "Two"}, "channelHandleText": {"simpleText": "@two"}}},
+                {"gridChannelRenderer": {"channelId": "UC1", "title": {"simpleText": "One again"}}}
+            ]}}
+        ]}}});
+        let channels = parse_subscribed_channels(&resp);
+        assert_eq!(channels.len(), 2);
+        assert_eq!(channels[0].channel_id, "UC1");
+        assert_eq!(channels[0].url, "https://www.youtube.com/channel/UC1");
+        assert_eq!(channels[1].handle, "@two");
     }
 }

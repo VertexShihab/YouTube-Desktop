@@ -42,6 +42,8 @@
       appVersion: fail,
       // Export logs falls back to a browser download without Rust.
       diagnosticsInfo: fail,
+      diagnosticsLog: fail,
+      startupMark: fail,
       saveLogFile: fail,
       checkUpdate: fail,
       downloadUpdate: fail,
@@ -168,6 +170,13 @@
     // saving the finished log into the user's Downloads folder.
     diagnosticsInfo: function () {
       return invoke('diagnostics_info', {});
+    },
+    // Persisted log tail + previous_crash + startup marks.
+    diagnosticsLog: function () {
+      return invoke('diagnostics_log', {});
+    },
+    startupMark: function (name) {
+      return invoke('startup_mark', { name: String(name || '') });
     },
     saveLogFile: function (filename, content) {
       return invoke('save_log_file', { filename: filename, content: content });

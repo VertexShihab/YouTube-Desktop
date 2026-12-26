@@ -7,7 +7,7 @@
 // Pure helpers are exported for Node tests; DOM functions guard on
 // `document` so importing this module outside a browser is safe.
 
-import { escapeHtml } from "./yt-state.js";
+import { escapeHtml, isIncognito } from "./yt-state.js";
 import { icon } from "./icons.js";
 
 /* ------------------------------ layers ------------------------------ */
@@ -136,15 +136,29 @@ export function openMenu(anchor, items, { width = 252 } = {}) {
   menu.className = "popover yt-menu";
   menu.setAttribute("role", "menu");
   menu.innerHTML = items
-    .map((item, i) =>
-      item.divider
-        ? `<div class="yt-menu-divider"></div>`
-        : `<button type="button" class="yt-menu-item${item.danger ? " danger" : ""}" data-menu-item="${i}" role="menuitem">` +
-          (item.icon ? `<span class="yt-menu-ico">${icon(item.icon, 16)}</span>` : "") +
-          `<span class="yt-menu-label">${escapeHtml(item.label)}</span>` +
-          (item.hint ? `<span class="yt-menu-hint">${escapeHtml(item.hint)}</span>` : "") +
-          `</button>`
-    )
+    .map((item, i) => {
+      if (item.divider) return `<div class="yt-menu-divider"></div>`;
+      if (item.section) return `<div class="yt-menu-section">${escapeHtml(item.section)}</div>`;
+      if (item.header) {
+        const h = item.header;
+        const ava = h.photo
+          ? `<img class="yt-menu-head-ava" src="${escapeHtml(h.photo)}" alt="" />`
+          : initialDisc(h.name || "YouTube");
+        return (
+          `<div class="yt-menu-head">${ava}<div class="yt-menu-head-text">` +
+          `<span class="yt-menu-head-name">${escapeHtml(h.name || "")}</span>` +
+          (h.sub ? `<span class="yt-menu-head-sub">${escapeHtml(h.sub)}</span>` : "") +
+          `</div></div><div class="yt-menu-divider"></div>`
+        );
+      }
+      return (
+        `<button type="button" class="yt-menu-item${item.danger ? " danger" : ""}" data-menu-item="${i}" role="menuitem">` +
+        (item.icon ? `<span class="yt-menu-ico">${icon(item.icon, 16)}</span>` : "") +
+        `<span class="yt-menu-label">${escapeHtml(item.label)}</span>` +
+        (item.hint ? `<span class="yt-menu-hint">${escapeHtml(item.hint)}</span>` : "") +
+        `</button>`
+      );
+    })
     .join("");
   menu.style.position = "fixed";
   menu.style.width = width + "px";
@@ -195,8 +209,7 @@ export function skeletonHome() {
   return (
     `<div class="yt-home">` +
     `<div class="hero sk"><div class="hero-info"><div class="sk-line wide"></div><div class="sk-line"></div><div class="sk-line short"></div></div></div>` +
-    `<div class="section"><div class="sk-line title"></div><div class="yt-shelf-row">${skCards(5)}</div></div>` +
-    `<div class="section"><div class="sk-line title"></div><div class="yt-shelf-row">${skCards(5)}</div></div>` +
+    `<div class="section"><div class="yt-feed-grid">${skCards(8)}</div></div>` +
     `</div>`
   );
 }
@@ -272,6 +285,7 @@ export function errorState({ title = "Something went wrong", message = "", offli
           : "This page couldn't load. Check your connection and try again.")
     )}</p>` +
     `<button type="button" class="btn primary state-retry" data-retry><span class="state-retry-ico">${icon("refresh", 16)}</span><span>${escapeHtml(retryLabel)}</span></button>` +
+    (offline ? `<a class="btn state-downloads" href="#/downloads">Open Downloads</a>` : "") +
     (offline ? `<p class="muted" data-retry-countdown></p>` : "") +
     `</div>`
   );
@@ -323,6 +337,7 @@ export function listRecentSearches(store = storage()) {
 
 export function addRecentSearch(query, store = storage()) {
   const q = String(query || "").trim();
+  if (isIncognito()) return listRecentSearches(store); // incognito: no search history writes
   if (!q) return listRecentSearches(store);
   const list = [q, ...listRecentSearches(store).filter((s) => s.toLowerCase() !== q.toLowerCase())].slice(0, RECENT_MAX);
   try {
@@ -356,6 +371,7 @@ export function listPositions(store = storage()) {
 
 /** Saves progress for a video; finished/near-start videos are dropped. */
 export function savePosition(video, seconds, store = storage()) {
+  if (isIncognito()) return; // incognito: no resume/history writes
   const v = video || {};
   const id = v.id || v.videoId;
   if (!id) return;
@@ -562,4 +578,459 @@ export function paintPage(root) {
       }, { once: true });
     }
   });
+}
+
+/* ------------------------------ updater --------------------------- */
+// Copied from AniFam's updater.js (round 10, reworked round 50) and
+// adapted to the public VertexShihab/YouTube repo and
+// YouTube_<version>_x64-setup.exe asset naming. Carried over:
+//   - result cache: auto-check at most every 6 hours, a fresh cached
+//     "update available" shows with no network, failures back off
+//     exponentially (1 h -> 12 h) and a rate-limit reset is honoured
+//     even by a manual check;
+//   - one shared in-flight check between startup and Settings;
+//   - classified error kinds with a distinct message each (only the
+//     offline kind blames the connection);
+//   - What's new notes in the dialog, Later dismisses for the
+//     session, download progress + Cancel, closing the dialog
+//     mid-download cancels it, a failed download reveals View
+//     release so a renamed asset never loops on Retry.
+// Backend shape (AniFam's check_update result, for the platform
+// worker): window.desktop.checkUpdate() resolves
+//   { current, latest, update_available, download_url,
+//     download_size, download_digest, release_url, notes, os,
+//     error, error_kind, retry_after_secs }
+// and downloadUpdate(url, filename, size, digest) /
+// cancelUpdateDownload() / onUpdateProgress(fn) drive the install.
+// Until that command exists here, the check falls back to the
+// GitHub releases/latest API and builds the same shape; the
+// download then opens the installer/release page for a manual
+// install, and says so.
+
+export const UPDATE_REPO = "VertexShihab/YouTube";
+const UPDATE_CACHE_KEY = "youtube.update-check.v1";
+const UPDATE_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
+const UPDATE_FAIL_BACKOFF_MS = 60 * 60 * 1000;
+const UPDATE_FAIL_BACKOFF_MAX_MS = 12 * 60 * 60 * 1000;
+
+/** -1 / 0 / 1 for dotted numeric versions ("v1.2.0" ok). */
+export function compareVersions(a, b) {
+  const parse = (v) =>
+    String(v || "")
+      .replace(/^v/i, "")
+      .split(".")
+      .map((n) => parseInt(n, 10) || 0);
+  const pa = parse(a);
+  const pb = parse(b);
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+    if ((pa[i] || 0) !== (pb[i] || 0)) return (pa[i] || 0) < (pb[i] || 0) ? -1 : 1;
+  }
+  return 0;
+}
+
+function cleanReleaseNotes(body) {
+  return String(body || "")
+    .split("\n")
+    .map((line) =>
+      line
+        .replace(/^#{1,6}\s+/, "")
+        .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
+        .replace(/[*_`]/g, "")
+        .trimEnd()
+    )
+    .join("\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim()
+    .slice(0, 1500);
+}
+
+/** GitHub releases/latest payload -> AniFam check_update shape. */
+export function parseGithubRelease(data, current) {
+  const latest = String(data?.tag_name || "").replace(/^v/i, "");
+  if (!latest) return null;
+  const assets = Array.isArray(data.assets) ? data.assets : [];
+  const wanted = `YouTube_${latest}_x64-setup.exe`.toLowerCase();
+  const asset =
+    assets.find((a) => String(a?.name || "").toLowerCase() === wanted) ||
+    assets.find((a) => /-setup\.exe$/i.test(a?.name || "")) ||
+    null;
+  return {
+    current: current || "",
+    latest,
+    update_available: !!current && compareVersions(latest, current) > 0,
+    download_url: asset?.browser_download_url || "",
+    download_size: asset?.size || null,
+    download_digest: asset?.digest || null,
+    release_url: data.html_url || `https://github.com/${UPDATE_REPO}/releases/latest`,
+    notes: cleanReleaseNotes(data.body),
+    os: "windows",
+    error: null,
+    error_kind: null,
+    retry_after_secs: null,
+  };
+}
+
+function readUpdateCache() {
+  try {
+    const raw = localStorage.getItem(UPDATE_CACHE_KEY);
+    return raw ? JSON.parse(raw) : null;
+  } catch {
+    return null;
+  }
+}
+function writeUpdateCache(patch) {
+  try {
+    localStorage.setItem(UPDATE_CACHE_KEY, JSON.stringify({ ...(readUpdateCache() || {}), ...patch }));
+  } catch { /* checks simply run uncached */ }
+}
+function recordUpdateOutcome(res) {
+  if (res && !res.error) {
+    writeUpdateCache({ at: Date.now(), failCount: 0, nextAutoAt: 0, rateLimitedUntil: 0, result: res });
+  } else {
+    const prev = readUpdateCache() || {};
+    const failCount = (prev.failCount || 0) + 1;
+    const backoff = Math.min(UPDATE_FAIL_BACKOFF_MS * 2 ** (failCount - 1), UPDATE_FAIL_BACKOFF_MAX_MS);
+    const patch = { failCount, nextAutoAt: Date.now() + backoff };
+    if (res?.error_kind === "rate_limited" && res.retry_after_secs) {
+      patch.rateLimitedUntil = Date.now() + res.retry_after_secs * 1000;
+      patch.nextAutoAt = Math.max(patch.nextAutoAt, patch.rateLimitedUntil);
+    }
+    writeUpdateCache(patch);
+  }
+}
+
+let updateVersionPromise = null;
+export function currentAppVersion() {
+  if (!updateVersionPromise) {
+    updateVersionPromise = (window.desktop?.appVersion?.() || Promise.reject(new Error("no backend")))
+      .then((v) => (v ? String(v) : null))
+      .catch(() => null);
+  }
+  return updateVersionPromise;
+}
+
+async function fetchLatestRelease(current) {
+  let resp;
+  try {
+    resp = await fetch(`https://api.github.com/repos/${UPDATE_REPO}/releases/latest`, {
+      headers: { Accept: "application/vnd.github+json" },
+    });
+  } catch {
+    return { current, error: "Could not reach GitHub — check your connection and try again.", error_kind: "offline" };
+  }
+  if (resp.status === 404) {
+    return { current, error: "No YouTube release was found on GitHub.", error_kind: "not_found" };
+  }
+  if (resp.status === 403 || resp.status === 429) {
+    const reset = Number(resp.headers?.get?.("x-ratelimit-reset")) || 0;
+    const retry = reset ? Math.max(60, reset - Math.floor(Date.now() / 1000)) : 3600;
+    return { current, error: "GitHub is rate-limiting update checks.", error_kind: "rate_limited", retry_after_secs: retry };
+  }
+  if (!resp.ok) {
+    return { current, error: "GitHub is having problems right now — please try again later.", error_kind: "server" };
+  }
+  try {
+    const parsed = parseGithubRelease(await resp.json(), current);
+    return parsed || { current, error: "No YouTube release was found on GitHub.", error_kind: "not_found" };
+  } catch {
+    return { current, error: "The update check failed — please try again later.", error_kind: "server" };
+  }
+}
+
+/** Backend check_update shape is snake_case; tolerate a camelCase
+ *  payload from any bridge by mapping it onto the canonical fields. */
+export function normalizeUpdateResult(res) {
+  if (!res || typeof res !== "object") return res;
+  return {
+    ...res,
+    update_available: res.update_available ?? res.updateAvailable ?? false,
+    download_url: res.download_url ?? res.downloadUrl ?? null,
+    download_size: res.download_size ?? res.downloadSize ?? null,
+    download_digest: res.download_digest ?? res.downloadDigest ?? null,
+    release_url: res.release_url ?? res.releaseUrl ?? null,
+    error_kind: res.error_kind ?? res.errorKind ?? null,
+    retry_after_secs: res.retry_after_secs ?? res.retryAfterSecs ?? null,
+  };
+}
+
+let updateInFlight = null;
+function runUpdateCheck() {
+  if (!updateInFlight) {
+    updateInFlight = (async () => {
+      try {
+        let res = null;
+        // Prefer the backend check_update command (desktop bridge,
+        // then the youtube bridge); GitHub API is only the fallback.
+        const checkers = typeof window !== "undefined"
+          ? [window.desktop?.checkUpdate, window.youtube?.checkUpdate].filter(Boolean)
+          : [];
+        for (const check of checkers) {
+          try {
+            res = normalizeUpdateResult(await check());
+            if (res) break;
+          } catch {
+            res = null; // command not in this build yet: try next
+          }
+        }
+        if (!res) {
+          const current = (await currentAppVersion()) || "";
+          res = await fetchLatestRelease(current);
+        }
+        recordUpdateOutcome(res);
+        return res;
+      } catch (e) {
+        console.warn("update check unavailable:", e);
+        return null;
+      } finally {
+        updateInFlight = null;
+      }
+    })();
+  }
+  return updateInFlight;
+}
+
+function updateDismissed(latest) {
+  try {
+    return sessionStorage.getItem("youtube.update-dismissed") === latest;
+  } catch {
+    return false;
+  }
+}
+function dismissUpdateForSession(latest) {
+  try {
+    sessionStorage.setItem("youtube.update-dismissed", latest || "");
+  } catch { /* ignore */ }
+}
+function maybeShowUpdateDialog(res) {
+  if (!res || res.error || !res.update_available) return false;
+  if (typeof document === "undefined") return false;
+  if (document.getElementById("modal-root")?.hidden === false) return false;
+  if (updateDismissed(res.latest)) return false;
+  showUpdateDialog(res);
+  return true;
+}
+
+let updateAutoChecked = false;
+/** One background check per launch, 4 s in, cache/backoff aware.
+ *  Silent when up to date or when the check fails. */
+export function autoCheckForUpdates() {
+  if (updateAutoChecked || typeof window === "undefined") return;
+  updateAutoChecked = true;
+  setTimeout(async () => {
+    const cache = readUpdateCache();
+    const now = Date.now();
+    if (cache?.result && now - (cache.at || 0) < UPDATE_CACHE_TTL_MS) {
+      const current = await currentAppVersion();
+      if (current && cache.result.current === current) {
+        maybeShowUpdateDialog(cache.result);
+        return;
+      }
+    }
+    if (cache?.nextAutoAt && now < cache.nextAutoAt) return;
+    maybeShowUpdateDialog(await runUpdateCheck());
+  }, 4000);
+}
+
+/** Settings -> About manual check: always fresh, truthful errors. */
+export async function manualCheckForUpdates(btn) {
+  const cache = readUpdateCache();
+  if (cache?.rateLimitedUntil && Date.now() < cache.rateLimitedUntil && !updateInFlight) {
+    const mins = Math.max(1, Math.ceil((cache.rateLimitedUntil - Date.now()) / 60000));
+    toast(`GitHub is rate-limiting update checks — please try again in about ${mins} minute${mins === 1 ? "" : "s"}.`);
+    return null;
+  }
+  const label = btn?.textContent;
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "Checking…";
+  } else if (!updateInFlight) {
+    toast("Checking for updates…");
+  }
+  try {
+    const res = await runUpdateCheck();
+    if (!res) {
+      toast("Update check is not available in this build.");
+      return null;
+    }
+    if (res.error) {
+      console.warn("update check failed:", res.error_kind, res.error);
+      toast(updateErrorMessage(res), 5200);
+      return res;
+    }
+    if (!res.update_available) {
+      toast(res.current ? `You're up to date — YouTube ${res.current}` : `Latest release is YouTube ${res.latest || ""}`);
+      return res;
+    }
+    showUpdateDialog(res);
+    return res;
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = label || "Check for updates";
+    }
+  }
+}
+
+export function updateErrorMessage(res) {
+  switch (res?.error_kind) {
+    case "offline":
+      return res.error || "Could not reach GitHub — check your connection and try again.";
+    case "rate_limited": {
+      const secs = res.retry_after_secs;
+      if (secs) {
+        const mins = Math.max(1, Math.ceil(secs / 60));
+        return `GitHub is rate-limiting update checks — please try again in about ${mins} minute${mins === 1 ? "" : "s"}.`;
+      }
+      return "GitHub is rate-limiting update checks — please try again later.";
+    }
+    case "server":
+      return res.error || "GitHub is having problems right now — please try again later.";
+    case "not_found":
+      return "No YouTube release was found on GitHub.";
+    default:
+      return res?.error || "The update check failed — please try again later.";
+  }
+}
+
+let updateDialogObserver = null;
+/** What's new sheet: version, release notes, Update now / Later. */
+export function showUpdateDialog(res) {
+  if (typeof document === "undefined" || !res) return;
+  const current = res.current || "";
+  const latest = res.latest || "";
+  const filename = (res.download_url || "").split("/").pop() || `YouTube_${latest}_x64-setup.exe`;
+  const canDownload = !!(res.download_url && window.desktop?.downloadUpdate);
+  let downloading = false;
+  let closeDialog = () => {};
+
+  const bodyHtml =
+    `<p class="m-sub">YouTube ${escapeHtml(latest)} is available — you're on ${escapeHtml(current)}.</p>` +
+    (res.notes
+      ? `<p class="m-sub yt-update-notes" style="white-space:pre-line">${escapeHtml(res.notes)}</p>`
+      : "") +
+    `<div class="upd-bar" id="yt-upd-bar" hidden><div class="upd-fill" id="yt-upd-fill"></div></div>` +
+    `<p class="upd-status" id="yt-upd-status" hidden></p>` +
+    `<p class="form-error" id="yt-upd-error" hidden></p>`;
+
+  const actions = [];
+  if (canDownload || res.download_url || res.release_url) {
+    actions.push({
+      label: canDownload ? "Update now" : "Download installer",
+      primary: true,
+      onClick: () => {
+        if (!canDownload) {
+          // No in-app installer in this build: manual install.
+          window.desktop?.openExternal?.(res.download_url || res.release_url);
+          dismissUpdateForSession(latest);
+          return true;
+        }
+        if (downloading) return false;
+        downloading = true;
+        const bar = document.getElementById("yt-upd-bar");
+        const fill = document.getElementById("yt-upd-fill");
+        const prog = document.getElementById("yt-upd-status");
+        const err = document.getElementById("yt-upd-error");
+        const buttons = document.querySelectorAll("#modal-root [data-modal-action]");
+        const updateBtn = buttons[0];
+        const laterBtn = buttons[buttons.length - 1];
+        if (updateBtn) updateBtn.disabled = true;
+        if (laterBtn) laterBtn.textContent = "Cancel";
+        if (err) err.hidden = true;
+        if (bar) bar.hidden = false;
+        if (fill) fill.style.width = "0%";
+        if (prog) {
+          prog.hidden = false;
+          prog.textContent = "Downloading installer…";
+        }
+        const unlisten = window.desktop?.onUpdateProgress?.((p) => {
+          const total = p?.total;
+          const done = p?.downloaded || 0;
+          const pct = total ? Math.min(100, Math.round((done / total) * 100)) : 0;
+          if (fill) fill.style.width = `${pct}%`;
+          if (prog) {
+            prog.textContent = total
+              ? `Downloading installer… ${pct}%`
+              : `Downloading installer… ${(done / 1048576).toFixed(1)} MB`;
+            if (pct >= 100) prog.textContent = "Launching installer…";
+          }
+        });
+        window.desktop
+          .downloadUpdate(res.download_url, filename, res.download_size || null, res.download_digest || null)
+          .then(() => {
+            if (prog) prog.textContent = "Launching installer…";
+          })
+          .catch((e) => {
+            const message = typeof e === "string" ? e : e?.message;
+            if (bar) bar.hidden = true;
+            if (message === "cancelled") {
+              if (prog) {
+                prog.hidden = false;
+                prog.textContent = "Download cancelled.";
+              }
+              if (updateBtn) updateBtn.textContent = "Update now";
+            } else {
+              if (prog) prog.hidden = true;
+              if (err) {
+                err.textContent = message || "The download failed. Please try again.";
+                err.hidden = false;
+              }
+              if (updateBtn) updateBtn.textContent = "Retry";
+              const releaseBtn = document.getElementById("yt-upd-release");
+              if (releaseBtn) releaseBtn.hidden = false;
+            }
+            if (updateBtn) updateBtn.disabled = false;
+            if (laterBtn) laterBtn.textContent = "Later";
+          })
+          .finally(() => {
+            downloading = false;
+            unlisten?.();
+          });
+        return false; // dialog stays open during the download
+      },
+    });
+  }
+  if (res.release_url) {
+    actions.push({
+      label: "View release",
+      onClick: () => {
+        window.desktop?.openExternal?.(res.release_url);
+        dismissUpdateForSession(latest);
+        return true;
+      },
+    });
+  }
+  actions.push({
+    label: "Later",
+    onClick: () => {
+      if (downloading) {
+        window.desktop?.cancelUpdateDownload?.();
+        return false;
+      }
+      dismissUpdateForSession(latest);
+      return true;
+    },
+  });
+
+  closeDialog = openModal({ title: "Update available", bodyHtml, actions });
+  // The View release escape hatch only appears after a failed
+  // in-app download when both buttons exist (AniFam behaviour);
+  // with a manual download it is a normal action, so only hide it
+  // in the in-app case.
+  if (canDownload && res.release_url && actions.length > 2) {
+    const releaseBtn = document.querySelectorAll("#modal-root [data-modal-action]")[1];
+    if (releaseBtn) {
+      releaseBtn.id = "yt-upd-release";
+      releaseBtn.hidden = true;
+    }
+  }
+  // Esc / backdrop close mid-download cancels the download.
+  updateDialogObserver?.disconnect();
+  const modalRoot = document.getElementById("modal-root");
+  if (modalRoot && typeof MutationObserver !== "undefined") {
+    updateDialogObserver = new MutationObserver(() => {
+      if (downloading && modalRoot.hidden) window.desktop?.cancelUpdateDownload?.();
+    });
+    updateDialogObserver.observe(modalRoot, { attributes: true, attributeFilter: ["hidden"] });
+  }
+  return closeDialog;
 }

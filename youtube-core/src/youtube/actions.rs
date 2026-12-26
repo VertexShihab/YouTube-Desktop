@@ -36,6 +36,9 @@ pub enum Action {
     AddToWatchLater { video_id: String },
     RemoveFromWatchLater { video_id: String },
     AddToPlaylist { video_id: String, playlist_id: String },
+    LikeComment { comment_id: String },
+    RemoveLikeComment { comment_id: String },
+    DislikeComment { comment_id: String },
     RemoveFromPlaylist { video_id: String, playlist_id: String, set_video_id: Option<String> },
 }
 
@@ -46,7 +49,14 @@ impl Action {
         let s = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_owned);
         let need = |k: &str| s(k).ok_or_else(|| YtError::Parse(format!("action {kind} needs {k}")));
         Ok(match kind {
+            // The comments panel sends {"kind":"like","commentId":...}:
+            // a commentId means the comment, a videoId the video.
+            "like" if s("commentId").is_some() => Action::LikeComment { comment_id: need("commentId")? },
             "like" => Action::Like { video_id: need("videoId")? },
+            "likeComment" => Action::LikeComment { comment_id: need("commentId")? },
+            "removeLikeComment" | "unlikeComment" => Action::RemoveLikeComment { comment_id: need("commentId")? },
+            "dislikeComment" => Action::DislikeComment { comment_id: need("commentId")? },
+            "removeLike" | "unlike" if s("commentId").is_some() => Action::RemoveLikeComment { comment_id: need("commentId")? },
             "removeLike" | "unlike" => Action::RemoveLike { video_id: need("videoId")? },
             "dislike" => Action::Dislike { video_id: need("videoId")? },
             "subscribe" => Action::Subscribe { channel_id: need("channelId")? },
@@ -67,6 +77,9 @@ impl Action {
     pub fn request(&self) -> (&'static str, Value) {
         match self {
             Action::Like { video_id } => ("like/like", json!({"target": {"videoId": video_id}})),
+            Action::LikeComment { comment_id } => ("like/like", json!({"target": {"commentId": comment_id}})),
+            Action::RemoveLikeComment { comment_id } => ("like/removelike", json!({"target": {"commentId": comment_id}})),
+            Action::DislikeComment { comment_id } => ("like/dislike", json!({"target": {"commentId": comment_id}})),
             Action::RemoveLike { video_id } => ("like/removelike", json!({"target": {"videoId": video_id}})),
             Action::Dislike { video_id } => ("like/dislike", json!({"target": {"videoId": video_id}})),
             Action::Subscribe { channel_id } => ("subscription/subscribe", json!({"channelIds": [channel_id]})),
@@ -168,5 +181,21 @@ mod tests {
         let client = InnertubeClient::new(reqwest::Client::new());
         let err = act(&client, None, &Action::Like { video_id: "v".into() }).await.unwrap_err();
         assert!(matches!(err, YtError::NotSignedIn));
+    }
+
+    #[test]
+    fn comment_like_from_frontend_shape() {
+        // The comments panel sends {"kind":"like","commentId":...}.
+        let action = Action::from_json(&json!({"kind": "like", "commentId": "c1"})).unwrap();
+        assert_eq!(action, Action::LikeComment { comment_id: "c1".into() });
+        let (ep, body) = action.request();
+        assert_eq!(ep, "like/like");
+        assert_eq!(body, json!({"target": {"commentId": "c1"}}));
+        // Video like is unchanged, explicit kinds work too.
+        assert_eq!(Action::from_json(&json!({"kind": "like", "videoId": "v"})).unwrap(), Action::Like { video_id: "v".into() });
+        assert_eq!(Action::from_json(&json!({"kind": "likeComment", "commentId": "c2"})).unwrap(), Action::LikeComment { comment_id: "c2".into() });
+        let (ep, body) = Action::RemoveLikeComment { comment_id: "c1".into() }.request();
+        assert_eq!(ep, "like/removelike");
+        assert_eq!(body, json!({"target": {"commentId": "c1"}}));
     }
 }

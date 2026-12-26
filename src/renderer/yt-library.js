@@ -4,9 +4,13 @@
 // grid. Downloads live in yt-downloads.js (round 7) and are
 // re-exported here for existing callers/tests.
 
-import { escapeHtml } from "./yt-state.js";
+import {
+  escapeHtml, isIncognito, saveLocalSubscriptions, saveLocalPlaylists,
+} from "./yt-state.js";
+import { readDiskCache, LIBRARY_DISK_KEY, SUBSCRIPTIONS_DISK_KEY } from "./yt-cache.js";
+import { offlineBannerHtml, applyDeArrow } from "./yt-home.js";
 import { renderPlaylistCard, renderVideoRow } from "./yt-search.js";
-import { renderVideoCard, wireHoverPreview } from "./yt-home.js";
+import { renderVideoCard, renderShortCard, wireHoverPreview } from "./yt-home.js";
 import {
   skeletonGridPage,
   skeletonRowsPage,
@@ -122,32 +126,49 @@ export function renderSubscriptionsPage(videos) {
   );
 }
 
-/** Shorts portrait grid; a short opens in the watch player. */
+/** Shorts portrait grid (5 across); a short opens in the watch player. */
 export function renderShortsPage(shorts) {
   const list = Array.isArray(shorts) ? shorts : [];
   return (
     `<div class="yt-page yt-shorts">` +
     `<h1 class="yt-page-title">Shorts</h1>` +
     (list.length
-      ? `<div class="yt-shorts-grid">${list
-          .map((v) => {
-            const thumb = (v.thumbnails || [])[v.thumbnails.length - 1]?.url || "";
-            const views = v.viewCount ? `${Number(v.viewCount).toLocaleString("en-US")} views` : "";
-            return (
-              `<a class="yt-short-card" href="#/watch/${escapeHtml(v.id)}">` +
-              `<div class="yt-short-thumb">${thumb ? `<img src="${escapeHtml(thumb)}" alt="" loading="lazy" />` : ""}</div>` +
-              `<div class="yt-card-title">${escapeHtml(v.title || "")}</div>` +
-              (views ? `<div class="yt-card-meta">${escapeHtml(views)}</div>` : "") +
-              `</a>`
-            );
-          })
-          .join("")}</div>`
+      ? `<div class="yt-shorts-grid">${list.map(renderShortCard).join("")}</div>`
       : emptyState({ iconName: "bolt", title: "No shorts right now", sub: "Shorts from your feed will show up here." })) +
     `</div>`
   );
 }
 
 /* ------------------------------- mounts ----------------------------- */
+
+function diskStore() {
+  try { return typeof localStorage !== "undefined" ? localStorage : null; } catch { return null; }
+}
+const isOfflineNow = () => typeof navigator !== "undefined" && navigator.onLine === false;
+
+function incognitoGate(root, title) {
+  root.innerHTML = `<div class="yt-page">${emptyState({
+    iconName: "shield",
+    title,
+    sub: "Incognito is on, so history is not shown or recorded. Turn it off in Profile or Settings to see it again.",
+  })}</div>`;
+}
+
+/** Paints the disk copy with the offline banner; true when painted. */
+function paintLibraryOffline(root, tab) {
+  const lib = readDiskCache(diskStore(), LIBRARY_DISK_KEY);
+  if (!lib) return false;
+  root.innerHTML = offlineBannerHtml() + renderLibraryPage(lib, tab);
+  paintPage(root);
+  return true;
+}
+function paintSubscriptionsOffline(root) {
+  const videos = readDiskCache(diskStore(), SUBSCRIPTIONS_DISK_KEY);
+  if (!Array.isArray(videos) || !videos.length) return false;
+  root.innerHTML = offlineBannerHtml() + renderSubscriptionsPage(videos);
+  paintPage(root);
+  return true;
+}
 
 function signInGate(root, title, deps) {
   root.innerHTML = `<div class="yt-page">${emptyState({
@@ -167,22 +188,42 @@ function mountError(root, e, retry) {
 /** Mounts the library view on `tab`. Handles the not-signed-in state. */
 export async function mountLibrary(root, deps = {}, tab = "history") {
   const api = deps.youtube || window.youtube;
+  if (isIncognito() && tab === "history") {
+    incognitoGate(root, "History is hidden in incognito");
+    return;
+  }
+  if (isOfflineNow() && paintLibraryOffline(root, tab)) {
+    wireHoverPreview(root, { api, onSave: deps.onSave });
+    return;
+  }
   root.innerHTML = skeletonGridPage("Library");
   try {
     const lib = await api.library();
+    if (Array.isArray(lib?.playlists)) saveLocalPlaylists(lib.playlists);
     root.innerHTML = renderLibraryPage(lib, tab);
     paintPage(root);
-    wireHoverPreview(root, { onSave: deps.onSave });
+    wireHoverPreview(root, { api, onSave: deps.onSave });
+    applyDeArrow(root);
   } catch (e) {
     const msg = e?.message || String(e);
     if (msg.startsWith("not_signed_in:")) signInGate(root, "Sign in to see your library", deps);
-    else mountError(root, e, () => mountLibrary(root, deps, tab));
+    else if (isOfflineError(e) && paintLibraryOffline(root, tab)) {
+      wireHoverPreview(root, { api, onSave: deps.onSave });
+    } else mountError(root, e, () => mountLibrary(root, deps, tab));
   }
 }
 
 /** Mounts the History page (library history tab in its own route). */
 export async function mountHistory(root, deps = {}) {
   const api = deps.youtube || window.youtube;
+  if (isIncognito()) {
+    incognitoGate(root, "History is hidden in incognito");
+    return;
+  }
+  if (isOfflineNow() && paintLibraryOffline(root, "history")) {
+    wireHoverPreview(root, { api, onSave: deps.onSave });
+    return;
+  }
   root.innerHTML = skeletonGridPage("History");
   try {
     const lib = await api.library();
@@ -194,11 +235,14 @@ export async function mountHistory(root, deps = {}) {
         : emptyState({ iconName: "clock", title: "No watch history yet", sub: "Videos you watch while signed in will show up here." })) +
       `</div>`;
     paintPage(root);
-    wireHoverPreview(root, { onSave: deps.onSave });
+    wireHoverPreview(root, { api, onSave: deps.onSave });
+    applyDeArrow(root);
   } catch (e) {
     const msg = e?.message || String(e);
     if (msg.startsWith("not_signed_in:")) signInGate(root, "Sign in to see your history", deps);
-    else mountError(root, e, () => mountHistory(root, deps));
+    else if (isOfflineError(e) && paintLibraryOffline(root, "history")) {
+      wireHoverPreview(root, { api, onSave: deps.onSave });
+    } else mountError(root, e, () => mountHistory(root, deps));
   }
 }
 
@@ -246,16 +290,31 @@ export async function mountPlaylist(root, playlistId, deps = {}) {
 /** Mounts the subscriptions feed. */
 export async function mountSubscriptions(root, deps = {}) {
   const api = deps.youtube || window.youtube;
+  if (isOfflineNow() && paintSubscriptionsOffline(root)) {
+    wireHoverPreview(root, { api, onSave: deps.onSave });
+    return;
+  }
   root.innerHTML = skeletonGridPage("Subscriptions");
   try {
     const videos = await api.subscriptions();
+    // Local channel list for data export (deduped by channel id).
+    const channels = new Map();
+    for (const v of Array.isArray(videos) ? videos : []) {
+      if (v?.channelId && !channels.has(v.channelId)) {
+        channels.set(v.channelId, { id: v.channelId, title: v.channelName || "", thumbnails: v.channelThumbnails });
+      }
+    }
+    if (channels.size) saveLocalSubscriptions([...channels.values()]);
     root.innerHTML = renderSubscriptionsPage(videos);
     paintPage(root);
-    wireHoverPreview(root, { onSave: deps.onSave });
+    wireHoverPreview(root, { api, onSave: deps.onSave });
+    applyDeArrow(root);
   } catch (e) {
     const msg = e?.message || String(e);
     if (msg.startsWith("not_signed_in:")) signInGate(root, "Sign in to see your subscriptions", deps);
-    else mountError(root, e, () => mountSubscriptions(root, deps));
+    else if (isOfflineError(e) && paintSubscriptionsOffline(root)) {
+      wireHoverPreview(root, { api, onSave: deps.onSave });
+    } else mountError(root, e, () => mountSubscriptions(root, deps));
   }
 }
 
@@ -266,13 +325,24 @@ export async function mountShorts(root, deps = {}) {
   try {
     const page = await api.home();
     const shorts = [];
-    for (const shelf of page.shelves || []) {
-      for (const v of shelf.videos || []) {
-        if (v.isShort && !shorts.find((x) => x.id === v.id)) shorts.push(v);
+    const collect = (shelves) => {
+      for (const shelf of shelves || []) {
+        for (const v of shelf.videos || []) {
+          if ((v.isShort || shelf.kind === "shorts") && !shorts.find((x) => x.id === v.id)) shorts.push(v);
+        }
       }
+    };
+    collect(page.shelves);
+    // One continuation page more when the first feed page is thin.
+    if (shorts.length < 15 && page.continuation) {
+      try {
+        const next = await api.homeContinue(page.continuation);
+        collect(next?.shelves);
+      } catch { /* first page shorts still show */ }
     }
     root.innerHTML = renderShortsPage(shorts);
     paintPage(root);
+    wireHoverPreview(root, { api, onSave: deps.onSave });
   } catch (e) {
     mountError(root, e, () => mountShorts(root, deps));
   }

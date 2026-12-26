@@ -4,15 +4,23 @@
     <meta charset="utf-8" />
     <meta
       http-equiv="Content-Security-Policy"
-      content="default-src 'self' tauri: asset:; img-src 'self' https: data: tauri: asset:; media-src 'self' https: blob: asset: http://asset.localhost http://127.0.0.1:*; connect-src 'self' tauri: asset: ipc: http://ipc.localhost https: blob: http://127.0.0.1:*; style-src 'self' 'unsafe-inline'; script-src 'self'; worker-src 'self' blob:;"
+      content="default-src 'self' tauri: asset:; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: asset: http://asset.localhost https://*.ytimg.com https://*.ggpht.com https://*.googleusercontent.com https://dearrow-thumb.ajay.app; media-src 'self' blob: asset: http://asset.localhost http://127.0.0.1:* https://*.googlevideo.com; connect-src 'self' ipc: http://ipc.localhost asset: http://asset.localhost http://127.0.0.1:* blob: https://www.youtube.com https://*.googlevideo.com https://github.com https://api.github.com https://release-assets.githubusercontent.com https://sponsor.ajay.app; font-src 'self' data:; worker-src 'self' blob:; frame-src 'none'; object-src 'none'; base-uri 'self'; form-action 'self'"
     />
     <title>YouTube</title>
     <link rel="icon" type="image/png" href="logo-dark.png" />
     <link rel="preload" href="assets/fonts/inter-Regular.woff2" as="font" type="font/woff2" crossorigin />
     <link rel="preload" href="assets/fonts/dm-sans.woff2" as="font" type="font/woff2" crossorigin />
     <link rel="modulepreload" href="yt-app.js" />
+    <link rel="modulepreload" href="yt-home.js" />
+    <link rel="modulepreload" href="yt-cache.js" />
     <link rel="modulepreload" href="theme.js" />
     <link rel="modulepreload" href="accent.js" />
+    <link rel="preconnect" href="https://i.ytimg.com" />
+    <link rel="preconnect" href="https://yt3.ggpht.com" />
+    <link rel="preconnect" href="https://www.youtube.com" />
+    <link rel="preconnect" href="https://youtubei.googleapis.com" />
+    <!-- googlevideo stream hosts are per-stream (rr*---sn-*.googlevideo.com) and mostly reached through the loopback proxy, so there is no fixed host to preconnect. -->
+    <link rel="dns-prefetch" href="https://sponsor.ajay.app" />
     <link rel="stylesheet" href="styles.css" />
     <link rel="stylesheet" href="styles-auth.css" />
     <link rel="stylesheet" href="styles-glass.css" />
@@ -79,6 +87,7 @@
             <div id="suggest" hidden data-tauri-drag-region="false"></div>
           </form>
           <span class="topbar-flex" aria-hidden="true"></span>
+          <span id="incognito-chip" class="net incognito-chip" hidden title="Incognito is on: history, searches and resume positions are not recorded">Incognito</span>
           <span id="net" class="net" hidden>Offline</span>
           <button id="theme-btn" class="icon-btn" type="button" title="Switch theme" aria-label="Switch theme"></button>
           <div class="top-right-cluster" role="group" aria-label="Account and window controls">
@@ -92,6 +101,10 @@
           </div>
         </header>
 
+        <div id="offline-banner" class="yt-offline-banner" role="status" hidden>
+          <span>You're offline. Saved videos and downloads still work.</span>
+          <a class="btn small" href="#/downloads">Downloads</a>
+        </div>
         <main id="view"><div class="loader">Loading…</div></main>
       </div>
     </div>
@@ -165,7 +178,8 @@
       </div>
     </div>
 
-    <script src="vendor/hls.min.js"></script>
+    <!-- hls.js (610 KB) loads on demand via window.__loadHls()
+         in yt-bridge.js; most sessions never parse it. -->
     <script src="tauri-bridge.js"></script>
     <script src="yt-bridge.js"></script>
     <script type="module" src="yt-app.js"></script>

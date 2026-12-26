@@ -11,10 +11,12 @@
 //! `jsc.rs` + `assets/ejs/` (the QuickJS EJS player solver), the `SAPISIDHASH`
 //! session signing in `session.rs`, and the WebView2 sign-in window in `login.rs`.
 
+pub mod account;
 pub mod actions;
 pub mod channel;
 pub mod clients;
 pub mod comments;
+pub mod dearrow;
 pub mod downloads;
 pub mod error;
 pub mod home;
@@ -22,6 +24,7 @@ pub mod innertube;
 pub mod jsc;
 pub mod library;
 pub mod login;
+pub mod markers;
 pub mod models;
 pub mod parse;
 pub mod player;

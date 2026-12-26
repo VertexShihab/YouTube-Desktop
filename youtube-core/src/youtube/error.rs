@@ -5,7 +5,10 @@
 //! refused video, a needed sign-in and a dead stream.
 
 /// What went wrong in a YouTube call.
-#[derive(Debug, thiserror::Error)]
+///
+/// `Clone` so an in-flight de-duplicated call can hand the same error to
+/// every waiter (see `innertube.rs`).
+#[derive(Clone, Debug, thiserror::Error)]
 pub enum YtError {
     /// The request couldn't be sent or the connection failed.
     #[error("network error: {0}")]

@@ -8,15 +8,26 @@
 // `renderWatchHeader`, `renderWatchDescription`, `renderRelatedVideo`
 // and `linkifyDescription` are pure and unit tested with Node.
 
-import { escapeHtml, formatDuration, formatViews, bestThumbnail, state } from "./yt-state.js";
+import { escapeHtml, formatDuration, formatViews, bestThumbnail, state, youtubeQueue, isIncognito } from "./yt-state.js";
 import { icon } from "./icons.js";
-import { qualityOptions } from "./yt-player.js";
+import { qualityOptions, normalizeChapters, chapterAt } from "./yt-player.js";
 import { mountComments } from "./yt-comments.js";
 import { skeletonWatch, errorState, wireStateActions, isOfflineError, savePosition, toast as shellToast, initialDisc } from "./yt-shell.js";
-import { openSession, closeSession, enterMini, hasSession, currentVideoId, bindMediaSession, playerVideo } from "./yt-chrome.js";
+import { openSession, closeSession, enterMini, hasSession, currentVideoId, bindMediaSession, playerVideo, queueStep } from "./yt-chrome.js";
 import { openDownloadModal } from "./yt-downloads.js";
 
 export { qualityOptions };
+export { youtubeQueue };
+
+/** Incognito now: state flag, with the sessionStorage flag as the
+ *  source of truth if the app toggle raced this mount. */
+export function incognitoNow() {
+  try {
+    if (typeof sessionStorage !== "undefined" &&
+        sessionStorage.getItem("yt.incognito") === "on") return true;
+  } catch { /* ignore */ }
+  return isIncognito();
+}
 
 const pill = (id, iconName, label, extra = "") =>
   `<button type="button" class="wp-pill" id="${id}" ${extra}>` +
@@ -46,7 +57,7 @@ export function renderWatchHeader(details) {
     pill("yt-like", "thumbUp", likeLabel, `data-video-id="${escapeHtml(d.id || "")}" title="Like"`) +
     pill("yt-dislike", "thumbDown", "Dislike", `title="Dislike"`) +
     pill("yt-share", "share", "Share", `title="Copy link"`) +
-    pill("yt-save", "bookmark", "Save", `data-video-id="${escapeHtml(d.id || "")}" title="Save to Watch later"`) +
+    pill("yt-save", "bookmark", "Save", `data-video-id="${escapeHtml(d.id || "")}" title="Save to playlist" aria-haspopup="dialog"`) +
     pill("yt-download", "download", "Download", `data-video-id="${escapeHtml(d.id || "")}"`) +
     `</div></div>` +
     `<span class="yt-dl-progress" id="yt-dl-progress"></span>`
@@ -139,6 +150,178 @@ function autoplayPref() {
   try { return localStorage.getItem("yt.autoplay-next") !== "off"; } catch { return true; }
 }
 
+/** The Up next / queue id autoplay would play after `videoId`, or null. */
+export function nextPrefetchId(queue, videoId) {
+  const next = queueStep(queue, videoId, 1);
+  return next && next.id && next.id !== videoId ? next.id : null;
+}
+
+/**
+ * Prefetch one watch page through the bridge contract
+ * `prefetchWatch(videoId, maxHeight, sponsorBlock)` (research item
+ * 8), at most once per id in `seen`. A bridge without the method,
+ * a repeat id, or a failing prefetch is a quiet no-op: prefetch
+ * must never disturb the video that is playing. Returns whether a
+ * prefetch was actually started.
+ */
+export function prefetchNextVideo(api, videoId, { maxHeight, sponsorBlock, seen } = {}) {
+  if (!videoId || !api || typeof api.prefetchWatch !== "function") return false;
+  if (seen) {
+    if (seen.has(videoId)) return false;
+    seen.add(videoId);
+  }
+  try {
+    const p = api.prefetchWatch(videoId, maxHeight, sponsorBlock);
+    if (p && typeof p.catch === "function") p.catch(() => {});
+  } catch {
+    return false;
+  }
+  return true;
+}
+
+
+/* ---------------- queue (Feature 6, UI part) ----------------
+   The canonical queue is yt-state's window.youtubeQueue (item
+   {id,title,channelName,channelId,thumb,durationSecs,isShort},
+   state {items,currentId,currentIndex,repeat,shuffle}, API
+   list/add/playNext/remove/clear/move/next/previous/setRepeat/
+   toggleShuffle/subscribe). This module only renders it in the
+   Up next column and folds it into the session queue autoplay
+   walks. Repeat-one/shuffle-next need chrome's ended handler to
+   consult youtubeQueue.next() (integration note); repeat-all is
+   covered by the effective queue appending the queue again. */
+
+/**
+ * The session queue autoplay walks, from the canonical queue
+ * state: current, then queued items after the current one (or all
+ * queued items when the current video is not queued), then
+ * related. Repeat-all appends the whole queue once more.
+ */
+export function effectiveQueue(current, queueState, related) {
+  const q = queueState || { items: [], currentIndex: -1, repeat: "off" };
+  const items = Array.isArray(q.items) ? q.items : [];
+  const at = items.findIndex((v) => v && current && v.id === current.id);
+  const upcoming = at >= 0 ? items.slice(at + 1) : items;
+  const seen = new Set();
+  const out = [];
+  const push = (v) => {
+    if (!v || !v.id || seen.has(v.id)) return;
+    seen.add(v.id);
+    out.push(v);
+  };
+  push(current);
+  upcoming.forEach(push);
+  (related || []).forEach(push);
+  if (q.repeat === "all") {
+    items.forEach((v) => { if (v && v.id && v.id !== current?.id) out.push(v); });
+  }
+  return out;
+}
+
+/** Queue panel for the Up next column (empty string when no queue). */
+export function renderQueuePanel(queue) {
+  const q = queue || { items: [], repeat: "off", shuffle: false, currentId: null };
+  if (!q.items.length) return "";
+  const repeatLabel = q.repeat === "all" ? "Repeat all" : q.repeat === "one" ? "Repeat one" : "Repeat off";
+  const rows = q.items.map((v, i) => {
+    const thumb = v.thumb || bestThumbnail(v.thumbnails, 360);
+    const isCurrent = q.currentId && v.id === q.currentId;
+    return (
+      `<div class="yt-queue-row${isCurrent ? " on" : ""}" data-queue-id="${escapeHtml(v.id)}" data-queue-index="${i}">` +
+      `<a class="yt-queue-main" href="#/watch/${escapeHtml(v.id)}">` +
+      `<span class="yt-queue-no">${i + 1}</span>` +
+      (thumb ? `<span class="yt-queue-thumb"><img src="${escapeHtml(thumb)}" alt="" loading="lazy" /></span>` : "") +
+      `<span class="yt-queue-text"><span class="yt-queue-title">${escapeHtml(v.title || v.id)}</span>` +
+      (v.channelName ? `<span class="yt-queue-meta">${escapeHtml(v.channelName)}${isCurrent ? " · Now playing" : ""}</span>` : "") +
+      `</span></a>` +
+      `<span class="yt-queue-acts">` +
+      `<button type="button" class="yt-queue-btn" data-queue-move="-1" title="Move up" aria-label="Move up" ${i === 0 ? "disabled" : ""}>${icon("chevronUp", 14)}</button>` +
+      `<button type="button" class="yt-queue-btn" data-queue-move="1" title="Move down" aria-label="Move down" ${i === q.items.length - 1 ? "disabled" : ""}>${icon("chevronDown", 14)}</button>` +
+      `<button type="button" class="yt-queue-btn" data-queue-remove title="Remove from queue" aria-label="Remove from queue">${icon("close", 14)}</button>` +
+      `</span></div>`
+    );
+  }).join("");
+  return (
+    `<section class="yt-queue-panel" aria-label="Queue">` +
+    `<div class="wp-panel-head yt-queue-head"><h2>Queue</h2><span class="yt-queue-count">${q.items.length}</span>` +
+    `<span class="grow"></span>` +
+    `<button type="button" class="yt-queue-toggle${q.shuffle ? " on" : ""}" id="yt-queue-shuffle" aria-pressed="${!!q.shuffle}" title="Shuffle queue">Shuffle</button>` +
+    `<button type="button" class="yt-queue-toggle${q.repeat !== "off" ? " on" : ""}" id="yt-queue-repeat" title="Repeat mode">${repeatLabel}</button>` +
+    `<button type="button" class="yt-queue-toggle" id="yt-queue-clear" title="Clear queue">Clear</button>` +
+    `</div>${rows}</section>`
+  );
+}
+
+/* ---------------- save to playlist (Feature 8) ---------------- */
+
+/**
+ * Normalises a playlist list payload (array, {playlists:[...]},
+ * library page, ...) into [{id, title, videoCount, contains}]
+ * for `videoId`. Watch later (WL) is always present first.
+ */
+export function normalizePlaylists(payload, videoId) {
+  let raw = payload;
+  if (raw && !Array.isArray(raw)) raw = raw.playlists || raw.items || raw.lists || [];
+  const out = [];
+  const seen = new Set();
+  for (const p of Array.isArray(raw) ? raw : []) {
+    if (!p || typeof p !== "object") continue;
+    const id = String(p.id ?? p.playlistId ?? "");
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    const videos = p.videos || p.items || null;
+    const contains = !!(p.containsVideo ?? p.hasVideo ?? p.checked ?? p.selected ?? p.isSaved ??
+      (Array.isArray(videos) && videoId && videos.some((v) => v && v.id === videoId)));
+    out.push({
+      id,
+      title: String(p.title ?? p.name ?? (id === "WL" ? "Watch later" : "Playlist")),
+      videoCount: p.videoCount ?? p.count ?? (Array.isArray(videos) ? videos.length : null),
+      contains,
+    });
+  }
+  if (!seen.has("WL")) out.unshift({ id: "WL", title: "Watch later", videoCount: null, contains: false });
+  else out.sort((a, b) => (a.id === "WL" ? -1 : b.id === "WL" ? 1 : 0));
+  return out;
+}
+
+/** The save-to-playlist picker body. */
+export function renderSavePicker(playlists, { note = "", creating = true } = {}) {
+  const rows = (playlists || []).map((p) =>
+    `<button type="button" class="yt-save-row${p.contains ? " on" : ""}" data-playlist-id="${escapeHtml(p.id)}" aria-pressed="${!!p.contains}">` +
+    `<span class="yt-save-check">${p.contains ? icon("check", 14) : ""}</span>` +
+    `<span class="yt-save-name">${escapeHtml(p.title)}</span>` +
+    (p.videoCount != null ? `<span class="yt-save-count">${escapeHtml(String(p.videoCount))}</span>` : "") +
+    `</button>`
+  ).join("");
+  return (
+    `<div class="yt-save-head"><strong>Save to playlist</strong>` +
+    `<button type="button" class="yt-save-close" aria-label="Close">${icon("close", 14)}</button></div>` +
+    (note ? `<div class="yt-save-note">${escapeHtml(note)}</div>` : "") +
+    `<div class="yt-save-list">${rows}</div>` +
+    (creating
+      ? `<div class="yt-save-create"><input type="text" class="yt-save-new-name" placeholder="New playlist name" maxlength="150" aria-label="New playlist name" />` +
+        `<button type="button" class="wp-pill yt-save-create-btn">Create</button></div>`
+      : "")
+  );
+}
+
+/* ---------------- chapters panel (Speed 20) ---------------- */
+
+/** Chapter list panel (AniFam panel geometry), click to seek. */
+export function renderChapterList(chapters, activeStart) {
+  const list = Array.isArray(chapters) ? chapters : [];
+  if (!list.length) return "";
+  const rows = list.map((c) =>
+    `<button type="button" class="yt-chapter-row${activeStart === c.start ? " on" : ""}" data-chapter-start="${c.start}">` +
+    `<span class="yt-chapter-time">${escapeHtml(formatDuration(c.start))}</span>` +
+    `<span class="yt-chapter-title">${escapeHtml(c.title)}</span></button>`
+  ).join("");
+  return (
+    `<section class="wp-panel yt-chapters" aria-label="Chapters">` +
+    `<div class="wp-panel-head"><h2>Chapters</h2></div>${rows}</section>`
+  );
+}
+
 /**
  * Mounts the watch page for `videoId` into `root`.
  * deps: { youtube, startAt, listId, onTitle(details), onBackdrop(v) }
@@ -169,13 +352,20 @@ export async function mountWatch(root, videoId, deps = {}) {
     return { stop() {} };
   }
   state.watch = watch;
-  if (state.watchHistory[state.watchHistory.length - 1] !== videoId) state.watchHistory.push(videoId);
+  // Incognito: no session history entry for this video.
+  if (!incognitoNow() && state.watchHistory[state.watchHistory.length - 1] !== videoId) {
+    state.watchHistory.push(videoId);
+  }
+  // Incognito: never resume from a stored position.
+  const startAt = incognitoNow() ? 0 : deps.startAt || 0;
 
   const details = watch.details || {};
   deps.onTitle && deps.onTitle(details);
   const thumb = bestThumbnail(details.thumbnails, 1280);
   deps.onBackdrop && deps.onBackdrop({ title: details.title, thumbnail: thumb });
-  const related = Array.isArray(watch.related) ? watch.related : [];
+  const related = (Array.isArray(watch.related) ? watch.related : []).filter(
+    (v, i, a) => v?.id && v.id !== videoId && a.findIndex((x) => x.id === v.id) === i
+  );
 
   // Queue: playlist order when playing from a playlist, else
   // [previous history..., current, ...related] so prev/next and
@@ -188,10 +378,19 @@ export async function mountWatch(root, videoId, deps = {}) {
       if (videos.some((v) => v.id === videoId)) queue = videos;
     } catch { /* related queue below */ }
   }
+  // Canonical queue: if this video is queued, it is the current one.
+  if (youtubeQueue.list().some((v) => v.id === videoId)) youtubeQueue.setCurrent(videoId);
+  const userQueue = youtubeQueue.getState();
   if (!queue) {
-    const hist = state.watchHistory.slice(0, -1).slice(-1).map((id) => ({ id, title: "Previous video" }));
-    queue = [...hist, { id: videoId, title: details.title || "" }, ...related];
+    const hist = incognitoNow() ? []
+      : state.watchHistory.slice(0, -1).slice(-1).map((id) => ({ id, title: "Previous video" }));
+    queue = [
+      ...hist.filter((v) => v.id !== videoId),
+      ...effectiveQueue({ id: videoId, title: details.title || "" }, userQueue, related),
+    ];
   }
+  const chapters = normalizeChapters(
+    watch.chapters || details.chapters, details.durationSecs || 0);
 
   let autoplay = autoplayPref();
   root.innerHTML =
@@ -206,11 +405,15 @@ export async function mountWatch(root, videoId, deps = {}) {
     `</div>` +
     renderWatchHeader(details) +
     renderWatchDescription(details.description) +
+    `<div id="yt-chapters-host">${renderChapterList(chapters)}</div>` +
     `<div id="yt-comments-root" class="yt-comments-root"></div>` +
     `</div>` +
     `<aside class="wp-side">` +
+    `<div id="yt-queue-host">${renderQueuePanel(userQueue)}</div>` +
     renderUpNextHead(autoplay) +
-    related.map(renderRelatedVideo).join("") +
+    (related.length
+      ? related.map(renderRelatedVideo).join("")
+      : `<div class="yt-upnext-empty">No related videos came back for this video. Autoplay has nothing to play next.</div>`) +
     `</aside></div>`;
 
   const slot = root.querySelector("#yt-player-slot");
@@ -234,9 +437,13 @@ export async function mountWatch(root, videoId, deps = {}) {
     streams: Array.isArray(watch.streams) ? watch.streams : [],
     subtitles: Array.isArray(watch.subtitles) ? watch.subtitles : [],
     sponsorSegments: Array.isArray(watch.sponsorSegments) ? watch.sponsorSegments : [],
+    audioTracks: Array.isArray(watch.audioTracks) ? watch.audioTracks : [],
+    storyboard: watch.storyboard || watch.storyboardSpec || null,
+    chapters,
+    heatmap: watch.heatmap || watch.mostReplayed || null,
     queue,
     autoplayNext: autoplay,
-    startAt: deps.startAt || 0,
+    startAt,
     youtube: api,
     onNavigate: navigate,
     onExpand: (id) => { location.hash = `#/watch/${id}`; },
@@ -258,9 +465,57 @@ export async function mountWatch(root, videoId, deps = {}) {
     durationSecs: details.durationSecs || 0,
     thumb: bestThumbnail(details.thumbnails, 480),
   };
-  const saveNow = () => savePosition(positionVideo, videoEl.currentTime || 0);
+  const saveNow = () => {
+    if (incognitoNow()) return; // no resume/history writes in incognito
+    savePosition(positionVideo, videoEl.currentTime || 0);
+  };
   const positionTimer = setInterval(saveNow, 5000);
   videoEl.addEventListener("pause", saveNow);
+
+  // Next-video prefetch (research item 8): once the current video
+  // is playing stably, warm the autoplay-next watch page in idle
+  // time so auto-next is a swap, not a round trip. Hovering an
+  // Up next row (150 ms intent) prefetches that row instead.
+  // Once per id; a bridge without prefetchWatch is a no-op.
+  const prefetched = new Set();
+  const prefetchTimers = new Set();
+  let prefetchStopped = false;
+  const runPrefetch = (id) => prefetchNextVideo(api, id, {
+    maxHeight: state.maxHeight,
+    sponsorBlock: state.sponsorBlock,
+    seen: prefetched,
+  });
+  const scheduleNextPrefetch = () => {
+    const timer = setTimeout(() => {
+      prefetchTimers.delete(timer);
+      if (prefetchStopped || !autoplay) return;
+      const idle = typeof requestIdleCallback === "function"
+        ? (fn) => requestIdleCallback(fn, { timeout: 3000 })
+        : (fn) => setTimeout(fn, 0);
+      idle(() => {
+        if (prefetchStopped || !autoplay) return;
+        const id = nextPrefetchId(queue, videoId);
+        if (id) runPrefetch(id);
+      });
+    }, 4000);
+    prefetchTimers.add(timer);
+  };
+  const onFirstPlaying = () => scheduleNextPrefetch();
+  if (!videoEl.paused && videoEl.readyState >= 3) scheduleNextPrefetch();
+  else videoEl.addEventListener("playing", onFirstPlaying, { once: true });
+  for (const row of root.querySelectorAll(".wp-rec[data-video-id]")) {
+    let hoverTimer = null;
+    row.addEventListener("mouseenter", () => {
+      hoverTimer = setTimeout(() => {
+        prefetchTimers.delete(hoverTimer);
+        if (!prefetchStopped) runPrefetch(row.dataset.videoId);
+      }, 150);
+      prefetchTimers.add(hoverTimer);
+    });
+    row.addEventListener("mouseleave", () => {
+      if (hoverTimer) { clearTimeout(hoverTimer); prefetchTimers.delete(hoverTimer); hoverTimer = null; }
+    });
+  }
 
   // Autoplay toggle (persisted; the live session reads it at ended).
   const autoBtn = root.querySelector("#yt-autoplay");
@@ -270,6 +525,8 @@ export async function mountWatch(root, videoId, deps = {}) {
     autoBtn.classList.toggle("on", autoplay);
     autoBtn.setAttribute("aria-checked", String(autoplay));
     try { localStorage.setItem("yt.autoplay-next", autoplay ? "on" : "off"); } catch { /* ignore */ }
+    // Turning autoplay on mid-video earns the same next prefetch.
+    if (autoplay && !videoEl.paused) scheduleNextPrefetch();
   });
 
   // Description expand + timestamp seeks.
@@ -293,11 +550,31 @@ export async function mountWatch(root, videoId, deps = {}) {
 
   wireActions(root, { api, details, videoId, streams: session.streams });
   const commentsRoot = root.querySelector("#yt-comments-root");
-  if (commentsRoot) mountComments(commentsRoot, watch.commentsContinuation, { youtube: api });
+  if (commentsRoot) {
+    mountComments(commentsRoot, watch.commentsContinuation, {
+      youtube: api,
+      videoId,
+      signedIn: state.signedIn,
+      account: state.account,
+      toast: shellToast,
+      commentCount: watch.commentsTitle || "",
+      sortContinuations: {
+        top: watch.commentsContinuationTop || watch.commentsTopContinuation || null,
+        newest: watch.commentsContinuationNewest || watch.commentsNewestContinuation || null,
+      },
+    });
+  }
+  wireQueuePanel(root, session, related, videoId, details);
+  wireChapters(root, chapters, videoEl);
 
   return {
     stop(opts = {}) {
+      if (root._ytQueueUnsub) { root._ytQueueUnsub(); root._ytQueueUnsub = null; }
       clearInterval(positionTimer);
+      prefetchStopped = true;
+      for (const timer of prefetchTimers) clearTimeout(timer);
+      prefetchTimers.clear();
+      videoEl.removeEventListener("playing", onFirstPlaying);
       videoEl.removeEventListener("pause", saveNow);
       saveNow();
       if (opts.mini && hasSession() && currentVideoId() === videoId) enterMini();
@@ -355,14 +632,19 @@ function wireActions(root, { api, details, videoId, streams = [] }) {
       shellToast("Link copied");
     } catch { shellToast(url); }
   });
-  saveBtn?.addEventListener("click", async () => {
-    if (saved) { shellToast("Already in Watch later"); return; }
-    try {
-      await api.action({ kind: "addToWatchLater", videoId });
-      saved = true;
-      paint(saveBtn, true, "Saved");
-      shellToast("Saved to Watch later");
-    } catch { shellToast("Sign in to save videos"); }
+  saveBtn?.addEventListener("click", () => {
+    if (root.querySelector(".yt-save-picker")) {
+      root.querySelector(".yt-save-picker").remove();
+      return;
+    }
+    openSavePicker(root, saveBtn, {
+      api,
+      videoId,
+      onSaved: (anySaved) => {
+        saved = anySaved;
+        paint(saveBtn, saved, saved ? "Saved" : "Save");
+      },
+    });
   });
   const dlBtn = root.querySelector("#yt-download");
   dlBtn?.addEventListener("click", () => {
@@ -376,4 +658,211 @@ function wireActions(root, { api, details, videoId, streams = [] }) {
       onStarted: () => paint(dlBtn, true, "Downloading…"),
     });
   });
+}
+
+/** Queue panel wiring: reorder/remove/clear/repeat/shuffle, and
+ *  keeping the live session queue in step with window.youtubeQueue. */
+function wireQueuePanel(root, session, related, videoId, details) {
+  const host = root.querySelector("#yt-queue-host");
+  if (!host) return;
+  const repaint = () => {
+    const q = youtubeQueue.getState();
+    host.innerHTML = renderQueuePanel(q);
+    // Autoplay walks the session queue: refold it in place so a
+    // queue edit mid-video changes what plays next.
+    session.queue = effectiveQueue(
+      { id: videoId, title: details.title || "" }, q, related);
+  };
+  if (root._ytQueueUnsub) root._ytQueueUnsub();
+  root._ytQueueUnsub = youtubeQueue.subscribe(repaint);
+  host.addEventListener("click", (e) => {
+    if (e.target.closest?.("#yt-queue-shuffle")) { youtubeQueue.toggleShuffle(); return; }
+    if (e.target.closest?.("#yt-queue-repeat")) { youtubeQueue.cycleRepeat(); return; }
+    if (e.target.closest?.("#yt-queue-clear")) { youtubeQueue.clear(); return; }
+    const row = e.target.closest?.(".yt-queue-row");
+    if (!row) return;
+    const index = Number(row.dataset.queueIndex);
+    if (e.target.closest?.("[data-queue-remove]")) {
+      e.preventDefault();
+      youtubeQueue.remove(index);
+      return;
+    }
+    const moveBtn = e.target.closest?.("[data-queue-move]");
+    if (moveBtn && !moveBtn.disabled) {
+      e.preventDefault();
+      youtubeQueue.move(index, index + Number(moveBtn.dataset.queueMove));
+    }
+  });
+}
+
+/** Chapter list: click seeks; the playing chapter stays marked. */
+function wireChapters(root, chapters, videoEl) {
+  const host = root.querySelector("#yt-chapters-host");
+  if (!host || !chapters.length) return;
+  host.addEventListener("click", (e) => {
+    const row = e.target.closest?.("[data-chapter-start]");
+    if (!row) return;
+    videoEl.currentTime = Number(row.dataset.chapterStart) + 0.01;
+    videoEl.play().catch(() => {});
+    root.querySelector("#yt-player-slot")?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+  });
+  let activeStart = null;
+  if (videoEl._ytChapterHandler) videoEl.removeEventListener("timeupdate", videoEl._ytChapterHandler);
+  videoEl._ytChapterHandler = () => {
+    const active = chapterAt(chapters, videoEl.currentTime || 0);
+    const start = active ? active.start : null;
+    if (start === activeStart) return;
+    activeStart = start;
+    host.querySelectorAll(".yt-chapter-row").forEach((row) => {
+      row.classList.toggle("on", Number(row.dataset.chapterStart) === start);
+    });
+  };
+  videoEl.addEventListener("timeupdate", videoEl._ytChapterHandler);
+}
+
+/* ---------------- save-to-playlist picker wiring ---------------- */
+
+async function fetchPlaylists(api, videoId) {
+  // Backend playlist-list command is landing; try its likely names,
+  // then the library page that already carries playlists.
+  for (const name of ["playlists", "playlistList", "listPlaylists", "savePlaylists"]) {
+    if (typeof api[name] === "function") {
+      return { playlists: normalizePlaylists(await api[name](videoId), videoId), note: "" };
+    }
+  }
+  if (typeof api.library === "function") {
+    const lib = await api.library();
+    const lists = normalizePlaylists(lib, videoId);
+    if (lists.length > 1) return { playlists: lists, note: "" };
+    return { playlists: lists, note: "No playlists came back yet. Watch later still works." };
+  }
+  return {
+    playlists: normalizePlaylists([], videoId),
+    note: "Playlists are not available from the backend yet. Watch later still works.",
+  };
+}
+
+async function setPlaylistMembership(api, playlist, videoId, add) {
+  if (playlist.id === "WL") {
+    return api.action({ kind: add ? "addToWatchLater" : "removeFromWatchLater", videoId });
+  }
+  if (add && typeof api.addToPlaylist === "function") return api.addToPlaylist(videoId, playlist.id);
+  if (!add && typeof api.removeFromPlaylist === "function") return api.removeFromPlaylist(videoId, playlist.id);
+  return api.action({
+    kind: add ? "addToPlaylist" : "removeFromPlaylist",
+    videoId,
+    playlistId: playlist.id,
+  });
+}
+
+async function createPlaylistVia(api, name, videoId) {
+  if (typeof api.createPlaylist === "function") return api.createPlaylist(name, videoId);
+  if (typeof api.playlistCreate === "function") return api.playlistCreate(name, videoId);
+  if (typeof api.action === "function") {
+    return api.action({ kind: "createPlaylist", title: name, name, videoId });
+  }
+  throw new Error("Creating playlists is not available in this build yet");
+}
+
+/** Opens the picker anchored under the Save pill. */
+function openSavePicker(root, saveBtn, { api, videoId, onSaved }) {
+  root.querySelector(".yt-save-picker")?.remove();
+  const picker = document.createElement("div");
+  picker.className = "yt-save-picker";
+  picker.setAttribute("role", "dialog");
+  picker.setAttribute("aria-label", "Save to playlist");
+  picker.innerHTML = `<div class="yt-save-note">Loading playlists…</div>`;
+  saveBtn.parentElement.appendChild(picker);
+  const close = () => {
+    picker.remove();
+    document.removeEventListener("pointerdown", onOutside, true);
+    document.removeEventListener("keydown", onKey, true);
+  };
+  const onOutside = (e) => {
+    if (!picker.contains(e.target) && e.target !== saveBtn && !saveBtn.contains(e.target)) close();
+  };
+  const onKey = (e) => { if (e.code === "Escape") { e.preventDefault(); close(); } };
+  document.addEventListener("pointerdown", onOutside, true);
+  document.addEventListener("keydown", onKey, true);
+
+  let playlists = normalizePlaylists([], videoId);
+  const paint = (note = "") => {
+    picker.innerHTML = renderSavePicker(playlists, { note });
+    picker.querySelector(".yt-save-close")?.addEventListener("click", close);
+    picker.querySelectorAll(".yt-save-row").forEach((row) => {
+      row.addEventListener("click", async () => {
+        const playlist = playlists.find((p) => p.id === row.dataset.playlistId);
+        if (!playlist || row.disabled) return;
+        row.disabled = true;
+        try {
+          await setPlaylistMembership(api, playlist, videoId, !playlist.contains);
+          playlist.contains = !playlist.contains;
+          shellToast(playlist.contains
+            ? `Saved to ${playlist.title}`
+            : `Removed from ${playlist.title}`);
+          if (onSaved) onSaved(playlists.some((p) => p.contains));
+          paint();
+        } catch (e) {
+          row.disabled = false;
+          shellToast(`Could not update ${playlist.title}: ${e && e.message ? e.message : "sign in first"}`);
+        }
+      });
+    });
+    const createBtn = picker.querySelector(".yt-save-create-btn");
+    const nameInput = picker.querySelector(".yt-save-new-name");
+    const create = async () => {
+      const name = nameInput.value.trim();
+      if (!name) { nameInput.focus(); return; }
+      createBtn.disabled = true;
+      createBtn.textContent = "Creating…";
+      try {
+        const result = await createPlaylistVia(api, name, videoId);
+        const created = normalizePlaylists(
+          [result && typeof result === "object" ? result : { id: result, title: name }], videoId
+        ).find((p) => p.id !== "WL");
+        if (created) {
+          // A create that did not also add the video: add it now,
+          // unless the backend already reports it contained.
+          if (!created.contains) {
+            try {
+              await setPlaylistMembership(api, created, videoId, true);
+              created.contains = true;
+            } catch { /* listed unchecked; user can tap it */ }
+          }
+          playlists = [...playlists, created];
+          shellToast(`Created playlist "${created.title}"`);
+          if (onSaved) onSaved(playlists.some((p) => p.contains));
+        } else {
+          shellToast(`Created playlist "${name}"`);
+        }
+        paint();
+      } catch (e) {
+        createBtn.disabled = false;
+        createBtn.textContent = "Create";
+        shellToast(`Could not create playlist: ${e && e.message ? e.message : String(e)}`);
+      }
+    };
+    createBtn?.addEventListener("click", create);
+    nameInput?.addEventListener("keydown", (e) => {
+      if (e.code === "Enter") { e.preventDefault(); create(); }
+      e.stopPropagation(); // player keys must not fire while typing
+    });
+  };
+  paint();
+  fetchPlaylists(api, videoId)
+    .then(({ playlists: fetched, note }) => {
+      if (!picker.isConnected) return;
+      // Keep any membership toggled while the list was loading.
+      for (const p of fetched) {
+        const local = playlists.find((x) => x.id === p.id);
+        if (local && local.contains) p.contains = true;
+      }
+      playlists = fetched;
+      paint(note);
+    })
+    .catch((e) => {
+      if (!picker.isConnected) return;
+      paint(`Playlists could not be loaded (${e && e.message ? e.message : "error"}). Watch later still works.`);
+    });
+  return picker;
 }

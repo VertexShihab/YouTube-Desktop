@@ -35,6 +35,13 @@ pub struct Video {
     pub description: String,
     pub is_live: bool,
     pub is_short: bool,
+    /// The channel's avatar thumbnails, when the renderer gave them.
+    #[serde(default)]
+    pub channel_thumbnails: Vec<Thumbnail>,
+    /// How much of the video was already watched, 0..1, when YouTube
+    /// reported a resume position (history / continue watching).
+    #[serde(default)]
+    pub resume_progress: Option<f64>,
 }
 
 /// Full metadata of the watched video.
@@ -84,6 +91,102 @@ pub struct StreamChoice {
     pub mime: String,
     /// Unix time (s) the URL expires, when known.
     pub expires_at: Option<u64>,
+    /// The audio track `audioUrl` belongs to (`AudioTrack.id`), when the
+    /// video has named tracks. `None` for progressive/HLS/single-track.
+    #[serde(default)]
+    pub audio_track_id: Option<String>,
+    /// Language code of that track (e.g. `en-US`, `hi`), when known.
+    #[serde(default)]
+    pub audio_language: Option<String>,
+}
+
+/// One audio track of a video (original, manual dub, AI auto-dub or
+/// descriptive), from the player response's `adaptiveFormats[].audioTrack`.
+///
+/// Flags are derived only from fields YouTube sends: `audioTrack.id`
+/// (`<language>.<discriminator>`, e.g. `en-US.4`), `displayName`
+/// (e.g. "English (US) original"), `audioIsDefault`, and the format's
+/// `xtags` (`acont=original|dubbed|dubbed-auto`). A video with a single
+/// unnamed track gets one synthetic track: id `default`, `isOriginal` and
+/// `isDefault` true.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioTrack {
+    pub id: String,
+    /// BCP-47-ish language tag from the id (`en-US`, `zh-Hans`); "" if unknown.
+    pub language_code: String,
+    /// Same tag under the name the player frontend reads.
+    #[serde(default)]
+    pub language: String,
+    /// YouTube's label, e.g. "English (US) original", "Hindi".
+    pub display_name: String,
+    pub is_original: bool,
+    /// A dubbed track (manual or AI). False for the original/descriptive.
+    pub is_dubbed: bool,
+    /// AI auto-dubbed (`xtags` `acont=dubbed-auto`); false when YouTube
+    /// does not say so — never guessed from the language alone.
+    pub is_auto_dubbed: bool,
+    pub is_descriptive: bool,
+    /// YouTube's `audioIsDefault` (may be a dub matching the account locale;
+    /// this app still defaults playback to the original track).
+    pub is_default: bool,
+}
+
+/// One storyboard detail level (a sprite sheet grid of seek-preview stills).
+///
+/// Sheet URL: `urlTemplate` with `$N` replaced by `M<sheetIndex>`
+/// (0-based). Frame for time `t`: `frame = floor(t*1000/intervalMs)`
+/// (when `intervalMs` is 0, spread `frameCount` evenly over the duration);
+/// `sheet = frame / framesPerSheet`, position inside the sheet is
+/// `col = (frame % framesPerSheet) % columns`,
+/// `row = (frame % framesPerSheet) / columns`, each tile `width`×`height`.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct StoryboardLevel {
+    pub level: u32,
+    pub width: u32,
+    pub height: u32,
+    pub frame_count: u32,
+    pub columns: u32,
+    pub rows: u32,
+    pub interval_ms: u64,
+    pub frames_per_sheet: u32,
+    pub sheet_count: u32,
+    /// Signed sheet URL template; replace `$N` with `M0`, `M1`, ...
+    pub url_template: String,
+}
+
+/// The storyboard (seek-preview sprite sheets) of a video.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Storyboard {
+    pub levels: Vec<StoryboardLevel>,
+    /// YouTube's recommended level index, when sent.
+    pub recommended_level: Option<u32>,
+}
+
+/// One chapter of a video.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Chapter {
+    pub title: String,
+    pub start_secs: f64,
+    /// Start of the next chapter (or the duration for the last), when known.
+    pub end_secs: Option<f64>,
+    pub thumbnail_url: Option<String>,
+}
+
+/// One most-replayed heatmap bucket.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct HeatmapPoint {
+    pub start_secs: f64,
+    pub duration_secs: f64,
+    /// `start_secs + duration_secs` (the player frontend reads this).
+    #[serde(default)]
+    pub end_secs: f64,
+    /// 0..1, YouTube's `intensityScoreNormalized`.
+    pub intensity: f64,
 }
 
 /// A SponsorBlock segment.
@@ -107,6 +210,50 @@ pub struct WatchPage {
     pub subtitles: Vec<Subtitle>,
     pub streams: Vec<StreamChoice>,
     pub sponsor_segments: Vec<SponsorSegment>,
+    /// All audio tracks (original first); one entry for single-track videos.
+    #[serde(default)]
+    pub audio_tracks: Vec<AudioTrack>,
+    /// Seek-preview storyboard, when the player response carried one.
+    #[serde(default)]
+    pub storyboard: Option<Storyboard>,
+    /// Chapters (YouTube markers, else description timestamps), in order.
+    #[serde(default)]
+    pub chapters: Vec<Chapter>,
+    /// Most-replayed heatmap buckets, in order; empty when none.
+    #[serde(default)]
+    pub heatmap: Vec<HeatmapPoint>,
+    /// Start (s) of the "Most replayed" peak bucket, when labelled.
+    #[serde(default)]
+    pub most_replayed_peak_secs: Option<f64>,
+    /// First comments page, fetched in parallel with the player when the
+    /// `/next` answer carried a comments token. `None` when comments are
+    /// off or that fetch failed (retry with `commentsContinuation`).
+    #[serde(default)]
+    pub comments: Option<CommentsPage>,
+    /// Alias of `storyboard` under the name the player frontend reads.
+    #[serde(default)]
+    pub storyboard_spec: Option<Storyboard>,
+    /// Alias of `heatmap` under the name the player frontend reads.
+    #[serde(default)]
+    pub most_replayed: Vec<HeatmapPoint>,
+    /// Comments sort continuations from the first page's header.
+    #[serde(default)]
+    pub comments_continuation_top: Option<String>,
+    #[serde(default)]
+    pub comments_continuation_newest: Option<String>,
+}
+
+/// A stream resolution on its own (audio-track switch / 403 recovery):
+/// fresh stream choices for the requested audio track, plus the track
+/// list and storyboard so the player can rebuild its menus.
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct StreamResolution {
+    pub video_id: String,
+    pub streams: Vec<StreamChoice>,
+    pub audio_tracks: Vec<AudioTrack>,
+    pub storyboard: Option<Storyboard>,
+    pub subtitles: Vec<Subtitle>,
 }
 
 /// A comment (or reply).
@@ -128,6 +275,16 @@ pub struct Comment {
     pub reply_count: Option<u64>,
 }
 
+/// One comments sort choice from the section header ("Top", "Newest"):
+/// load it by passing `token` to `yt_comments`.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CommentSortOption {
+    pub label: String,
+    pub token: String,
+    pub selected: bool,
+}
+
 /// One page of comments.
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 #[serde(rename_all = "camelCase")]
@@ -135,6 +292,14 @@ pub struct CommentsPage {
     pub comments: Vec<Comment>,
     pub continuation: Option<String>,
     pub comment_count: String,
+    /// Sort choices from the header (first page only, usually).
+    #[serde(default)]
+    pub sort_options: Vec<CommentSortOption>,
+    /// `createCommentParams` for posting a top-level comment
+    /// (`yt_comment_post`); present on the first page when signed in and
+    /// comments are open. `None` = posting not offered by YouTube here.
+    #[serde(default)]
+    pub create_comment_params: Option<String>,
 }
 
 /// A playlist card.
@@ -169,7 +334,7 @@ pub struct Chip {
 }
 
 /// A shelf (row) of content.
-#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct Shelf {
     pub title: String,
@@ -177,6 +342,26 @@ pub struct Shelf {
     pub playlists: Vec<Playlist>,
     pub channels: Vec<Channel>,
     pub continuation: Option<String>,
+    /// `"videos"` for a normal row, `"shorts"` for a Shorts shelf.
+    #[serde(default = "default_shelf_kind")]
+    pub kind: String,
+}
+
+fn default_shelf_kind() -> String {
+    "videos".to_owned()
+}
+
+impl Default for Shelf {
+    fn default() -> Self {
+        Self {
+            title: String::new(),
+            videos: Vec::new(),
+            playlists: Vec::new(),
+            channels: Vec::new(),
+            continuation: None,
+            kind: default_shelf_kind(),
+        }
+    }
 }
 
 /// The home feed.
@@ -239,6 +424,109 @@ pub struct YtStatus {
     pub channel: Option<String>,
 }
 
+/// The signed-in account's profile, as its account menu shows it, plus the
+/// channels it can act as. Signed out: `signed_in` false, everything else empty.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountInfo {
+    pub signed_in: bool,
+    pub name: Option<String>,
+    pub handle: Option<String>,
+    pub email: Option<String>,
+    /// Avatar photo URL (largest the menu offered).
+    pub photo: Option<String>,
+    pub channel_id: Option<String>,
+    pub channels: Vec<AccountChannel>,
+}
+
+/// One channel the signed-in Google account can act as: its own channel
+/// (`page_id` `None`) or a brand channel it manages.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountChannel {
+    pub name: String,
+    pub handle: Option<String>,
+    /// False when the Google account itself has no YouTube channel yet.
+    pub has_channel: bool,
+    /// Brand channel page id to act as; `None` for the account's own channel.
+    pub page_id: Option<String>,
+    /// Whether the session currently acts as this channel.
+    pub selected: bool,
+    pub photo: Option<String>,
+}
+
+/// Search filters for `yt_search` (all optional; `None`/empty = any).
+/// Encoded into InnerTube's `params` (the web `sp` protobuf) by
+/// `search::encode_params`. Accepted values:
+/// - `sort`: `relevance` | `rating` | `date` | `views`
+/// - `uploadDate`: `hour` | `today` | `week` | `month` | `year`
+/// - `type`: `video` | `channel` | `playlist` | `shorts` | `live`
+/// - `duration`: `short` (<4 min) | `medium` (4–20) | `long` (>20)
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchFilters {
+    #[serde(default)]
+    pub sort: Option<String>,
+    /// Frontend sends this as `date`; `uploadDate` also accepted.
+    #[serde(default, alias = "date")]
+    pub upload_date: Option<String>,
+    #[serde(default, rename = "type")]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub duration: Option<String>,
+}
+
+/// One DeArrow community title/thumbnail candidate.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct DearrowTitle {
+    pub title: String,
+    pub original: bool,
+    pub locked: bool,
+    pub votes: i64,
+}
+
+/// DeArrow branding for a video (opt-in; fetched only when asked).
+/// `title`/`thumbnailTimestamp` are the top community picks (first
+/// non-original entry), `None` when DeArrow has nothing better.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct DearrowBranding {
+    pub video_id: String,
+    pub title: Option<String>,
+    pub thumbnail_timestamp: Option<f64>,
+    pub titles: Vec<DearrowTitle>,
+    pub random_time: Option<f64>,
+    pub video_duration: Option<f64>,
+}
+
+/// One subscribed channel, for export/import.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportedChannel {
+    pub channel_id: String,
+    pub title: String,
+    pub handle: String,
+    pub url: String,
+}
+
+/// The subscriptions export document (frontend writes it to a file).
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SubscriptionsExport {
+    /// Unix seconds when the export was made.
+    pub exported_at: u64,
+    pub channels: Vec<ExportedChannel>,
+}
+
+/// Result of a subscriptions import.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SubscriptionsImport {
+    pub subscribed: u32,
+    pub failed_channel_ids: Vec<String>,
+}
+
 /// One offline download.
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 #[serde(rename_all = "camelCase")]
@@ -252,4 +540,32 @@ pub struct DownloadItem {
     pub duration_secs: u64,
     pub bytes: u64,
     pub complete: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_video_and_shelf_json_still_parse() {
+        let v: Video = serde_json::from_str(r#"{"id":"a","title":"A","channelId":"","channelName":"","thumbnails":[],"durationSecs":0,"viewCount":null,"publishedTime":"","description":"","isLive":false,"isShort":false}"#).unwrap();
+        assert!(v.channel_thumbnails.is_empty());
+        assert_eq!(v.resume_progress, None);
+        let s: Shelf = serde_json::from_str(r#"{"title":"Row","videos":[],"playlists":[],"channels":[],"continuation":null}"#).unwrap();
+        assert_eq!(s.kind, "videos");
+        assert_eq!(Shelf::default().kind, "videos");
+    }
+
+    #[test]
+    fn new_fields_serialize_camel_case() {
+        let v = Video { resume_progress: Some(0.5), channel_thumbnails: vec![Thumbnail { url: "https://x/a.jpg".into(), width: 1, height: 1 }], ..Default::default() };
+        let json = serde_json::to_value(&v).unwrap();
+        assert_eq!(json["resumeProgress"], 0.5);
+        assert_eq!(json["channelThumbnails"][0]["url"], "https://x/a.jpg");
+        let account = AccountInfo { signed_in: true, channels: vec![AccountChannel { name: "Ada".into(), has_channel: true, selected: true, ..Default::default() }], ..Default::default() };
+        let json = serde_json::to_value(&account).unwrap();
+        assert_eq!(json["signedIn"], true);
+        assert_eq!(json["channels"][0]["hasChannel"], true);
+        assert_eq!(json["channels"][0]["pageId"], serde_json::Value::Null);
+    }
 }

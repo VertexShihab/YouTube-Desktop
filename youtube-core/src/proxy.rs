@@ -29,7 +29,8 @@ use crate::headers::MediaHeaders;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::{Arc, OnceLock};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use url::{form_urlencoded, Url};
 
@@ -37,14 +38,190 @@ use url::{form_urlencoded, Url};
 /// Chrome UA the Electron app used as its session fallback (`main.js:6-7`).
 pub const DEFAULT_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
+/* --------------------- user proxy setting (item 34) --------------------- */
+//
+// The renderer had no proxy setting shape to copy, so the backend owns
+// one file: `<app_data>/proxy.json`,
+// `{"enabled": true, "url": "socks5://127.0.0.1:1080"}` (http/https/
+// socks4/socks5/socks5h, optional `user:pass@`). The shell reads it at
+// startup, before any HTTP client is built, and applies it two ways:
+//   1. explicitly, via [`apply_proxy_async`]/[`apply_proxy_blocking`],
+//      on the clients this crate builds itself (both media proxies);
+//   2. through the process environment ([`install_proxy_env`]), because
+//      reqwest's `auto_sys_proxy` (on by default) reads
+//      HTTP_PROXY/HTTPS_PROXY/ALL_PROXY at client-build time — that is
+//      how the InnerTube/stream/download clients built by the shell
+//      pick it up without each builder naming it.
+// SOCKS needs reqwest's `socks` feature; the shell crate enables it and
+// feature unification turns it on for this crate in the app build.
+// Changing the setting therefore applies on next launch (clients and
+// their pools are built once); the shell says so in its reply.
+
+/// File inside the app data directory holding the proxy setting.
+pub const PROXY_FILE: &str = "proxy.json";
+
+/// The saved proxy setting. `url` may carry credentials; never log it
+/// whole — use [`ProxyConfig::redacted`].
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ProxyConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub url: String,
+}
+
+impl Default for ProxyConfig {
+    fn default() -> Self {
+        Self { enabled: false, url: String::new() }
+    }
+}
+
+impl ProxyConfig {
+    /// `scheme://host:port` with any credentials stripped, for logs/UI.
+    pub fn redacted(&self) -> String {
+        match Url::parse(self.url.trim()) {
+            Ok(u) => match u.port() {
+                Some(port) => format!("{}://{}:{}", u.scheme(), u.host_str().unwrap_or("?"), port),
+                None => format!("{}://{}", u.scheme(), u.host_str().unwrap_or("?")),
+            },
+            Err(_) => "<invalid proxy url>".to_string(),
+        }
+    }
+
+    /// The URL to actually use, when enabled and well-formed.
+    pub fn active_url(&self) -> Option<String> {
+        if !self.enabled {
+            return None;
+        }
+        validate_proxy_url(&self.url).ok()
+    }
+}
+
+/// Validate a proxy URL and return it normalised (trimmed). Schemes are
+/// the ones reqwest can speak; a host is required. Port defaults are
+/// reqwest's business (1080 for socks, 80/443 for http/https).
+pub fn validate_proxy_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    let url = Url::parse(trimmed).map_err(|_| "proxy url is not a valid URL".to_string())?;
+    match url.scheme() {
+        "http" | "https" | "socks4" | "socks5" | "socks5h" => {}
+        other => return Err(format!("unsupported proxy scheme \"{other}\" (use http, https or socks5)")),
+    }
+    if url.host_str().is_none_or(|h| h.is_empty()) {
+        return Err("proxy url has no host".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+/// `<app_data>/proxy.json`.
+pub fn proxy_config_path(app_data: &Path) -> PathBuf {
+    app_data.join(PROXY_FILE)
+}
+
+/// Load the saved setting; absent/corrupt reads as disabled (a broken
+/// proxy file must never stop the app from starting).
+pub fn load_proxy_config(app_data: &Path) -> ProxyConfig {
+    std::fs::read(proxy_config_path(app_data))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+/// Save the setting (temp file + rename). Validates first when enabled.
+pub fn save_proxy_config(app_data: &Path, config: &ProxyConfig) -> Result<(), String> {
+    if config.enabled {
+        validate_proxy_url(&config.url)?;
+    }
+    std::fs::create_dir_all(app_data).map_err(|e| format!("cannot create app data folder: {e}"))?;
+    let bytes = serde_json::to_vec_pretty(config).map_err(|e| e.to_string())?;
+    let tmp = app_data.join(format!("{PROXY_FILE}.tmp"));
+    std::fs::write(&tmp, &bytes).map_err(|e| format!("cannot write proxy setting: {e}"))?;
+    std::fs::rename(&tmp, proxy_config_path(app_data))
+        .or_else(|_| std::fs::write(proxy_config_path(app_data), &bytes))
+        .map_err(|e| format!("cannot save proxy setting: {e}"))
+}
+
+/// The proxy URL chosen at startup, read by client builders in this
+/// crate. Set once by the shell before clients exist; a second set
+/// (setup re-checking the real app-data dir) may replace it only while
+/// no client has consumed it — in practice both sets happen before the
+/// first request.
+static ACTIVE_PROXY: Mutex<Option<String>> = Mutex::new(None);
+
+/// Record the startup proxy choice (`None` = direct / system env only).
+pub fn set_active_proxy(url: Option<String>) {
+    if let Ok(mut slot) = ACTIVE_PROXY.lock() {
+        *slot = url;
+    }
+}
+
+/// The startup proxy URL, if one is configured.
+pub fn active_proxy_url() -> Option<String> {
+    ACTIVE_PROXY.lock().ok().and_then(|slot| slot.clone())
+}
+
+/// Apply the active proxy to an async client builder. Explicit proxy
+/// replaces the system-env matcher (`no_proxy` first) so the same proxy
+/// is not consulted twice; with no active proxy the builder is returned
+/// untouched and reqwest's env handling stands.
+pub fn apply_proxy_async(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+    match active_proxy_url().and_then(|url| reqwest::Proxy::all(&url).ok()) {
+        Some(proxy) => builder.no_proxy().proxy(proxy),
+        None => builder,
+    }
+}
+
+/// Blocking-client twin of [`apply_proxy_async`].
+pub fn apply_proxy_blocking(builder: reqwest::blocking::ClientBuilder) -> reqwest::blocking::ClientBuilder {
+    match active_proxy_url().and_then(|url| reqwest::Proxy::all(&url).ok()) {
+        Some(proxy) => builder.no_proxy().proxy(proxy),
+        None => builder,
+    }
+}
+
+/// Publish the configured proxy through the environment so every
+/// reqwest client built afterwards (InnerTube, downloads, update
+/// check) uses it via `auto_sys_proxy`. Loopback is always exempt, so
+/// the media proxy and cast relay are never proxied to themselves.
+/// Returns the redacted form for logging, or `None` when disabled —
+/// in which case any pre-existing environment proxy is left alone
+/// (that is the user's system setting, not ours to clear).
+pub fn install_proxy_env(config: &ProxyConfig) -> Option<String> {
+    let url = config.active_url()?;
+    set_active_proxy(Some(url.clone()));
+    for key in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"] {
+        std::env::set_var(key, &url);
+    }
+    let existing = std::env::var("NO_PROXY").unwrap_or_default();
+    let mut hosts: Vec<&str> = existing.split(',').map(str::trim).filter(|h| !h.is_empty()).collect();
+    for host in ["127.0.0.1", "localhost"] {
+        if !hosts.contains(&host) {
+            hosts.push(host);
+        }
+    }
+    let no_proxy = hosts.join(",");
+    std::env::set_var("NO_PROXY", &no_proxy);
+    std::env::set_var("no_proxy", &no_proxy);
+    Some(config.redacted())
+}
+
 fn http_client() -> &'static reqwest::blocking::Client {
     static CLIENT: OnceLock<reqwest::blocking::Client> = OnceLock::new();
     CLIENT.get_or_init(|| {
-        reqwest::blocking::Client::builder()
-            .timeout(Duration::from_secs(60))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .expect("failed to build proxy HTTP client")
+        apply_proxy_blocking(
+            reqwest::blocking::Client::builder()
+                .timeout(Duration::from_secs(60))
+                .redirect(reqwest::redirect::Policy::none())
+                // One shared client already; keep its idle upstream connections
+                // around for the next segment and probe them with TCP
+                // keep-alive so a dead pooled connection is noticed before
+                // reuse instead of failing a segment fetch.
+                .pool_idle_timeout(Duration::from_secs(90))
+                .pool_max_idle_per_host(8)
+                .tcp_keepalive(Duration::from_secs(60)),
+        )
+        .build()
+        .expect("failed to build proxy HTTP client")
     })
 }
 
@@ -706,6 +883,39 @@ mod tests {
         );
         assert_eq!(strip_token_prefix(&format!("/r/{token}"), token), None);
         assert_eq!(strip_token_prefix("/r//media?u=x", token), None);
+    }
+
+    #[test]
+    fn proxy_config_validation_and_redaction() {
+        assert!(validate_proxy_url("socks5://127.0.0.1:1080").is_ok());
+        assert!(validate_proxy_url(" http://user:pass@proxy.example:8080 ").is_ok());
+        assert!(validate_proxy_url("ftp://127.0.0.1:21").is_err());
+        assert!(validate_proxy_url("127.0.0.1:1080").is_err());
+        assert!(validate_proxy_url("socks5://").is_err());
+        let config = ProxyConfig { enabled: true, url: "socks5://user:secret@127.0.0.1:1080".into() };
+        assert_eq!(config.redacted(), "socks5://127.0.0.1:1080");
+        assert!(!config.redacted().contains("secret"));
+        assert_eq!(ProxyConfig::default().active_url(), None);
+        assert_eq!(
+            ProxyConfig { enabled: false, url: "socks5://127.0.0.1:1080".into() }.active_url(),
+            None
+        );
+    }
+
+    #[test]
+    fn proxy_config_save_load_round_trip() {
+        let dir = std::env::temp_dir().join(format!("ytcore-proxy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(load_proxy_config(&dir), ProxyConfig::default());
+        let config = ProxyConfig { enabled: true, url: "http://127.0.0.1:7890".into() };
+        save_proxy_config(&dir, &config).unwrap();
+        assert_eq!(load_proxy_config(&dir), config);
+        assert!(save_proxy_config(
+            &dir,
+            &ProxyConfig { enabled: true, url: "gopher://x".into() }
+        )
+        .is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

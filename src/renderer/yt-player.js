@@ -9,13 +9,29 @@
 // Referer. `hls` streams always go through the proxy, because hls.js fetches
 // the playlists.
 //
-// Pure helpers (pickQuality, coveringSegment, formatTime, ...) are unit tested
-// with Node.
+// Fast first frame (research item 16): in Auto (no explicit popup
+// pick) playback starts at <=720p, preferring 480p, then ramps once
+// to the user's quality cap after playback is stable. An explicit
+// setQuality() pick cancels the ramp and is never overridden.
+//
+// Pure helpers (pickQuality, pickStartQuality, shouldRamp,
+// coveringSegment, formatTime, ...) are unit tested with Node.
 
-import { formatDuration } from "./yt-state.js";
+import { formatDuration, state as appState, isIncognito } from "./yt-state.js";
+import { icon } from "./icons.js";
+import { startPlaybackAttempt, markPlaybackPlaying, notePlayback } from "./diagnostics.js";
 
 /** Aliases for tests. */
 export const formatTime = formatDuration;
+
+/** Incognito now: state flag, sessionStorage flag as source of truth. */
+export function incognitoNow() {
+  try {
+    if (typeof sessionStorage !== "undefined" &&
+        sessionStorage.getItem("yt.incognito") === "on") return true;
+  } catch { /* ignore */ }
+  return isIncognito();
+}
 
 /** Picks the dash_pair stream closest to `wantHeight` (not above it when possible).
  *  Falls back to the lowest available, else to the first non-HLS stream. */
@@ -34,6 +50,99 @@ export function pickQuality(streams, wantHeight) {
   }
   return pool.reduce((lowest, s) => ((s.height || 0) < (lowest.height || 0) ? s : lowest), pool[0]);
 }
+
+/** Highest height a fast-first-frame start may use. */
+export const START_MAX_HEIGHT = 720;
+
+/**
+ * The start/ramp plan for Auto playback under cap `maxHeight`
+ * (0 = highest available). `target` is what pickQuality would have
+ * started before; when the target is above 720p and a lower
+ * rendition exists, `start` is that lower rendition (480p when
+ * available, else the highest at or under 720p; dash_pair preferred
+ * on a tie so the audio track carries over the ramp) and `ramp`
+ * says to switch up to `target` once playback is stable. A single
+ * quality, an HLS-only list, or a cap at/under 720p never ramps.
+ */
+export function pickStartQuality(streams, maxHeight, startOpts = {}) {
+  const target = pickQuality(streams, maxHeight);
+  const cap = Math.min(START_MAX_HEIGHT, Number(startOpts.cap) || START_MAX_HEIGHT);
+  const prefer = Number(startOpts.preferHeight) || 480;
+  if (!target || target.kind === "hls" || !(target.height > cap) ||
+      (cap >= START_MAX_HEIGHT && !(target.height > START_MAX_HEIGHT))) {
+    return { start: target, target, ramp: false };
+  }
+  const candidates = (Array.isArray(streams) ? streams : []).filter(
+    (s) => s && s.url && s.kind !== "hls" && s.height > 0 &&
+      s.height <= cap && s.height < target.height
+  );
+  if (!candidates.length) {
+    // Bandwidth memory says even the target may stall the first
+    // frame and nothing sits under the cap: start at the lowest
+    // rendition there is rather than the cap pick.
+    if (cap < START_MAX_HEIGHT) {
+      const lowest = (Array.isArray(streams) ? streams : [])
+        .filter((s) => s && s.url && s.kind !== "hls" && s.height > 0)
+        .sort((a, b) => a.height - b.height)[0];
+      if (lowest && lowest !== target) return { start: lowest, target, ramp: true };
+    }
+    return { start: target, target, ramp: false };
+  }
+  const atPrefer = candidates.filter((s) => s.height === prefer);
+  const pool = atPrefer.length ? atPrefer : candidates;
+  const start = pool.reduce((best, s) => {
+    if (s.height !== best.height) return s.height > best.height ? s : best;
+    return s.kind === "dash_pair" && best.kind !== "dash_pair" ? s : best;
+  }, pool[0]);
+  return { start, target, ramp: start !== target };
+}
+
+/** Seconds buffered ahead of `t`. `ranges` is a TimeRanges or an
+ *  array of [start, end] pairs (tests). */
+export function bufferedAheadAt(ranges, t) {
+  if (!ranges) return 0;
+  const pairs = [];
+  if (Array.isArray(ranges)) {
+    for (const r of ranges) if (Array.isArray(r)) pairs.push(r);
+  } else if (typeof ranges.length === "number" && ranges.start && ranges.end) {
+    for (let i = 0; i < ranges.length; i++) {
+      try { pairs.push([ranges.start(i), ranges.end(i)]); } catch { /* ignore */ }
+    }
+  }
+  let ahead = 0;
+  for (const [s, e] of pairs) {
+    if (t >= s - 0.25 && e > t) ahead = Math.max(ahead, e - t);
+  }
+  return ahead;
+}
+
+/**
+ * Whether the pending quality ramp may fire now: playback actually
+ * running, a few seconds played, and enough buffered ahead that the
+ * connection is clearly keeping up (fast path), or a longer played
+ * stretch with a thinner buffer (slow path). Never after an
+ * explicit user pick, never twice, and not near the end where the
+ * switch would cost more than it gains.
+ */
+export function shouldRamp({ explicit = false, ramped = false, paused = false, ended = false,
+  playedSecs = 0, bufferedAhead = 0, currentTime = 0, duration = 0 } = {}) {
+  if (explicit || ramped || paused || ended) return false;
+  if (duration > 0 && duration - currentTime < 20) return false;
+  if (playedSecs >= 2.5 && bufferedAhead >= 6) return true;
+  if (playedSecs >= 10 && bufferedAhead >= 2) return true;
+  return false;
+}
+
+/** hls.js buffer policy (research item 17, AniFam's shape): buffer
+ *  up to a minute ahead, prefetch the first fragment, and never
+ *  fetch a level larger than the player on screen. */
+export const HLS_BUFFER_CONFIG = {
+  enableWorker: true,
+  maxBufferLength: 60,
+  maxMaxBufferLength: 120,
+  startFragPrefetch: true,
+  capLevelToPlayerSize: true,
+};
 
 /** The SponsorBlock segment covering time `t` (seconds), or null. */
 export function coveringSegment(segments, t) {
@@ -84,6 +193,466 @@ export function streamAudioUrl(proxyResult, stream) {
   return proxyResult.audioUrl || null;
 }
 
+
+/* ---------------- audio tracks (Feature 5/21) ---------------- */
+
+/** Readable language name for a code ("hi" -> "Hindi"), else the code. */
+export function languageName(code) {
+  const c = String(code || "").trim();
+  if (!c) return "";
+  try {
+    const name = new Intl.DisplayNames(["en"], { type: "language" }).of(c.replace("_", "-"));
+    if (name && name.toLowerCase() !== c.toLowerCase()) return name;
+  } catch { /* unknown code: fall through */ }
+  return c;
+}
+
+/**
+ * Normalises the backend's audio tracks (watch payload
+ * `audioTracks: [{id, language, displayName, isOriginal,
+ * isAutoDubbed, url?}]`) plus any per-stream track ids into one
+ * list, Original first, then the rest in payload order. A track is
+ * playable when it carries its own `url`/`audioUrl` or when a
+ * stream names it (`audioTrackId`); metadata-only tracks still
+ * list, and switching to one is reported honestly instead of faked.
+ */
+export function normalizeAudioTracks(tracks, streams) {
+  const out = [];
+  const seen = new Set();
+  const push = (t) => {
+    if (!t || typeof t !== "object") return;
+    const id = String(t.id ?? t.audioTrackId ?? t.trackId ?? t.language ?? t.languageCode ?? "");
+    if (!id || seen.has(id)) return;
+    seen.add(id);
+    const language = String(t.language ?? t.languageCode ?? t.lang ?? "");
+    out.push({
+      id,
+      language,
+      displayName: String(t.displayName ?? t.name ?? t.label ?? "") || languageName(language) || id,
+      isOriginal: !!(t.isOriginal ?? t.original),
+      isAutoDubbed: !!(t.isAutoDubbed ?? t.autoDubbed ?? t.isAiDubbed ?? t.aiDubbed),
+      url: t.url || t.audioUrl || null,
+    });
+  };
+  (Array.isArray(tracks) ? tracks : []).forEach(push);
+  for (const s of Array.isArray(streams) ? streams : []) {
+    if (s && (s.audioTrackId || s.audioId)) {
+      push({
+        id: s.audioTrackId || s.audioId,
+        language: s.audioLanguage || s.language,
+        displayName: s.audioDisplayName || s.audioName,
+        isOriginal: s.audioIsOriginal,
+        isAutoDubbed: s.audioIsAutoDubbed,
+      });
+    }
+  }
+  // Original first (Shihab: default voice is always Original, and it
+  // heads the box); the AI dubs keep payload order behind it.
+  return out
+    .map((t, i) => [t, i])
+    .sort((a, b) => (b[0].isOriginal - a[0].isOriginal) || (a[1] - b[1]))
+    .map(([t]) => t);
+}
+
+/** The dropdown label for a track: "English · Original", "Hindi · AI dubbed". */
+export function audioTrackLabel(track) {
+  if (!track) return "";
+  const name = track.displayName || languageName(track.language) || track.id || "Audio";
+  if (track.isOriginal) return `${name} · Original`;
+  if (track.isAutoDubbed) return `${name} · AI dubbed`;
+  return name;
+}
+
+/**
+ * Which track a fresh video starts on: always the Original.
+ * A remembered pick is never auto-applied (Shihab's word); only an
+ * explicit default-audio setting (`explicitDefaultLanguage`, passed
+ * by integration if/when that setting exists) may choose otherwise.
+ */
+export function defaultAudioTrack(tracks, explicitDefaultLanguage) {
+  const list = Array.isArray(tracks) ? tracks : [];
+  if (!list.length) return null;
+  if (explicitDefaultLanguage) {
+    const want = String(explicitDefaultLanguage).toLowerCase();
+    const hit = list.find((t) => String(t.language || "").toLowerCase() === want);
+    if (hit) return hit;
+  }
+  return list.find((t) => t.isOriginal) || list.find((t) => !t.isAutoDubbed) || list[0];
+}
+
+/** The stream at `height` that carries audio track `trackId`, or null. */
+export function streamForAudioTrack(streams, trackId, height) {
+  const list = (Array.isArray(streams) ? streams : []).filter(
+    (s) => s && s.url && String(s.audioTrackId ?? s.audioId ?? "") === String(trackId)
+  );
+  if (!list.length) return null;
+  return pickQuality(list, height || 0) || list[0];
+}
+
+/* ---------------- subtitle delay (Feature 15) ---------------- */
+
+export const SUBTITLE_DELAY_STEP_MS = 100;
+export const SUBTITLE_DELAY_MAX_MS = 10000;
+
+/** Clamps a subtitle offset to whole 10ms steps within +/-10s. */
+export function clampSubtitleDelay(ms) {
+  const v = Math.round((Number(ms) || 0) / 10) * 10;
+  return Math.max(-SUBTITLE_DELAY_MAX_MS, Math.min(SUBTITLE_DELAY_MAX_MS, v));
+}
+
+/** "+250 ms" / "-100 ms" / "0 ms" for the popup row and toast. */
+export function formatSubtitleDelay(ms) {
+  const v = clampSubtitleDelay(ms);
+  return v > 0 ? `+${v} ms` : `${v} ms`;
+}
+
+const VTT_TIME = /(\d{1,2}:)?(\d{2}):(\d{2})[.,](\d{3})/g;
+function vttTimeToMs(h, m, s, ms) {
+  return ((Number(h ? h.slice(0, -1) : 0) * 60 + Number(m)) * 60 + Number(s)) * 1000 + Number(ms);
+}
+function msToVttTime(total) {
+  const t = Math.max(0, Math.round(total));
+  const h = Math.floor(t / 3600000);
+  const m = Math.floor((t % 3600000) / 60000);
+  const s = Math.floor((t % 60000) / 1000);
+  const ms = t % 1000;
+  const pad = (x, n = 2) => String(x).padStart(n, "0");
+  return `${pad(h)}:${pad(m)}:${pad(s)}.${pad(ms, 3)}`;
+}
+
+/** Shifts every cue timing in a WebVTT document by `offsetMs`. */
+export function shiftVtt(vtt, offsetMs) {
+  const off = clampSubtitleDelay(offsetMs);
+  if (!off) return String(vtt || "");
+  return String(vtt || "").replace(
+    /^((?:\d{1,2}:)?\d{2}:\d{2}[.,]\d{3}\s+-->\s+(?:\d{1,2}:)?\d{2}:\d{2}[.,]\d{3})/gm,
+    (line) => line.replace(VTT_TIME, (_m, h, m, s, ms) => msToVttTime(vttTimeToMs(h, m, s, ms) + off))
+  );
+}
+
+/**
+ * Applies `offsetMs` to live TextTrack cues. Each cue's original
+ * timing is remembered on first sight, so re-applying (or resetting
+ * to 0) is exact and never accumulates. Returns cues shifted.
+ */
+export function applySubtitleDelayToCues(cues, offsetMs) {
+  const off = clampSubtitleDelay(offsetMs) / 1000;
+  let n = 0;
+  for (const cue of cues || []) {
+    if (!cue || typeof cue.startTime !== "number") continue;
+    if (!cue.__ytOrigTimes) cue.__ytOrigTimes = { start: cue.startTime, end: cue.endTime };
+    const { start, end } = cue.__ytOrigTimes;
+    try {
+      cue.startTime = Math.max(0, start + off);
+      cue.endTime = Math.max(cue.startTime + 0.01, end + off);
+      n++;
+    } catch { /* read-only cue in some engines: skip */ }
+  }
+  return n;
+}
+
+/* ---------------- storyboard (Speed 19) ---------------- */
+
+/**
+ * Normalises a storyboard spec into levels:
+ * [{template, width, height, columns, rows, count, intervalSecs}].
+ * Accepts the backend object shapes ({levels:[...]}, {sheets:[...]},
+ * a single level) and YouTube's raw spec string
+ * ("<template>|<w>#<h>#<count>#<cols>#<rows>#<intervalMs>#<name>#<sigh>|...").
+ */
+export function normalizeStoryboard(spec) {
+  if (!spec) return [];
+  if (typeof spec === "string") {
+    const parts = spec.split("|");
+    const base = parts[0] || "";
+    if (!base.includes("$")) return [];
+    const levels = [];
+    parts.slice(1).forEach((part, i) => {
+      const f = part.split("#");
+      const width = Number(f[0]) || 0;
+      const height = Number(f[1]) || 0;
+      const count = Number(f[2]) || 0;
+      const columns = Number(f[3]) || 1;
+      const rows = Number(f[4]) || 1;
+      const intervalMs = Number(f[5]) || 0;
+      if (!width || !height || !count) return;
+      // $L is the level index; the sigh in f[7] replaces $N's suffix
+      // in some specs — keep the template as sent and fill $L/$N/$M.
+      levels.push({
+        template: base.replace(/\$L/g, String(i)),
+        width, height, count, columns, rows,
+        intervalSecs: intervalMs > 0 ? intervalMs / 1000 : 0,
+      });
+    });
+    return levels;
+  }
+  const rawLevels = Array.isArray(spec)
+    ? spec
+    : Array.isArray(spec.levels) ? spec.levels
+    : Array.isArray(spec.sheets) || spec.template || spec.urlTemplate || spec.url
+      ? [spec]
+      : [];
+  const levels = [];
+  for (const l of rawLevels) {
+    if (!l || typeof l !== "object") continue;
+    const sheets = Array.isArray(l.sheets) ? l.sheets.filter(Boolean) : null;
+    const template = l.template || l.urlTemplate || l.url || (sheets && sheets.length === 1 ? sheets[0] : null);
+    const width = Number(l.width ?? l.frameWidth ?? l.thumbnailWidth) || 0;
+    const height = Number(l.height ?? l.frameHeight ?? l.thumbnailHeight) || 0;
+    const columns = Number(l.columns ?? l.cols ?? l.columnsPerSheet) || 1;
+    const rows = Number(l.rows ?? l.rowsPerSheet) || 1;
+    const count = Number(l.count ?? l.frameCount ?? l.totalFrames ?? l.thumbnailCount) ||
+      (sheets ? sheets.length * columns * rows : 0);
+    const intervalSecs = Number(l.intervalSecs ?? l.interval ?? l.frameIntervalSecs) ||
+      (Number(l.intervalMs) ? Number(l.intervalMs) / 1000 : 0) ||
+      (Number(l.durationPerFrameMs) ? Number(l.durationPerFrameMs) / 1000 : 0);
+    if (!width || !height || (!template && !sheets)) continue;
+    levels.push({ template, sheets, width, height, columns, rows, count, intervalSecs });
+  }
+  return levels;
+}
+
+/** Picks the storyboard level closest to a 160px-wide preview. */
+export function pickStoryboardLevel(levels) {
+  const list = Array.isArray(levels) ? levels : [];
+  if (!list.length) return null;
+  return list.reduce((best, l) =>
+    Math.abs(l.width - 160) < Math.abs(best.width - 160) ? l : best, list[0]);
+}
+
+/**
+ * The sprite cell for time `t`: {url, x, y, width, height, columns,
+ * rows, frameIndex, sheetIndex} or null when no usable spec. The
+ * frame interval comes from the level, else duration/count.
+ */
+export function storyboardFrameAt(spec, t, duration) {
+  const level = pickStoryboardLevel(normalizeStoryboard(spec));
+  if (!level) return null;
+  const interval = level.intervalSecs > 0
+    ? level.intervalSecs
+    : duration > 0 && level.count > 0 ? duration / level.count : 0;
+  if (!interval) return null;
+  const maxFrame = level.count > 0 ? level.count - 1 : Infinity;
+  const frameIndex = Math.max(0, Math.min(maxFrame, Math.floor((Number(t) || 0) / interval)));
+  const perSheet = Math.max(1, level.columns * level.rows);
+  const sheetIndex = Math.floor(frameIndex / perSheet);
+  const inSheet = frameIndex % perSheet;
+  let url = null;
+  if (level.sheets && level.sheets[sheetIndex]) url = level.sheets[sheetIndex];
+  else if (level.template) {
+    url = String(level.template)
+      .replace(/\$N/g, String(sheetIndex))
+      .replace(/\$M/g, String(sheetIndex))
+      .replace(/\{sheet\}/g, String(sheetIndex))
+      .replace(/\{index\}/g, String(sheetIndex));
+  }
+  if (!url) return null;
+  return {
+    url,
+    x: (inSheet % level.columns) * level.width,
+    y: Math.floor(inSheet / level.columns) * level.height,
+    width: level.width,
+    height: level.height,
+    columns: level.columns,
+    rows: level.rows,
+    frameIndex,
+    sheetIndex,
+  };
+}
+
+/* ---------------- chapters + heatmap (Speed 20) ---------------- */
+
+/**
+ * Normalises chapters ([{title, startSecs|start|startTime,
+ * endSecs?}]) sorted, deduped, ends filled from the next start
+ * (or `duration`). Fewer than two chapters is not a chapter list.
+ */
+export function normalizeChapters(chapters, duration) {
+  const list = (Array.isArray(chapters) ? chapters : [])
+    .map((c) => {
+      if (!c || typeof c !== "object") return null;
+      const start = Number(c.startSecs ?? c.start ?? c.startTime ??
+        (Number(c.startMs ?? c.startMillis) ? Number(c.startMs ?? c.startMillis) / 1000 : NaN));
+      if (!Number.isFinite(start) || start < 0) return null;
+      const endRaw = Number(c.endSecs ?? c.end ?? c.endTime ??
+        (Number(c.endMs ?? c.endMillis) ? Number(c.endMs ?? c.endMillis) / 1000 : NaN));
+      return {
+        title: String(c.title ?? c.name ?? c.label ?? "").trim() || "Chapter",
+        start,
+        end: Number.isFinite(endRaw) && endRaw > start ? endRaw : null,
+        thumbnail: c.thumbnail || c.thumbnailUrl || null,
+      };
+    })
+    .filter(Boolean)
+    .sort((a, b) => a.start - b.start)
+    .filter((c, i, a) => i === 0 || c.start - a[i - 1].start > 0.5);
+  if (list.length < 2) return [];
+  list.forEach((c, i) => {
+    if (c.end == null) c.end = i + 1 < list.length ? list[i + 1].start : (duration > 0 ? duration : c.start);
+  });
+  return list;
+}
+
+/** The chapter covering `t`, or null. */
+export function chapterAt(chapters, t) {
+  const list = Array.isArray(chapters) ? chapters : [];
+  let hit = null;
+  for (const c of list) {
+    if (t >= c.start) hit = c;
+    else break;
+  }
+  return hit && (hit.end == null || t < hit.end || hit === list[list.length - 1]) ? hit : null;
+}
+
+/**
+ * Normalises most-replayed heatmap data to [{start, end, value}]
+ * with value 0..1. Accepts marker objects ({startSecs, endSecs,
+ * intensity|value|score}), {points|markers|buckets:[...]}, or a
+ * plain number array spread over `duration`.
+ */
+export function normalizeHeatmap(heatmap, duration) {
+  let raw = heatmap;
+  if (raw && !Array.isArray(raw)) raw = raw.points || raw.markers || raw.buckets || raw.data || [];
+  if (!Array.isArray(raw) || !raw.length) return [];
+  const dur = Number(duration) || 0;
+  const points = raw.map((p, i) => {
+    if (typeof p === "number") {
+      const span = dur > 0 ? dur / raw.length : 1;
+      return { start: i * span, end: (i + 1) * span, value: p };
+    }
+    if (!p || typeof p !== "object") return null;
+    const start = Number(p.startSecs ?? p.start ?? p.startTime ??
+      (Number(p.startMs ?? p.startMillis) ? Number(p.startMs ?? p.startMillis) / 1000 : NaN));
+    const endRaw = Number(p.endSecs ?? p.end ?? p.endTime ??
+      (Number(p.endMs ?? p.endMillis) ? Number(p.endMs ?? p.endMillis) / 1000 : NaN));
+    const value = Number(p.intensity ?? p.value ?? p.score ?? p.heat ?? p.normalizedIntensity);
+    if (!Number.isFinite(start) || !Number.isFinite(value)) return null;
+    return { start, end: Number.isFinite(endRaw) && endRaw > start ? endRaw : start + 1, value };
+  }).filter(Boolean);
+  if (!points.length) return [];
+  const max = Math.max(...points.map((p) => p.value), 0);
+  if (max <= 0) return [];
+  // Values already 0..1 keep their scale; larger scales normalise.
+  const scale = max > 1 ? max : 1;
+  return points.map((p) => ({ ...p, value: Math.max(0, Math.min(1, p.value / scale)) }));
+}
+
+/** SVG path (viewBox 0 0 100 100, preserveAspectRatio="none") for the heatmap. */
+export function heatmapPath(points, duration) {
+  const list = Array.isArray(points) ? points : [];
+  const dur = Number(duration) > 0
+    ? Number(duration)
+    : list.length ? Math.max(...list.map((p) => p.end)) : 0;
+  if (!list.length || !dur) return "";
+  const x = (t) => Math.max(0, Math.min(100, (t / dur) * 100)).toFixed(2);
+  const y = (v) => (100 - Math.max(0, Math.min(1, v)) * 92 - 2).toFixed(2);
+  let d = `M ${x(list[0].start)} 100 L ${x(list[0].start)} ${y(list[0].value)}`;
+  for (const p of list) {
+    d += ` L ${x((p.start + p.end) / 2)} ${y(p.value)} L ${x(p.end)} ${y(p.value)}`;
+  }
+  return `${d} L ${x(list[list.length - 1].end)} 100 Z`;
+}
+
+/* ---------------- bandwidth memory (Speed 23) ---------------- */
+
+export const BANDWIDTH_KEY = "yt.bandwidth";
+
+/** Rough stream bitrates (kbps) by height, for throughput estimates. */
+export function approxBitrateKbps(height, stream) {
+  const declared = Number(stream?.bitrateKbps ?? (Number(stream?.bitrate) > 10000 ? Number(stream.bitrate) / 1000 : stream?.bitrate));
+  if (declared > 0) return declared;
+  const h = Number(height) || 0;
+  if (h >= 2160) return 16000;
+  if (h >= 1440) return 9000;
+  if (h >= 1080) return 5000;
+  if (h >= 720) return 2800;
+  if (h >= 480) return 1400;
+  if (h >= 360) return 800;
+  if (h > 0) return 450;
+  return 1400;
+}
+
+/**
+ * Folds one throughput sample (kbps) into the remembered memory:
+ * EMA over samples, plus the last start height that played clean.
+ */
+export function foldBandwidthSample(memory, sampleKbps, startHeight) {
+  const prev = memory && typeof memory === "object" ? memory : {};
+  const sample = Number(sampleKbps) || 0;
+  const kbps = sample > 0
+    ? Math.round(prev.kbps > 0 ? prev.kbps * 0.65 + sample * 0.35 : sample)
+    : prev.kbps || 0;
+  return {
+    kbps,
+    samples: (prev.samples || 0) + (sample > 0 ? 1 : 0),
+    startHeight: startHeight > 0 ? startHeight : prev.startHeight || 0,
+    updatedAt: Date.now(),
+  };
+}
+
+/**
+ * The fast-first-frame start cap the remembered bandwidth earns:
+ * a proven fast connection may start at 720p instead of 480p; a
+ * slow one starts at 360p/480p so the first frame is not a stall.
+ * No memory keeps the classic 720 cap (480 preferred inside it).
+ */
+export function startCapFromBandwidth(memory) {
+  const kbps = Number(memory?.kbps) || 0;
+  if (!kbps || !(memory?.samples > 0)) return { cap: START_MAX_HEIGHT, preferHeight: 480 };
+  if (kbps >= 6000) return { cap: START_MAX_HEIGHT, preferHeight: 720 };
+  if (kbps >= 2500) return { cap: START_MAX_HEIGHT, preferHeight: 480 };
+  if (kbps >= 1200) return { cap: 480, preferHeight: 480 };
+  return { cap: 360, preferHeight: 360 };
+}
+
+export function readBandwidthMemory(store) {
+  try {
+    const raw = (store || localStorage).getItem(BANDWIDTH_KEY);
+    const v = raw ? JSON.parse(raw) : null;
+    return v && typeof v === "object" ? v : null;
+  } catch { return null; }
+}
+
+export function writeBandwidthMemory(memory, store) {
+  try { (store || localStorage).setItem(BANDWIDTH_KEY, JSON.stringify(memory)); } catch { /* ignore */ }
+}
+
+/* ---------------- QoE (Speed 24) ---------------- */
+
+export const QOE_KEY = "yt.qoe";
+export const QOE_RING_MAX = 20;
+
+/** A fresh QoE session record for one attachPlayer run. */
+export function createQoeSession(fields = {}) {
+  return {
+    videoId: fields.videoId || null,
+    startedAt: new Date().toISOString(),
+    startHeight: fields.startHeight || 0,
+    targetHeight: fields.targetHeight || 0,
+    firstFrameMs: null,
+    rebufferCount: 0,
+    rebufferMs: 0,
+    qualitySwitches: [],
+    audioSwitches: 0,
+    endedAt: null,
+  };
+}
+
+/** Appends a finished session to the ring, capped at QOE_RING_MAX. */
+export function pushQoeRing(ring, session) {
+  const list = Array.isArray(ring) ? [...ring] : [];
+  list.push(session);
+  return list.slice(-QOE_RING_MAX);
+}
+
+export function readQoeRing(store) {
+  try {
+    const raw = (store || localStorage).getItem(QOE_KEY);
+    const v = raw ? JSON.parse(raw) : [];
+    return Array.isArray(v) ? v : [];
+  } catch { return []; }
+}
+
 /**
  * Plays `streams` (StreamChoice list) through `videoEl`.
  *
@@ -99,11 +668,94 @@ export async function attachPlayer(videoEl, audioEl, streams, opts) {
   let currentAudioEl = audioEl || null;
   let sponsorSegments = Array.isArray(opts.sponsorSegments) ? opts.sponsorSegments : [];
   let sponsorOn = opts.sponsorBlock !== false;
-  let currentStream = pickQuality(streams, opts.maxHeight || 0);
+  // Fast first frame: start low, ramp to the cap once stable. An
+  // explicit setQuality() pick (player popup) cancels the ramp.
+  // Watch-payload extras (audio tracks / storyboard / chapters /
+  // heatmap). Integration may pass them in opts; until chrome does,
+  // they are read from the watch payload the watch page already
+  // stored in state.watch. Missing fields degrade to no picker /
+  // clone-frame preview / plain seekbar.
+  const watchPayload = opts.watch || appState.watch || {};
+  const extras = {
+    audioTracks: opts.audioTracks || watchPayload.audioTracks || watchPayload.details?.audioTracks || null,
+    storyboard: opts.storyboard || watchPayload.storyboard || watchPayload.storyboardSpec ||
+      watchPayload.details?.storyboard || null,
+    chapters: opts.chapters || watchPayload.chapters || watchPayload.details?.chapters || null,
+    heatmap: opts.heatmap || watchPayload.heatmap || watchPayload.mostReplayed ||
+      watchPayload.details?.heatmap || watchPayload.details?.mostReplayed || null,
+  };
+  let audioTracks = normalizeAudioTracks(extras.audioTracks, streams);
+  // Default voice is ALWAYS Original on a new video; a remembered
+  // pick is recorded (yt.audio-language) for a future explicit
+  // default-audio setting but never auto-applied here.
+  // PiP handoff passes the live pick for the SAME video; a fresh
+  // watch passes none and starts on Original.
+  let selectedAudio =
+    audioTracks.find((t) => opts.selectedAudioTrackId && t.id === String(opts.selectedAudioTrackId)) ||
+    defaultAudioTrack(audioTracks, opts.defaultAudioLanguage);
+  let subtitleDelayMs = (() => {
+    try { return clampSubtitleDelay(Number(localStorage.getItem("yt.subtitle-delay-ms")) || 0); }
+    catch { return 0; }
+  })();
+  // Separate-audio-over-progressive/HLS: the video element's own
+  // audio is muted and the picked track plays on the audio element.
+  let separateAudio = false;
+  let userMuted = !!videoEl.muted;
+  const bandwidthMemory = readBandwidthMemory();
+  const startPlanOpts = opts.startCap
+    ? { cap: opts.startCap, preferHeight: opts.startPreferHeight }
+    : startCapFromBandwidth(bandwidthMemory);
+  const streamsForTrack = (trackId) => {
+    const list = (Array.isArray(streams) ? streams : []).filter(
+      (s) => s && String(s.audioTrackId ?? s.audioId ?? "") === String(trackId)
+    );
+    return list.length ? list : null;
+  };
+  const planStreams = (selectedAudio && streamsForTrack(selectedAudio.id)) || streams;
+  const qoe = createQoeSession({
+    videoId: opts.videoId || watchPayload.details?.id || appState.videoId || null,
+  });
+  if (typeof window !== "undefined") {
+    window.youtubeQoe = () => ({ current: { ...qoe }, history: readQoeRing() });
+  }
+  const noteQoe = (type, fields) => {
+    try { if (attemptIdRef.id != null) notePlayback(attemptIdRef.id, type, fields); } catch { /* ignore */ }
+    try { opts.onQoe && opts.onQoe({ ...qoe }); } catch { /* ignore */ }
+    try {
+      if (typeof window !== "undefined" && typeof window.__youtubeQoeHook === "function") {
+        window.__youtubeQoeHook({ ...qoe });
+      }
+    } catch { /* ignore */ }
+  };
+  const attemptIdRef = { id: null };
+  const plan = pickStartQuality(planStreams, opts.maxHeight || 0, startPlanOpts);
+  qoe.startHeight = plan.start ? plan.start.height || 0 : 0;
+  qoe.targetHeight = plan.target ? plan.target.height || 0 : 0;
+  let currentStream = plan.start;
+  let rampTarget = plan.ramp ? plan.target : null;
+  let explicitQuality = false;
+  let ramped = false;
+  let playedSecs = 0;
+  let lastTickTime = null;
+  let firstFrameSeen = false;
+  const attachStartedAt = typeof performance !== "undefined" && performance.now ? performance.now() : Date.now();
+  let attemptId = null;
+  try {
+    attemptId = startPlaybackAttempt({
+      source: "youtube",
+      kind: currentStream ? currentStream.kind : null,
+      startHeight: currentStream ? currentStream.height || 0 : 0,
+      targetHeight: plan.target ? plan.target.height || 0 : 0,
+      ramp: !!rampTarget,
+    });
+  } catch { attemptId = null; }
+  attemptIdRef.id = attemptId;
   // How the current stream is being loaded: "direct" | "proxy" | "hls".
   let mode = "direct";
   // Guards re-entry of the error handler while it switches sources.
   let busy = false;
+  // A newer load() supersedes one still awaiting proxy / lazy hls.js.
+  let loadSeq = 0;
 
   const status = document.createElement("div");
   status.className = "yt-player-status";
@@ -140,7 +792,13 @@ export async function attachPlayer(videoEl, audioEl, streams, opts) {
   const syncVolume = () => {
     if (!currentAudioEl) return;
     currentAudioEl.volume = videoEl.volume;
-    currentAudioEl.muted = videoEl.muted;
+    if (separateAudio) {
+      currentAudioEl.muted = userMuted;
+      if (!videoEl.muted) videoEl.muted = true; // its own audio stays off
+    } else {
+      currentAudioEl.muted = videoEl.muted;
+      userMuted = !!videoEl.muted;
+    }
   };
 
   // Starts playback by itself (like YouTube); if the webview refuses autoplay
@@ -161,7 +819,10 @@ export async function attachPlayer(videoEl, audioEl, streams, opts) {
   };
 
   /** Sets the video and (optional) audio sources. */
-  const applySources = (videoSrc, audioSrc) => {
+  const applySources = (videoSrc, audioSrc, separate = false) => {
+    separateAudio = !!separate && !!audioSrc;
+    if (separateAudio) videoEl.muted = true;
+    else if (videoEl.muted && !userMuted) videoEl.muted = false;
     if (audioSrc) {
       if (!currentAudioEl) {
         currentAudioEl = audioEl || document.createElement("audio");
@@ -184,12 +845,18 @@ export async function attachPlayer(videoEl, audioEl, streams, opts) {
       currentAudioEl.pause();
       currentAudioEl.removeAttribute("src");
     }
+    // Buffer policy for progressive / dash_pair: Chromium's default
+    // preload is metadata-only until play; "auto" lets it run ahead.
+    videoEl.preload = "auto";
     videoEl.src = videoSrc;
     videoEl.load();
   };
 
   const onVideoError = async () => {
     if (stopped || busy) return;
+    // An error with no source is the element being torn down or
+    // re-sourced, not a stream failure.
+    if (!videoEl.getAttribute("src") && !videoEl.currentSrc) return;
     busy = true;
     try {
       const stream = currentStream;
@@ -201,7 +868,7 @@ export async function attachPlayer(videoEl, audioEl, streams, opts) {
         try {
           const pr = await api.streamProxy(stream);
           const vUrl = streamVideoUrl(pr, stream);
-          const aUrl = streamAudioUrl(pr, stream);
+          const aUrl = audioOverrideUrl() ? null : streamAudioUrl(pr, stream);
           const hadSrc = videoEl.currentSrc || videoEl.src;
           if (vUrl && vUrl !== hadSrc) {
             if (aUrl && currentAudioEl) {
@@ -213,25 +880,18 @@ export async function attachPlayer(videoEl, audioEl, streams, opts) {
             setStatus("");
             return;
           }
-        } catch { /* fall through to the report below */ }
+        } catch { /* fall through to re-resolve below */ }
       }
-      // 2. Through the proxy: a 410 with {"yt_error":"stream_expired"} means
-      //    the signed URL died and the page must be re-resolved.
-      if (mode === "proxy") {
-        const src = videoEl.currentSrc || videoEl.src;
-        if (src) {
-          try {
-            const resp = await fetch(src, { method: "GET", headers: { Range: "bytes=0-0" } });
-            if (resp.status === 410) {
-              const body = await resp.text();
-              if (proxyErrorMarker(body) === "stream_expired") {
-                setStatus("Stream expired, reloading…");
-                opts.onExpired && opts.onExpired();
-                return;
-              }
-            }
-          } catch { /* network: report the video error below */ }
-        }
+      // 2. The proxy path failed too. The signed URL itself is being
+      //    refused (expired, or range-limited for this visitor: an
+      //    open-ended Range gets 403 while a 1-byte probe succeeds,
+      //    so probing cannot tell). The only recovery is minting
+      //    fresh streams — hand back to the page to re-resolve.
+      //    The caller caps auto-retries and offers a manual retry.
+      if (opts.onExpired) {
+        setStatus("Stream refused, reloading…");
+        opts.onExpired();
+        return;
       }
       const detail = `${mode} stream failed (${formatVideoError(videoEl.error)})`;
       setStatus("Could not play this video — " + detail);
@@ -240,9 +900,9 @@ export async function attachPlayer(videoEl, audioEl, streams, opts) {
       busy = false;
     }
   };
-  /** The audio track of a dash_pair failed: switch the pair to the proxy. */
+  /** The audio track of a dash_pair failed: same recovery as video. */
   const onAudioError = () => {
-    if (stopped || busy || mode !== "direct") return;
+    if (stopped || busy) return;
     onVideoError();
   };
   videoEl.addEventListener("play", onPlay);
@@ -266,6 +926,73 @@ export async function attachPlayer(videoEl, audioEl, streams, opts) {
   };
   videoEl.addEventListener("timeupdate", onTimeUpdate);
 
+  // First frame: measure attach -> first "playing" into diagnostics
+  // (and opts.onFirstFrame when the caller wants it live).
+  const onPlaying = () => {
+    if (firstFrameSeen) return;
+    firstFrameSeen = true;
+    const now = typeof performance !== "undefined" && performance.now ? performance.now() : Date.now();
+    const ms = Math.max(0, Math.round(now - attachStartedAt));
+    try {
+      if (attemptId != null) {
+        markPlaybackPlaying(attemptId);
+        notePlayback(attemptId, "first-frame", {
+          msToFirstFrame: ms,
+          startHeight: currentStream ? currentStream.height || 0 : 0,
+        });
+      }
+    } catch { /* diagnostics never breaks playback */ }
+    qoe.firstFrameMs = ms;
+    noteQoe("first-frame", { msToFirstFrame: ms });
+    try { opts.onFirstFrame && opts.onFirstFrame(ms); } catch { /* ignore */ }
+  };
+  videoEl.addEventListener("playing", onPlaying);
+
+  // Ramp check on the same cadence as the SponsorBlock/sync ticks.
+  // playedSecs accumulates real playback only: seek and SponsorBlock
+  // jumps are excluded by the delta cap.
+  const onRampCheck = () => {
+    const t = videoEl.currentTime || 0;
+    if (lastTickTime != null && !videoEl.paused) {
+      const dt = t - lastTickTime;
+      if (dt > 0 && dt < 1.5) playedSecs += dt;
+    }
+    lastTickTime = t;
+    if (!rampTarget || stopped || busy) return;
+    if (!shouldRamp({
+      explicit: explicitQuality,
+      ramped,
+      paused: !!videoEl.paused,
+      ended: !!videoEl.ended,
+      playedSecs,
+      bufferedAhead: bufferedAheadAt(videoEl.buffered, t),
+      currentTime: t,
+      duration: videoEl.duration || 0,
+    })) return;
+    const target = rampTarget;
+    rampTarget = null;
+    ramped = true;
+    try {
+      if (attemptId != null) {
+        notePlayback(attemptId, "quality-ramp", {
+          fromHeight: currentStream ? currentStream.height || 0 : 0,
+          toHeight: target.height || 0,
+          atSecs: Math.round(t),
+        });
+      }
+    } catch { /* ignore */ }
+    qoe.qualitySwitches.push({
+      from: currentStream ? currentStream.height || 0 : 0,
+      to: target.height || 0, atSecs: Math.round(t), manual: false,
+    });
+    noteQoe("quality-ramp", { toHeight: target.height || 0 });
+    // Same switch as a manual quality change: position kept, the
+    // dash_pair audio element keeps its buffered track (applySources
+    // only reloads audio when its URL changes).
+    load(target, { resumeAt: t, resumePlay: !videoEl.paused && !videoEl.ended });
+  };
+  videoEl.addEventListener("timeupdate", onRampCheck);
+
   async function load(stream, opts = {}) {
     if (!stream) {
       setStatus("No playable stream available.");
@@ -275,6 +1002,7 @@ export async function attachPlayer(videoEl, audioEl, streams, opts) {
     // Autoplay once the new stream's metadata is in; a quality switch while
     // the video was paused passes `resumePlay: false` to stay paused.
     const resumePlay = opts.resumePlay !== false;
+    const seq = ++loadSeq;
     currentStream = stream;
     destroyHls();
     busy = false;
@@ -295,17 +1023,27 @@ export async function attachPlayer(videoEl, audioEl, streams, opts) {
         opts.onError && opts.onError(e);
         return;
       }
-      if (stopped) return;
+      if (stopped || seq !== loadSeq) return;
       const vUrl = streamVideoUrl(proxyResult, stream);
-      if (typeof window !== "undefined" && window.Hls && window.Hls.isSupported && window.Hls.isSupported()) {
-        hls = new window.Hls({ enableWorker: true });
+      // hls.js is lazy (frontend agent's window.__loadHls): only an
+      // actual HLS stream pays its parse cost. It may resolve to the
+      // constructor or just install window.Hls; both are accepted,
+      // and a missing/failed loader falls back to the global.
+      let HlsCtor = typeof window !== "undefined" ? window.Hls : null;
+      if (!HlsCtor && typeof window !== "undefined" && typeof window.__loadHls === "function") {
+        try { HlsCtor = (await window.__loadHls()) || window.Hls || null; }
+        catch { HlsCtor = window.Hls || null; }
+        if (stopped || seq !== loadSeq) return;
+      }
+      if (HlsCtor && HlsCtor.isSupported && HlsCtor.isSupported()) {
+        hls = new HlsCtor({ ...HLS_BUFFER_CONFIG });
         hls.loadSource(vUrl);
         hls.attachMedia(videoEl);
-        hls.on(window.Hls.Events.ERROR, (_evt, data) => {
+        hls.on(HlsCtor.Events.ERROR, (_evt, data) => {
           if (data && data.fatal) {
-            if (data.response && data.response.code === 410 || data.response && data.response.code === 403) {
-              setStatus("Stream expired, reloading…");
-              opts.onExpired && opts.onExpired();
+            if (opts.onExpired) {
+              setStatus("Stream refused, reloading…");
+              opts.onExpired();
             } else {
               setStatus("HLS playback error.");
               opts.onError && opts.onError(new Error(data.type || "hls error"));
@@ -313,24 +1051,569 @@ export async function attachPlayer(videoEl, audioEl, streams, opts) {
           }
         });
       } else {
+        videoEl.preload = "auto";
         videoEl.src = vUrl;
       }
+      // A picked dub over HLS plays on the audio element, video muted.
+      const hlsOverride = audioOverrideUrl();
+      if (hlsOverride) applySeparateAudio(hlsOverride);
       setStatus("");
       return;
     }
     // dash_pair / progressive: the direct googlevideo URLs first.
     mode = "direct";
-    const aUrl = stream.kind === "dash_pair" && stream.audioUrl ? stream.audioUrl : null;
-    applySources(stream.url, aUrl);
+    const override = audioOverrideUrl();
+    const aUrl = override || (stream.kind === "dash_pair" && stream.audioUrl ? stream.audioUrl : null);
+    applySources(stream.url, aUrl, !!override && stream.kind !== "dash_pair");
     setStatus("");
   }
 
+  /* ---- player extras: audio picker, subtitle delay, storyboard,
+     chapters/heatmap, QoE/bandwidth (injected into AniFam chrome;
+     yt-chrome.js itself is another worker's file) ---- */
+  const extraCleanups = [];
+  const onExtra = (target, type, fn, options) => {
+    if (!target || !target.addEventListener) return;
+    target.addEventListener(type, fn, options);
+    extraCleanups.push(() => target.removeEventListener(type, fn, options));
+  };
+  const playerRoot = () =>
+    (typeof document !== "undefined" && document.getElementById("player-root")) || null;
+  let toastTimer = null;
+  const playerToast = (msg, ms = 2400) => {
+    if (opts.onToast) { opts.onToast(msg, ms); return; }
+    const t = typeof document !== "undefined" && document.getElementById("p-toast");
+    if (!t) return;
+    t.classList.remove("aspect");
+    t.textContent = msg;
+    t.classList.add("on");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => t.classList.remove("on"), ms);
+  };
+
+  /** The picked track's own audio URL, when it differs from the stream's. */
+  function audioOverrideUrl() {
+    if (!selectedAudio || !selectedAudio.url) return null;
+    if (currentStream && currentStream.audioUrl === selectedAudio.url) return null;
+    if (currentStream && String(currentStream.audioTrackId ?? currentStream.audioId ?? "") === selectedAudio.id) return null;
+    return selectedAudio.url;
+  }
+
+  /** Plays `url` on the audio element over a muted video element. */
+  function applySeparateAudio(url) {
+    if (!currentAudioEl) {
+      currentAudioEl = audioEl || document.createElement("audio");
+      currentAudioEl.id = "yt-audio";
+      videoEl.parentElement && videoEl.parentElement.appendChild(currentAudioEl);
+      currentAudioEl.addEventListener("error", onAudioError);
+    }
+    separateAudio = true;
+    videoEl.muted = true;
+    if (currentAudioEl.getAttribute("src") !== url) {
+      currentAudioEl.src = url;
+      currentAudioEl.preload = "auto";
+      currentAudioEl.load();
+    }
+    currentAudioEl.playbackRate = videoEl.playbackRate || 1;
+    syncVolume();
+    seekBoth(videoEl.currentTime || 0);
+    if (!videoEl.paused && !videoEl.ended) currentAudioEl.play().catch(() => {});
+  }
+
+  /**
+   * Switches audio track keeping position and play state, like a
+   * quality switch. Returns true when the switch actually happened;
+   * a metadata-only track (no URL, no stream naming it, no resolver)
+   * is reported, never faked.
+   */
+  async function setAudioTrack(trackId) {
+    const track = audioTracks.find((t) => t.id === String(trackId));
+    if (!track) return false;
+    if (selectedAudio && selectedAudio.id === track.id) return true;
+    const t = videoEl.currentTime || 0;
+    const wasPlaying = !videoEl.paused && !videoEl.ended;
+    const trackStream = streamForAudioTrack(streams, track.id, currentStream?.height || 0);
+    let resolvedUrl = track.url || null;
+    if (!trackStream && !resolvedUrl && typeof opts.resolveAudioTrack === "function") {
+      try {
+        const r = await opts.resolveAudioTrack(track);
+        resolvedUrl = typeof r === "string" ? r : r?.url || r?.audioUrl || null;
+        if (r && typeof r === "object" && r.kind) {
+          selectedAudio = track;
+          await load(r, { resumeAt: t, resumePlay: wasPlaying });
+          return finishAudioSwitch(track);
+        }
+      } catch { /* honest failure below */ }
+    }
+    if (trackStream && trackStream !== currentStream) {
+      selectedAudio = track;
+      await load(trackStream, { resumeAt: t, resumePlay: wasPlaying });
+      return finishAudioSwitch(track);
+    }
+    if (resolvedUrl) {
+      selectedAudio = { ...track, url: resolvedUrl };
+      audioTracks = audioTracks.map((x) => (x.id === track.id ? selectedAudio : x));
+      if (currentStream && currentStream.kind === "dash_pair") {
+        separateAudio = false;
+        if (videoEl.muted && !userMuted) videoEl.muted = false;
+        if (!currentAudioEl) {
+          applySeparateAudio(resolvedUrl);
+          separateAudio = false;
+          videoEl.muted = userMuted;
+          syncVolume();
+        }
+        else {
+          if (currentAudioEl.getAttribute("src") !== resolvedUrl) {
+            currentAudioEl.src = resolvedUrl;
+            currentAudioEl.preload = "auto";
+            currentAudioEl.load();
+          }
+          currentAudioEl.playbackRate = videoEl.playbackRate || 1;
+          syncVolume();
+          seekBoth(t);
+          if (wasPlaying) currentAudioEl.play().catch(() => {});
+        }
+      } else {
+        applySeparateAudio(resolvedUrl);
+      }
+      return finishAudioSwitch(track);
+    }
+    if (trackStream === currentStream) {
+      selectedAudio = track;
+      return finishAudioSwitch(track);
+    }
+    playerToast(`Audio track "${audioTrackLabel(track)}" has no playable stream in this video`, 3600);
+    return false;
+  }
+  function finishAudioSwitch(track) {
+    qoe.audioSwitches++;
+    noteQoe("audio-switch", { language: track.language || track.id, isAutoDubbed: track.isAutoDubbed });
+    // Recorded for a future explicit default-audio setting only;
+    // the next video still starts on Original. Not in incognito.
+    if (!incognitoNow()) {
+      try { localStorage.setItem("yt.audio-language", track.language || track.id); } catch { /* ignore */ }
+    }
+    playerToast(`Audio ${audioTrackLabel(track)}`, 1800);
+    try { opts.onAudioTrack && opts.onAudioTrack(track); } catch { /* ignore */ }
+    repaintExtras();
+    return true;
+  }
+
+  /* ---- subtitle delay ---- */
+  const applySubtitleDelay = () => {
+    try {
+      for (const track of videoEl.textTracks || []) {
+        if (track.mode === "showing" && track.cues) {
+          applySubtitleDelayToCues([...track.cues], subtitleDelayMs);
+        }
+      }
+    } catch { /* ignore */ }
+  };
+  const setSubtitleDelay = (ms, announce = true) => {
+    subtitleDelayMs = clampSubtitleDelay(ms);
+    try { localStorage.setItem("yt.subtitle-delay-ms", String(subtitleDelayMs)); } catch { /* ignore */ }
+    applySubtitleDelay();
+    if (announce) playerToast(`Subtitle delay ${formatSubtitleDelay(subtitleDelayMs)}`, 1600);
+    repaintExtras();
+    return subtitleDelayMs;
+  };
+  let lastCuePoll = 0;
+  onExtra(videoEl, "timeupdate", () => {
+    const now = Date.now();
+    if (subtitleDelayMs && now - lastCuePoll > 600) {
+      lastCuePoll = now;
+      applySubtitleDelay(); // cues that loaded after the offset was set
+    }
+  });
+  try {
+    if (videoEl.textTracks && videoEl.textTracks.addEventListener) {
+      onExtra(videoEl.textTracks, "addtrack", () => setTimeout(applySubtitleDelay, 300));
+    }
+  } catch { /* ignore */ }
+  // G/H subtitle delay (G earlier, H later, Shift = 5 steps).
+  onExtra(typeof document !== "undefined" ? document : null, "keydown", (e) => {
+    if (stopped || e.ctrlKey || e.metaKey || e.altKey) return;
+    if (e.code !== "KeyG" && e.code !== "KeyH") return;
+    const t = e.target;
+    if (t && (t.tagName === "INPUT" || t.tagName === "SELECT" || t.tagName === "TEXTAREA" || t.isContentEditable)) return;
+    const root = playerRoot();
+    if (root && root.hidden) return;
+    e.preventDefault();
+    const step = SUBTITLE_DELAY_STEP_MS * (e.shiftKey ? 5 : 1);
+    setSubtitleDelay(subtitleDelayMs + (e.code === "KeyH" ? step : -step));
+  });
+
+  // While a dub plays over a muted progressive/HLS video, the mute
+  // button / M key must toggle the dub, not unmute the original.
+  const toggleSeparateMute = () => {
+    userMuted = !userMuted;
+    syncVolume();
+    const btn = document.getElementById("p-mute");
+    if (btn) btn.innerHTML = icon(userMuted || videoEl.volume === 0 ? "volumeOff" : "volume", 18);
+    const vol = document.getElementById("p-vol");
+    if (vol && document.activeElement !== vol) vol.value = Math.round((userMuted ? 0 : videoEl.volume) * 100);
+  };
+  if (typeof window !== "undefined") {
+    onExtra(window, "click", (e) => {
+      if (!separateAudio || stopped) return;
+      if (e.target.closest && e.target.closest("#p-mute")) {
+        e.preventDefault();
+        e.stopPropagation();
+        toggleSeparateMute();
+      }
+    }, true);
+    onExtra(window, "keydown", (e) => {
+      if (!separateAudio || stopped || e.code !== "KeyM" || e.ctrlKey || e.metaKey || e.altKey) return;
+      const t = e.target;
+      if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.isContentEditable)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      toggleSeparateMute();
+    }, true);
+  }
+
+  /* ---- QoE rebuffer + bandwidth sampling ---- */
+  let rebufferStartedAt = null;
+  onExtra(videoEl, "waiting", () => {
+    if (firstFrameSeen && !videoEl.seeking && !stopped && rebufferStartedAt == null) {
+      rebufferStartedAt = Date.now();
+    }
+  });
+  onExtra(videoEl, "playing", () => {
+    if (rebufferStartedAt != null) {
+      const ms = Date.now() - rebufferStartedAt;
+      rebufferStartedAt = null;
+      if (ms > 120) {
+        qoe.rebufferCount++;
+        qoe.rebufferMs += ms;
+        noteQoe("rebuffer", { ms, count: qoe.rebufferCount });
+      }
+    }
+  });
+  let bwSample = null;
+  let bwMemory = bandwidthMemory;
+  let bwWrittenAt = 0;
+  const bufferedEndAt = (t) => {
+    try {
+      for (let i = 0; i < videoEl.buffered.length; i++) {
+        if (videoEl.buffered.start(i) <= t + 0.5) return videoEl.buffered.end(i);
+      }
+    } catch { /* ignore */ }
+    return 0;
+  };
+  onExtra(videoEl, "timeupdate", () => {
+    if (stopped || videoEl.paused || videoEl.seeking || !firstFrameSeen) return;
+    const now = Date.now();
+    const end = bufferedEndAt(videoEl.currentTime || 0);
+    if (!bwSample) { bwSample = { at: now, end }; return; }
+    const wallSecs = (now - bwSample.at) / 1000;
+    if (wallSecs < 2) return;
+    const gainedSecs = end - bwSample.end;
+    bwSample = { at: now, end };
+    if (gainedSecs <= 0.2) return;
+    // Buffered seconds gained per wall second, at this rendition's
+    // bitrate, is the throughput the connection just proved.
+    const kbps = Math.round((gainedSecs / wallSecs) *
+      approxBitrateKbps(currentStream?.height, currentStream));
+    if (kbps < 150 || kbps > 80000) return;
+    bwMemory = foldBandwidthSample(bwMemory, kbps, qoe.rebufferCount === 0 ? qoe.startHeight : 0);
+    if (now - bwWrittenAt > 5000) {
+      bwWrittenAt = now;
+      writeBandwidthMemory(bwMemory);
+    }
+  });
+
+  /* ---- settings popup injection (AniFam one-line dropdown) ---- */
+  let audioSelectOpen = false;
+  let chaptersSelectOpen = false;
+  const elx = (tag, attrs = {}, ...children) => {
+    const node = document.createElement(tag);
+    for (const [k, v] of Object.entries(attrs)) {
+      if (v == null || v === false) continue;
+      if (k === "class") node.className = v;
+      else if (k === "html") node.innerHTML = v;
+      else if (k.startsWith("on")) node.addEventListener(k.slice(2), v);
+      else if (k === "hidden") node.hidden = !!v;
+      else node.setAttribute(k, v);
+    }
+    for (const c of children.flat()) {
+      if (c == null || c === false) continue;
+      node.append(c.nodeType ? c : document.createTextNode(String(c)));
+    }
+    return node;
+  };
+  // AniFam _selectField, copied: label + one-line box (current value
+  // + chevron) + overlay list that never grows the sheet.
+  const selectFieldX = (label, open, currentLabel, options, onToggle) => {
+    const menu = elx("div", { class: "pm-list pm-lang-menu pm-select-menu", role: "listbox", hidden: !open },
+      options.map((o) => elx("button", {
+        class: "pm-row" + (o.active ? " on" : ""), type: "button", role: "option",
+        "aria-selected": String(!!o.active),
+        onclick: o.onclick,
+      }, elx("span", { class: "pm-row-name" }, o.label),
+         elx("span", { class: "pm-row-check", html: icon("check", 14) }))));
+    return elx("div", { class: "pm-field pm-select-field", "data-yt-extra": label.toLowerCase() },
+      elx("span", { class: "pm-field-label" }, label),
+      elx("div", { class: "pm-select" },
+        elx("button", {
+          class: "pm-lang-btn" + (open ? " on" : ""), type: "button",
+          "aria-haspopup": "listbox", "aria-expanded": String(open), title: label,
+          onclick: onToggle,
+        }, elx("span", { class: "pm-lang-name" }, currentLabel),
+           elx("span", { class: "pm-lang-chev", html: icon("chevronDown", 14) })),
+        menu));
+  };
+  const durationSecs = () =>
+    videoEl.duration || opts.durationSecs || watchPayload.details?.durationSecs || 0;
+  const currentChapters = () => normalizeChapters(extras.chapters, durationSecs());
+
+  function injectMenuExtras(menu) {
+    if (!menu || menu.hidden || menu.querySelector("[data-yt-extra]")) return;
+    const groupEl = menu.querySelector(".pm-group");
+    if (!groupEl) return;
+    const fields = [...groupEl.querySelectorAll(":scope > .pm-field")];
+    const fieldByLabel = (name) =>
+      fields.find((f) => f.querySelector(".pm-field-label")?.textContent.trim() === name);
+    let anchor = fieldByLabel("Quality") || fieldByLabel("Speed") || fields[fields.length - 1] || null;
+    const insertAfter = (node) => {
+      if (anchor && anchor.parentElement === groupEl) anchor.after(node);
+      else groupEl.append(node);
+      anchor = node;
+    };
+    // Audio: AniFam hides the field at one track; with more, the
+    // box shows the current voice and every track lists inside,
+    // Original first.
+    if (audioTracks.length > 1) {
+      insertAfter(selectFieldX(
+        "Audio", audioSelectOpen, audioTrackLabel(selectedAudio),
+        audioTracks.map((track) => ({
+          label: audioTrackLabel(track),
+          active: !!selectedAudio && selectedAudio.id === track.id,
+          onclick: async () => {
+            audioSelectOpen = false;
+            await setAudioTrack(track.id);
+            repaintExtras();
+          },
+        })),
+        () => { audioSelectOpen = !audioSelectOpen; chaptersSelectOpen = false; repaintExtras(); }
+      ));
+    }
+    const chapters = currentChapters();
+    if (chapters.length) {
+      const active = chapterAt(chapters, videoEl.currentTime || 0);
+      insertAfter(selectFieldX(
+        "Chapters", chaptersSelectOpen,
+        active ? active.title : "Chapters",
+        chapters.map((c) => ({
+          label: `${formatDuration(c.start)}  ${c.title}`,
+          active: !!active && active.start === c.start,
+          onclick: () => {
+            chaptersSelectOpen = false;
+            seekBoth(c.start + 0.01);
+            if (videoEl.paused) videoEl.play().catch(() => {});
+            repaintExtras();
+          },
+        })),
+        () => { chaptersSelectOpen = !chaptersSelectOpen; audioSelectOpen = false; repaintExtras(); }
+      ));
+    }
+    // Subtitle delay row (AniFam pm-field-delay geometry).
+    const delayRow = elx("div", { class: "pm-field pm-field-delay", "data-yt-extra": "subtitle-delay" },
+      elx("span", { class: "pm-field-label" }, "Subtitle delay"),
+      elx("div", { class: "pm-chips" },
+        elx("button", {
+          class: "pm-chip", type: "button", title: "Subtitles earlier (G)",
+          onclick: () => setSubtitleDelay(subtitleDelayMs - SUBTITLE_DELAY_STEP_MS),
+        }, "-100"),
+        elx("span", { class: "pm-chip pm-delay-value", "aria-live": "polite" },
+          formatSubtitleDelay(subtitleDelayMs)),
+        elx("button", {
+          class: "pm-chip", type: "button", title: "Subtitles later (H)",
+          onclick: () => setSubtitleDelay(subtitleDelayMs + SUBTITLE_DELAY_STEP_MS),
+        }, "+100"),
+        elx("button", {
+          class: "pm-chip" + (subtitleDelayMs === 0 ? " on" : ""), type: "button",
+          onclick: () => setSubtitleDelay(0),
+        }, "Reset")));
+    const subsRow = fieldByLabel("Subtitles");
+    if (subsRow && subsRow.parentElement === groupEl) subsRow.after(delayRow);
+    else insertAfter(delayRow);
+    // Flip an open dropdown upward when the sheet bottom would clip it.
+    requestAnimationFrame(() => {
+      const open = menu.querySelector("[data-yt-extra] .pm-select-menu:not([hidden])");
+      if (!open) return;
+      const sheet = menu.getBoundingClientRect();
+      const box = open.parentElement.getBoundingClientRect();
+      const list = open.getBoundingClientRect();
+      if (list.height > sheet.bottom - box.bottom && box.top - sheet.top > sheet.bottom - box.bottom) {
+        open.classList.add("pm-select-up");
+      }
+    });
+  }
+  function repaintExtras() {
+    const menu = typeof document !== "undefined" && document.getElementById("p-menu");
+    if (!menu || menu.hidden) return;
+    menu.querySelectorAll("[data-yt-extra]").forEach((n) => n.remove());
+    injectMenuExtras(menu);
+  }
+  let menuObserver = null;
+  const watchMenu = () => {
+    const menu = document.getElementById("p-menu");
+    if (!menu || typeof MutationObserver === "undefined") return;
+    menuObserver = new MutationObserver(() => injectMenuExtras(menu));
+    menuObserver.observe(menu, { childList: true });
+    extraCleanups.push(() => menuObserver && menuObserver.disconnect());
+    injectMenuExtras(menu);
+  };
+
+  /* ---- seekbar: storyboard sprite, chapter segments, heatmap ---- */
+  let spriteEl = null;
+  let tipChapterEl = null;
+  const paintTipExtras = (t) => {
+    const tip = document.getElementById("p-tip");
+    if (!tip) return;
+    const frame = tip.querySelector(".seek-tip-frame");
+    const clone = tip.querySelector(".seek-tip-video");
+    const sb = storyboardFrameAt(extras.storyboard, t, durationSecs());
+    if (sb && frame) {
+      if (!spriteEl) {
+        spriteEl = elx("span", { class: "seek-tip-sprite", "aria-hidden": "true" });
+        frame.append(spriteEl);
+      }
+      const scale = 160 / sb.width;
+      spriteEl.style.backgroundImage = `url("${sb.url.replace(/"/g, "%22")}")`;
+      spriteEl.style.backgroundSize = `${sb.columns * 160}px ${sb.rows * sb.height * scale}px`;
+      spriteEl.style.backgroundPosition = `${-sb.x * scale}px ${-sb.y * scale}px`;
+      spriteEl.hidden = false;
+      if (clone) clone.style.visibility = "hidden";
+      frame.hidden = false;
+      frame.style.aspectRatio = `${sb.width} / ${sb.height}`;
+    } else if (spriteEl) {
+      // No storyboard: the clone-frame preview stays in charge.
+      spriteEl.hidden = true;
+      if (clone) clone.style.visibility = "";
+      if (frame) frame.style.aspectRatio = "";
+    }
+    const chapters = currentChapters();
+    const chapter = chapters.length ? chapterAt(chapters, t) : null;
+    if (chapter) {
+      if (!tipChapterEl) {
+        tipChapterEl = elx("span", { class: "seek-tip-chapter" });
+        tip.prepend(tipChapterEl);
+      }
+      tipChapterEl.textContent = chapter.title;
+      tipChapterEl.hidden = false;
+    } else if (tipChapterEl) {
+      tipChapterEl.hidden = true;
+    }
+  };
+  const paintSeekbarExtras = () => {
+    const track = document.getElementById("p-track");
+    if (!track) return;
+    track.querySelectorAll(".yt-chapter-segs, .yt-heatmap").forEach((n) => n.remove());
+    const dur = durationSecs();
+    const chapters = currentChapters();
+    if (chapters.length && dur > 0) {
+      const segs = elx("div", { class: "yt-chapter-segs", "aria-hidden": "true" },
+        chapters.map((c) => elx("span", {
+          class: "yt-chapter-seg",
+          title: c.title,
+          style: `left:${(c.start / dur) * 100}%;width:calc(${((c.end - c.start) / dur) * 100}% - 3px)`,
+        })));
+      track.prepend(segs);
+    }
+    const points = normalizeHeatmap(extras.heatmap, dur);
+    if (points.length && dur > 0) {
+      const path = heatmapPath(points, dur);
+      if (path) {
+        const heat = elx("div", {
+          class: "yt-heatmap", "aria-hidden": "true",
+          html: `<svg viewBox="0 0 100 100" preserveAspectRatio="none"><path d="${path}"></path></svg>`,
+        });
+        track.prepend(heat);
+      }
+    }
+  };
+  const mountSeekbarExtras = () => {
+    const track = document.getElementById("p-track");
+    const seek = document.getElementById("p-seek");
+    if (!track) return;
+    paintSeekbarExtras();
+    // Registered after chrome's own handlers, so the sprite/chapter
+    // label paints over the clone-frame tip chrome just drew.
+    onExtra(track, "mousemove", (e) => {
+      const rect = track.getBoundingClientRect();
+      if (!rect.width) return;
+      const frac = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+      paintTipExtras(frac * durationSecs());
+    }, { passive: true });
+    if (seek) {
+      onExtra(seek, "input", () => {
+        paintTipExtras((Number(seek.value) / 1000) * durationSecs());
+      });
+    }
+    onExtra(track, "mouseleave", () => {
+      if (spriteEl) spriteEl.hidden = true;
+      if (tipChapterEl) tipChapterEl.hidden = true;
+      const clone = track.querySelector(".seek-tip-video");
+      if (clone) clone.style.visibility = "";
+    }, { passive: true });
+    onExtra(videoEl, "loadedmetadata", paintSeekbarExtras);
+  };
+  const mountExtras = () => {
+    if (typeof document === "undefined") return;
+    watchMenu();
+    mountSeekbarExtras();
+    if (subtitleDelayMs) setTimeout(applySubtitleDelay, 400);
+  };
+  const cleanupExtras = () => {
+    extraCleanups.splice(0).forEach((fn) => { try { fn(); } catch { /* ignore */ } });
+    const track = typeof document !== "undefined" && document.getElementById("p-track");
+    if (track) track.querySelectorAll(".yt-chapter-segs, .yt-heatmap").forEach((n) => n.remove());
+    if (spriteEl) { spriteEl.remove(); spriteEl = null; }
+    if (tipChapterEl) { tipChapterEl.remove(); tipChapterEl = null; }
+    const menu = typeof document !== "undefined" && document.getElementById("p-menu");
+    if (menu) menu.querySelectorAll("[data-yt-extra]").forEach((n) => n.remove());
+    // Finalise QoE + bandwidth memory for the next start.
+    qoe.endedAt = new Date().toISOString();
+    if (qoe.firstFrameMs != null) {
+      // The QoE ring names videos watched: no write in incognito.
+      if (!incognitoNow()) {
+        try {
+          const ring = pushQoeRing(readQoeRing(), { ...qoe });
+          localStorage.setItem(QOE_KEY, JSON.stringify(ring));
+        } catch { /* ignore */ }
+      }
+      if (bwMemory) writeBandwidthMemory(bwMemory);
+      noteQoe("qoe-summary", {
+        firstFrameMs: qoe.firstFrameMs,
+        rebufferCount: qoe.rebufferCount,
+        rebufferMs: qoe.rebufferMs,
+        qualitySwitches: qoe.qualitySwitches.length,
+      });
+    }
+  };
+
   await load(currentStream);
+  mountExtras();
 
   return {
-    async setQuality(maxHeight) {
-      const next = pickQuality(streams, maxHeight);
+    async setQuality(maxHeight, { explicit = true } = {}) {
+      // A popup pick is exact: cancel any pending ramp so the
+      // player's choice is never overridden after it.
+      if (explicit) {
+        explicitQuality = true;
+        rampTarget = null;
+      }
+      const pool = (selectedAudio && streamsForTrack(selectedAudio.id)) || streams;
+      const next = pickQuality(pool, maxHeight);
       if (next && next !== currentStream) {
+        qoe.qualitySwitches.push({
+          from: currentStream ? currentStream.height || 0 : 0,
+          to: next.height || 0,
+          atSecs: Math.round(videoEl.currentTime || 0), manual: true,
+        });
+        noteQoe("quality-switch", { toHeight: next.height || 0 });
         // Keep the position and keep playing through the quality switch.
         const t = videoEl.currentTime || 0;
         const wasPlaying = !videoEl.paused && !videoEl.ended;
@@ -339,6 +1622,7 @@ export async function attachPlayer(videoEl, audioEl, streams, opts) {
     },
     stop() {
       stopped = true;
+      cleanupExtras();
       destroyHls();
       videoEl.removeEventListener("play", onPlay);
       videoEl.removeEventListener("pause", onPause);
@@ -349,6 +1633,8 @@ export async function attachPlayer(videoEl, audioEl, streams, opts) {
       videoEl.removeEventListener("error", onVideoError);
       videoEl.removeEventListener("timeupdate", syncAudio);
       videoEl.removeEventListener("timeupdate", onTimeUpdate);
+      videoEl.removeEventListener("timeupdate", onRampCheck);
+      videoEl.removeEventListener("playing", onPlaying);
       if (currentAudioEl) currentAudioEl.removeEventListener("error", onAudioError);
       try { videoEl.pause(); } catch { /* ignore */ }
       if (currentAudioEl) { try { currentAudioEl.pause(); } catch { /* ignore */ } }
@@ -367,13 +1653,50 @@ export async function attachPlayer(videoEl, audioEl, streams, opts) {
     },
     setStreams(nextStreams, nextSegments) {
       streams = Array.isArray(nextStreams) ? nextStreams : streams;
+      if (Array.isArray(nextStreams)) {
+        audioTracks = normalizeAudioTracks(extras.audioTracks, streams);
+        if (selectedAudio && !audioTracks.some((t) => t.id === selectedAudio.id)) {
+          selectedAudio = defaultAudioTrack(audioTracks, opts.defaultAudioLanguage);
+        }
+        repaintExtras();
+      }
       if (Array.isArray(nextSegments)) sponsorSegments = nextSegments;
+      // Fresh URLs for the same video: point a pending ramp at the
+      // new list's cap pick instead of a stale signed URL.
+      if (rampTarget && !explicitQuality && !ramped) {
+        const next = pickQuality(streams, opts.maxHeight || 0);
+        rampTarget = next && (next.height || 0) > (currentStream?.height || 0) ? next : null;
+      }
+    },
+    setAudioTrack,
+    get audioTracks() { return [...audioTracks]; },
+    get audioTrack() { return selectedAudio; },
+    setSubtitleDelay,
+    get subtitleDelayMs() { return subtitleDelayMs; },
+    get chapters() { return currentChapters(); },
+    qoe() { return { ...qoe }; },
+    /** Late-arriving watch extras (re-resolve / integration). */
+    setWatchExtras(next = {}) {
+      if (next.audioTracks) {
+        extras.audioTracks = next.audioTracks;
+        audioTracks = normalizeAudioTracks(next.audioTracks, streams);
+        if (!selectedAudio || !audioTracks.some((t) => t.id === selectedAudio.id)) {
+          selectedAudio = defaultAudioTrack(audioTracks, opts.defaultAudioLanguage);
+        }
+      }
+      if (next.storyboard !== undefined) extras.storyboard = next.storyboard;
+      if (next.chapters !== undefined) extras.chapters = next.chapters;
+      if (next.heatmap !== undefined) extras.heatmap = next.heatmap;
+      paintSeekbarExtras();
+      repaintExtras();
     },
     get audioEl() { return currentAudioEl; },
     get height() { return currentStream ? currentStream.height || 0 : 0; },
     get duration() { return videoEl.duration || 0; },
     get stream() { return currentStream; },
     get mode() { return mode; },
+    get rampPending() { return !!rampTarget; },
+    get explicitQuality() { return explicitQuality; },
   };
 }
 

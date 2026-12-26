@@ -6,7 +6,20 @@
 //! when it replaces cookies with `Set-Cookie`, and saving/loading.
 //!
 //! Secrets never appear in log lines or error messages.
+//!
+//! At rest (research item 27) the file is encrypted on Windows with DPAPI
+//! (`CryptProtectData`, current-user scope, app-specific entropy), stored
+//! as a small JSON envelope `{"v":1,"protected":"dpapi","data":"<base64>"}`.
+//! The FFI is declared directly against `crypt32.dll`/`kernel32.dll`, so
+//! no extra crate is needed. A legacy plaintext `session.json` still
+//! loads and is rewritten in protected form on that same load
+//! (migration), and if DPAPI itself fails the save falls back to
+//! plaintext rather than losing the sign-in. On non-Windows builds there
+//! is no OS keyring wired up: the file stays plaintext JSON, written
+//! atomically with `0600` permissions on Unix — that is the stated limit
+//! of the fallback, not encryption.
 
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use sha1::{Digest, Sha1};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -16,6 +29,156 @@ use crate::youtube::error::YtError;
 
 /// File inside the app's youtube data directory.
 const FILE: &str = "session.json";
+
+/// On-disk envelope for a protected session (see module docs). The inner
+/// payload is the same JSON a plaintext file held, so the sign-in shape
+/// is unchanged once decoded.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Envelope {
+    v: u32,
+    protected: String,
+    data: String,
+}
+
+/// Encode session JSON for disk: DPAPI envelope on Windows when the OS
+/// call succeeds, the plain bytes otherwise (non-Windows, or DPAPI
+/// failure — sign-in must keep working either way).
+fn encode_stored(plain: &[u8]) -> Vec<u8> {
+    #[cfg(windows)]
+    {
+        if let Some(cipher) = dpapi::protect(plain) {
+            let envelope = Envelope { v: 1, protected: "dpapi".to_string(), data: BASE64.encode(cipher) };
+            if let Ok(bytes) = serde_json::to_vec(&envelope) {
+                return bytes;
+            }
+        }
+        log::warn!("DPAPI protection failed; session file left unprotected");
+    }
+    plain.to_vec()
+}
+
+/// Decode bytes read from disk. Returns the session JSON and whether it
+/// was stored unprotected (legacy plaintext, or a non-Windows save), so
+/// the caller can migrate it. `None` when the bytes are neither a valid
+/// envelope nor plausible session JSON, or DPAPI refuses to unprotect
+/// (e.g. the file was copied from another Windows user) — the file is
+/// left in place in that case, never deleted on a decode failure.
+fn decode_stored(bytes: &[u8]) -> Option<(Vec<u8>, bool)> {
+    if let Ok(envelope) = serde_json::from_slice::<Envelope>(bytes) {
+        if envelope.v == 1 && envelope.protected == "dpapi" {
+            let cipher = BASE64.decode(envelope.data.as_bytes()).ok()?;
+            #[cfg(windows)]
+            {
+                return dpapi::unprotect(&cipher).map(|plain| (plain, false));
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = cipher;
+                log::warn!("session file is DPAPI-protected; cannot read it on this OS");
+                return None;
+            }
+        }
+    }
+    // Legacy / fallback plaintext: only accept it if it parses as a
+    // session, so random corruption is not mistaken for a login.
+    serde_json::from_slice::<Session>(bytes).ok()?;
+    Some((bytes.to_vec(), true))
+}
+
+/// Windows DPAPI via raw FFI — `crypt32.dll` is always present on
+/// Windows, and declaring the two calls directly avoids a `windows`
+/// crate dependency (and its build weight) for one feature.
+#[cfg(windows)]
+mod dpapi {
+    use std::ffi::c_void;
+
+    /// `DATA_BLOB` from `wincrypt.h`.
+    #[repr(C)]
+    struct DataBlob {
+        cb_data: u32,
+        pb_data: *mut u8,
+    }
+
+    /// Never show DPAPI UI; this runs unattended at save/load time.
+    const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x1;
+
+    /// App-specific optional entropy: another app (or a generic DPAPI
+    /// dump tool) running as this user still cannot unprotect the blob
+    /// without knowing this value. It is not a secret key — DPAPI's
+    /// per-user master key is the actual protection.
+    const ENTROPY: &[u8] = b"net.youtube.desktop/session/v1";
+
+    #[link(name = "crypt32")]
+    extern "system" {
+        fn CryptProtectData(
+            data_in: *const DataBlob,
+            description: *const u16,
+            optional_entropy: *const DataBlob,
+            reserved: *mut c_void,
+            prompt_struct: *mut c_void,
+            flags: u32,
+            data_out: *mut DataBlob,
+        ) -> i32;
+        fn CryptUnprotectData(
+            data_in: *const DataBlob,
+            description: *mut *mut u16,
+            optional_entropy: *const DataBlob,
+            reserved: *mut c_void,
+            prompt_struct: *mut c_void,
+            flags: u32,
+            data_out: *mut DataBlob,
+        ) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LocalFree(mem: *mut c_void) -> *mut c_void;
+    }
+
+    fn blob(bytes: &[u8]) -> DataBlob {
+        DataBlob { cb_data: bytes.len() as u32, pb_data: bytes.as_ptr() as *mut u8 }
+    }
+
+    /// Copy a DPAPI output blob into a `Vec` and free the original.
+    ///
+    /// # Safety
+    /// `out` must be a blob DPAPI filled in on a successful call.
+    unsafe fn take_blob(out: &DataBlob) -> Vec<u8> {
+        let bytes = std::slice::from_raw_parts(out.pb_data, out.cb_data as usize).to_vec();
+        LocalFree(out.pb_data as *mut c_void);
+        bytes
+    }
+
+    pub fn protect(plain: &[u8]) -> Option<Vec<u8>> {
+        let input = blob(plain);
+        let entropy = blob(ENTROPY);
+        let mut out = DataBlob { cb_data: 0, pb_data: std::ptr::null_mut() };
+        // SAFETY: all pointers are valid for the call; DPAPI allocates
+        // `out.pb_data`, freed in take_blob. Description is null.
+        let ok = unsafe {
+            CryptProtectData(&input, std::ptr::null(), &entropy, std::ptr::null_mut(), std::ptr::null_mut(), CRYPTPROTECT_UI_FORBIDDEN, &mut out)
+        };
+        if ok == 0 || out.pb_data.is_null() {
+            return None;
+        }
+        Some(unsafe { take_blob(&out) })
+    }
+
+    pub fn unprotect(cipher: &[u8]) -> Option<Vec<u8>> {
+        let input = blob(cipher);
+        let entropy = blob(ENTROPY);
+        let mut out = DataBlob { cb_data: 0, pb_data: std::ptr::null_mut() };
+        // SAFETY: as in protect; description out-param is null (we do
+        // not need the description string DPAPI would allocate).
+        let ok = unsafe {
+            CryptUnprotectData(&input, std::ptr::null_mut(), &entropy, std::ptr::null_mut(), std::ptr::null_mut(), CRYPTPROTECT_UI_FORBIDDEN, &mut out)
+        };
+        if ok == 0 || out.pb_data.is_null() {
+            return None;
+        }
+        Some(unsafe { take_blob(&out) })
+    }
+}
 
 /// The signed-in session.
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -159,33 +322,64 @@ impl Session {
         Some(Self { cookie, session_index: self.session_index, page_id: self.page_id.clone(), replaced: Default::default() })
     }
 
-    /// Save to `dir/session.json`. Returns whether it was written.
+    /// Save to `dir/session.json` (DPAPI-protected on Windows; see the
+    /// module docs). Written to a temp file and renamed over the target,
+    /// so a crash mid-save cannot truncate the only copy of the login.
+    /// Returns whether it was written.
     pub fn save(&self, dir: &Path) -> bool {
-        let target = dir.join(FILE);
         if let Err(e) = std::fs::create_dir_all(dir) {
             log::warn!("couldn't create session directory {}: {e}", dir.display());
             return false;
         }
-        match serde_json::to_vec(self) {
-            Ok(bytes) => {
-                if let Err(e) = std::fs::write(&target, bytes) {
-                    log::warn!("couldn't write session file: {e}");
-                    false
-                } else {
-                    true
-                }
-            }
+        let plain = match serde_json::to_vec(self) {
+            Ok(bytes) => bytes,
             Err(e) => {
                 log::warn!("couldn't encode session: {e}");
-                false
+                return false;
+            }
+        };
+        let stored = encode_stored(&plain);
+        let target = dir.join(FILE);
+        let tmp = dir.join(format!("{FILE}.tmp"));
+        if let Err(e) = std::fs::write(&tmp, &stored) {
+            log::warn!("couldn't write session file: {e}");
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            // Plaintext fallback on Unix: owner-only, like an SSH key.
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+        }
+        match std::fs::rename(&tmp, &target) {
+            Ok(()) => true,
+            Err(e) => {
+                // Windows rename cannot replace an existing file in some
+                // cases (target open elsewhere); fall back to a direct
+                // write so the rotated cookies are not lost.
+                log::warn!("couldn't replace session file ({e}); writing directly");
+                let _ = std::fs::remove_file(&tmp);
+                std::fs::write(&target, &stored).is_ok()
             }
         }
     }
 
-    /// Load `dir/session.json`, if present and valid.
+    /// Load `dir/session.json`, if present and valid. A legacy plaintext
+    /// file is migrated to the protected form on Windows as part of the
+    /// load (best effort: a failed rewrite still returns the session).
     pub fn load(dir: &Path) -> Option<Self> {
         let bytes = std::fs::read(dir.join(FILE)).ok()?;
-        serde_json::from_slice::<Self>(&bytes).ok()
+        let (plain, was_plaintext) = decode_stored(&bytes)?;
+        let session = serde_json::from_slice::<Self>(&plain).ok()?;
+        if was_plaintext {
+            #[cfg(windows)]
+            {
+                if session.save(dir) {
+                    log::info!("migrated plaintext session file to DPAPI-protected form");
+                }
+            }
+        }
+        Some(session)
     }
 
     /// Delete the saved session.
@@ -197,6 +391,20 @@ impl Session {
     /// rotated other cookies.
     pub fn same_login(&self, other: &Self) -> bool {
         self.get("SAPISID") == other.get("SAPISID") && self.page_id == other.page_id
+    }
+
+    /// Whether two sessions belong to the same Google account, whichever
+    /// channel each acts as. Used to decide whether account-linked state
+    /// (the persisted visitor data) survives a session change: a channel
+    /// switch keeps it, signing in as someone else does not.
+    pub fn same_account(&self, other: &Self) -> bool {
+        fn id<'a>(s: &'a Session) -> Option<&'a str> {
+            s.get("SAPISID").or_else(|| s.get("__Secure-1PAPISID"))
+        }
+        match (id(self), id(other)) {
+            (Some(a), Some(b)) => a == b,
+            _ => false,
+        }
     }
 }
 
@@ -281,6 +489,36 @@ mod tests {
         Session::remove(&dir);
         assert!(Session::load(&dir).is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_plaintext_file_still_loads() {
+        let dir = std::env::temp_dir().join(format!("ytcore-session-legacy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // The pre-item-27 on-disk shape, byte for byte.
+        std::fs::write(dir.join(FILE), br#"{"cookie":"SID=a; SAPISID=k","session_index":0,"page_id":null}"#).unwrap();
+        let loaded = Session::load(&dir).unwrap();
+        assert_eq!(loaded.cookie(), "SID=a; SAPISID=k");
+        // On Windows the load migrates the file; the cookie must not be
+        // readable in the stored bytes afterwards. Off Windows the
+        // documented fallback keeps plaintext, so only check there that
+        // a second load still works.
+        #[cfg(windows)]
+        {
+            let stored = std::fs::read_to_string(dir.join(FILE)).unwrap();
+            assert!(!stored.contains("SAPISID=k"), "migrated file must not hold the cookie in clear");
+        }
+        assert!(Session::load(&dir).is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn decode_stored_rejects_garbage_and_foreign_envelopes() {
+        assert!(decode_stored(b"not json").is_none());
+        assert!(decode_stored(br#"{"unrelated":true}"#).is_none());
+        assert!(decode_stored(br#"{"v":99,"protected":"dpapi","data":"AA=="}"#).is_none());
+        assert!(decode_stored(br#"{"v":1,"protected":"dpapi","data":"!!!not-base64!!!"}"#).is_none());
     }
 
     #[test]

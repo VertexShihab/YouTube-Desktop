@@ -42,7 +42,7 @@ jobs:
         run: cargo test --workspace
 
       - name: Run renderer tests
-        run: node --test src/renderer/yt-bridge.test.mjs src/renderer/yt-chrome.test.mjs src/renderer/yt-downloads.test.mjs src/renderer/yt-home.test.mjs src/renderer/yt-library.test.mjs src/renderer/yt-player.test.mjs src/renderer/yt-shell.test.mjs src/renderer/yt-state.test.mjs src/renderer/yt-watch.test.mjs
+        run: node --test src/renderer/yt-cache.test.mjs src/renderer/yt-bridge.test.mjs src/renderer/yt-chrome.test.mjs src/renderer/yt-downloads.test.mjs src/renderer/yt-home.test.mjs src/renderer/yt-library.test.mjs src/renderer/yt-player.test.mjs src/renderer/yt-shell.test.mjs src/renderer/yt-state.test.mjs src/renderer/yt-watch.test.mjs
 
       - name: Install Tauri CLI (prebuilt)
         # Prebuilt binary from the official tauri-apps/tauri release;
@@ -65,31 +65,51 @@ jobs:
         with:
           name: YouTube ${{ github.ref_name }}
           body: |
-            ## What's new in 1.1.0
-            - The whole app now runs on the AniFam shell: same
-              sidebar, top bar, dark and light themes, theme
-              presets, fonts, home hero and shelves, watch page
-              and settings sheet. YouTube's own system stays
-              underneath: sign-in, InnerTube, streams and
-              downloads are unchanged.
-            - AniFam player: same buttons, seekbar and settings
-              popup, holding YouTube's Quality, Speed, Captions,
-              SponsorBlock and Aspect options. Aspect changes
-              affect only the video; the title and buttons stay.
-            - Mini player and picture-in-picture, next/previous
-              with auto-next, keyboard shortcuts, F for player
-              fullscreen and F11 for the whole app.
-            - Downloads page and modal with progress, cancel and
-              offline playback in the AniFam player.
-            - Watch data loads in parallel, playback starts on
-              its own, and switching quality keeps your position
-              and player state.
+            ## What's new in 1.2.0
+            - Home rebuilt YouTube-style inside the AniFam shell:
+              featured hero with high-resolution thumbnails, topic
+              chips as single-line pills with All selected, a
+              4-across video grid with 5-across Shorts shelves,
+              and unlimited scroll loading as you go.
+            - Hovering a video plays a muted preview inside the
+              thumbnail. Continue Watching now comes from your
+              Google account YouTube history, merged with local
+              positions. Your profile photo, name and channel
+              switcher sit beside the window buttons.
+            - Playback recovers on its own: a failed stream is
+              re-resolved fresh at the same position, with a
+              manual Retry if that still fails. Up next is filled
+              again.
+            - Audio box in the player settings, AniFam style:
+              Original voice is always the default and first in
+              the list; AI-dubbed voice tracks are listed under
+              it with readable language names.
+            - Queue with Play next, reorder, repeat and shuffle;
+              save-to-playlist picker with playlist creation;
+              comments can be posted, sorted Top/Newest, and
+              comment Like works; real search filters for date,
+              duration, type and sort; subtitle delay with G/H.
+            - Chapters with a segmented seekbar and panel,
+              most-replayed heatmap, and storyboard seek previews.
+            - Faster everywhere: page cache with instant back and
+              scroll restore, hover prefetch, parallel requests
+              with dedup and retry, disk cache-first home, light
+              startup, fast first frame, virtual feed, and window
+              size/position restore.
+            - Incognito mode, offline cache mode, crash recovery,
+              subscriptions/history import and export, proxy
+              setting, DeArrow opt-in, and the AniFam in-app
+              update system pointed at this public repository.
+            - Sign-in token is stored DPAPI-encrypted on Windows,
+              and the app now ships a strict content security
+              policy.
 
             ## Honest notes
             - Sign-in uses YouTube's unofficial web API. It may
               break when YouTube changes it, and Google may ask
               you to sign in again.
-            - Real sign-in and playback still need testing on a
+            - Real sign-in, playback, AI voice tracks, comment
+              posting and the updater still need testing on a
               real PC.
             - The installers are unsigned, so Windows SmartScreen
               may warn on first run. Choose "More info" then

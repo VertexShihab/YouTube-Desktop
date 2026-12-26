@@ -1,11 +1,9 @@
-// Profile page (round 3): AniFam profile layout (hero card, menu
-// rows) dressed with the Google account. The backend status carries
-// the channel name only — no avatar URL, email or handle — so the
-// hero uses the initial disc and only real data is shown. Signed
-// out, the page is the sign-in gate. Library shortcuts use the
-// library counts when the library loads.
+// Profile page: AniFam profile layout (hero card, menu rows)
+// dressed with the Google account. Name, handle, email, photo and
+// the channel list come from yt_account (Aeri's account_menu +
+// accounts_list system); signed out, the page is the sign-in gate.
 
-import { escapeHtml } from "./yt-state.js";
+import { escapeHtml, isIncognito, setIncognito, youtubeQueue } from "./yt-state.js";
 import {
   initialDisc,
   skeletonProfile,
@@ -29,10 +27,30 @@ const MENU = [
   { hash: "#/settings", iconName: "gear", label: "Settings", hint: "Appearance, playback and more" },
 ];
 
-/** Profile markup. status: {signedIn, channel}; counts optional. */
-export function renderProfilePage(status, counts = {}) {
-  const s = status || {};
-  const name = s.channel || "YouTube account";
+/** Profile markup. account: yt_account info; counts optional. */
+export function renderProfilePage(account, counts = {}, opts = {}) {
+  const s = account || {};
+  const name = s.name || s.channel || "YouTube account";
+  const sub = [s.handle || "", s.email || ""].filter(Boolean).join(" · ") || "Signed in with Google";
+  const channels = Array.isArray(s.channels) ? s.channels : [];
+  const switchRows =
+    channels.length > 1
+      ? `<div class="yt-channel-switch"><div class="yt-menu-section">Switch channel</div>` +
+        channels
+          .map(
+            (ch, i) =>
+              `<button type="button" class="menu-item" data-switch-channel="${i}" ${ch.selected ? "disabled" : ""}>` +
+              (ch.photo
+                ? `<img class="yt-chan-ava" src="${escapeHtml(ch.photo)}" alt="" />`
+                : initialDisc(ch.name)) +
+              `<span class="mi-body"><span class="mi-label">${escapeHtml(ch.name)}</span>` +
+              `<span class="mi-hint">${escapeHtml(ch.selected ? "Current channel" : ch.handle || (ch.hasChannel ? "" : "No channel"))}</span></span>` +
+              (ch.selected ? `<span class="mi-arrow">${icon("check", 16)}</span>` : `<span class="mi-arrow">${icon("chevronRight", 16)}</span>`) +
+              `</button>`
+          )
+          .join("") +
+        `</div>`
+      : "";
   const rows = MENU.map((item) => {
     const count = item.countKey && Number.isFinite(counts[item.countKey]) ? counts[item.countKey] : null;
     return (
@@ -47,12 +65,27 @@ export function renderProfilePage(status, counts = {}) {
   return (
     `<div class="yt-page yt-profile">` +
     `<div class="yt-profile-hero">` +
-    initialDisc(name, "yt-initial yt-initial-hero") +
+    (s.photo
+      ? `<img class="yt-profile-photo" src="${escapeHtml(s.photo)}" alt="" />`
+      : initialDisc(name, "yt-initial yt-initial-hero")) +
     `<div class="yt-profile-info"><h1 class="yt-page-title">${escapeHtml(name)}</h1>` +
-    `<div class="yt-watch-meta">Signed in with Google</div></div>` +
+    `<div class="yt-watch-meta">${escapeHtml(sub)}</div></div>` +
     `<button type="button" class="yt-btn" id="yt-profile-signout">Sign out</button>` +
     `</div>` +
+    switchRows +
     `<div class="menu">${rows}</div>` +
+    `<div class="menu yt-profile-toggles">` +
+    `<button type="button" class="menu-item" id="yt-profile-incognito" aria-pressed="${!!opts.incognito}">` +
+    `<span class="mi-ico">${icon("shield", 18)}</span>` +
+    `<span class="mi-body"><span class="mi-label">Incognito</span>` +
+    `<span class="mi-hint">${opts.incognito ? "On — history, searches and resume positions are not recorded" : "Off — watch without recording history"}</span></span>` +
+    `<span class="yt-switch${opts.incognito ? " on" : ""}" aria-hidden="true"><i></i></span></button>` +
+    (opts.queueCount
+      ? `<div class="menu-item"><span class="mi-ico">${icon("listView", 18)}</span>` +
+        `<span class="mi-body"><span class="mi-label">Queue</span><span class="mi-hint">${opts.queueCount} video${opts.queueCount === 1 ? "" : "s"} queued</span></span>` +
+        `<button type="button" class="btn small" id="yt-profile-queue-clear">Clear</button></div>`
+      : "") +
+    `</div>` +
     `</div>`
   );
 }
@@ -91,8 +124,39 @@ export async function mountProfile(root, deps = {}) {
       watchLater: (lib.watchLater || []).length,
     };
   } catch { /* counts stay empty */ }
-  root.innerHTML = renderProfilePage(status, counts);
+  let account = null;
+  try {
+    account = api.account ? await api.account() : null;
+  } catch { /* hero falls back to the initial disc */ }
+  root.innerHTML = renderProfilePage(account?.signedIn ? account : status, counts, { incognito: isIncognito(), queueCount: youtubeQueue.length });
   paintPage(root);
+  root.querySelectorAll("[data-switch-channel]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const ch = (account?.channels || [])[Number(btn.dataset.switchChannel)];
+      if (!ch || ch.selected) return;
+      btn.disabled = true;
+      try {
+        await api.switchChannel(ch.pageId ?? null);
+        toast(`Switched to ${ch.name}`);
+        deps.onSwitchChannel?.();
+        mountProfile(root, deps);
+      } catch (e) {
+        btn.disabled = false;
+        toast(e?.message || "Could not switch channel");
+      }
+    });
+  });
+  root.querySelector("#yt-profile-incognito")?.addEventListener("click", () => {
+    const on = setIncognito(!isIncognito());
+    toast(on ? "Incognito on — nothing will be recorded" : "Incognito off");
+    deps.onIncognitoToggle?.(on);
+    mountProfile(root, deps);
+  });
+  root.querySelector("#yt-profile-queue-clear")?.addEventListener("click", () => {
+    youtubeQueue.clear();
+    toast("Queue cleared");
+    mountProfile(root, deps);
+  });
   root.querySelector("#yt-profile-signout")?.addEventListener("click", async () => {
     const ok = await confirmModal({
       title: "Sign out?",

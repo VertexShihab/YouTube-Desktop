@@ -56,53 +56,36 @@ pub fn parse_home(resp: &serde_json::Value) -> HomePage {
         }
     }
     page.shelves = shelves;
+    dedupe_page(&mut page);
     page
+}
+
+/// Drops duplicate videos within a page (by id, first one wins) and any
+/// shelf that ends up empty.
+fn dedupe_page(page: &mut HomePage) {
+    let mut seen = std::collections::HashSet::new();
+    for shelf in &mut page.shelves {
+        shelf.videos.retain(|v| v.id.is_empty() || seen.insert(v.id.clone()));
+    }
+    page.shelves.retain(|s| !s.videos.is_empty() || !s.playlists.is_empty() || !s.channels.is_empty());
+}
+
+fn shelf_has_items(s: &Shelf) -> bool {
+    !s.videos.is_empty() || !s.playlists.is_empty() || !s.channels.is_empty()
+}
+
+/// Marks a shelf `"shorts"` when its title says so or every video in it is a
+/// short; otherwise it stays `"videos"`.
+fn finish_shelf(mut s: Shelf) -> Shelf {
+    if s.title.trim().eq_ignore_ascii_case("shorts") || (!s.videos.is_empty() && s.videos.iter().all(|v| v.is_short)) {
+        s.kind = "shorts".to_owned();
+    }
+    s
 }
 
 fn parse_rich_grid(grid: &serde_json::Value, page: &mut HomePage, shelves: &mut Vec<Shelf>) {
     let items = grid.get("contents").and_then(serde_json::Value::as_array).cloned().unwrap_or_default();
-    let mut loose: Vec<Video> = Vec::new();
-    for item in &items {
-        if let Some(cont) = item.pointer("/continuationItemRenderer/continuationEndpoint/continuationCommand/token").and_then(serde_json::Value::as_str) {
-            if !cont.is_empty() {
-                page.continuation = Some(cont.to_owned());
-            }
-            continue;
-        }
-        if let Some(r) = item.get("richSectionRenderer") {
-            if let Some(s) = parse_rich_section(r) {
-                if !s.videos.is_empty() || !s.playlists.is_empty() || !s.channels.is_empty() {
-                    shelves.push(s);
-                }
-            }
-            continue;
-        }
-        if let Some(r) = item.get("richItemRenderer") {
-            let content = &r["content"];
-            // Shorts shelf inside a rich item?
-            if let Some(reel) = content.get("reelShelfRenderer") {
-                let videos: Vec<Video> = reel.get("items").and_then(serde_json::Value::as_array).map(|a| a.iter().filter_map(parse::parse_video_item).collect()).unwrap_or_default();
-                if !videos.is_empty() {
-                    shelves.push(Shelf { title: parse::runs_text(&reel["title"]), videos, ..Default::default() });
-                }
-                continue;
-            }
-            if let Some(v) = parse::parse_video_item(content) {
-                loose.push(v);
-            }
-            continue;
-        }
-        if let Some(r) = item.get("richShelfRenderer") {
-            if let Some(s) = parse_rich_shelf(r) {
-                if !s.videos.is_empty() || !s.playlists.is_empty() || !s.channels.is_empty() {
-                    shelves.push(s);
-                }
-            }
-        }
-    }
-    if !loose.is_empty() {
-        shelves.insert(0, Shelf { title: String::new(), videos: loose, ..Default::default() });
-    }
+    process_items(&items, page, shelves);
     if let Some(chips) = grid.get("header").and_then(|h| h.get("feedFilterChipBarRenderer")).and_then(|c| c.get("contents")).and_then(serde_json::Value::as_array) {
         for c in chips {
             let cc = &c["chipCloudChipRenderer"];
@@ -114,21 +97,111 @@ fn parse_rich_grid(grid: &serde_json::Value, page: &mut HomePage, shelves: &mut 
     }
 }
 
-fn parse_rich_section(r: &serde_json::Value) -> Option<Shelf> {
-    let content = r.get("content")?;
+/// Walks grid/continuation items in feed order: loose videos collect into
+/// their own untitled shelf in place (flushed when a section arrives and at
+/// the end), sections and shelves keep their position.
+fn process_items(items: &[serde_json::Value], page: &mut HomePage, shelves: &mut Vec<Shelf>) {
+    fn flush(loose: &mut Vec<Video>, shelves: &mut Vec<Shelf>) {
+        if !loose.is_empty() {
+            shelves.push(Shelf { title: String::new(), videos: std::mem::take(loose), ..Default::default() });
+        }
+    }
+    let mut loose: Vec<Video> = Vec::new();
+    for item in items {
+        let token = item
+            .pointer("/continuationItemRenderer/continuationEndpoint/continuationCommand/token")
+            .or_else(|| item.pointer("/continuationItemRenderer/button/buttonRenderer/command/continuationCommand/token"))
+            .and_then(serde_json::Value::as_str);
+        if let Some(cont) = token {
+            if !cont.is_empty() {
+                page.continuation = Some(cont.to_owned());
+            }
+            continue;
+        }
+        if let Some(r) = item.get("richSectionRenderer") {
+            flush(&mut loose, shelves);
+            for s in parse_rich_section(r, page) {
+                if shelf_has_items(&s) {
+                    shelves.push(s);
+                }
+            }
+            continue;
+        }
+        if let Some(r) = item.get("richShelfRenderer") {
+            flush(&mut loose, shelves);
+            if let Some(s) = parse_rich_shelf(r) {
+                if shelf_has_items(&s) {
+                    shelves.push(s);
+                }
+            }
+            continue;
+        }
+        if let Some(reel) = item.get("reelShelfRenderer") {
+            flush(&mut loose, shelves);
+            if let Some(s) = parse_reel_shelf(reel) {
+                if shelf_has_items(&s) {
+                    shelves.push(s);
+                }
+            }
+            continue;
+        }
+        if item.get("itemSectionRenderer").is_some() {
+            flush(&mut loose, shelves);
+            if let Some(s) = parse_section(item) {
+                if shelf_has_items(&s) {
+                    shelves.push(s);
+                }
+            }
+            continue;
+        }
+        if let Some(r) = item.get("richItemRenderer") {
+            let content = &r["content"];
+            // Shorts shelf inside a rich item?
+            if let Some(reel) = content.get("reelShelfRenderer") {
+                flush(&mut loose, shelves);
+                if let Some(s) = parse_reel_shelf(reel) {
+                    if shelf_has_items(&s) {
+                        shelves.push(s);
+                    }
+                }
+                continue;
+            }
+            if let Some(v) = parse::parse_video_item(content) {
+                loose.push(v);
+            }
+            continue;
+        }
+        // A bare video renderer (section-list style continuation items).
+        if let Some(v) = parse::parse_video_item(item) {
+            loose.push(v);
+        }
+    }
+    flush(&mut loose, shelves);
+}
+
+/// A `reelShelfRenderer`: always a Shorts shelf.
+fn parse_reel_shelf(reel: &serde_json::Value) -> Option<Shelf> {
+    let videos: Vec<Video> = reel.get("items").and_then(serde_json::Value::as_array).map(|a| a.iter().filter_map(parse::parse_video_item).collect()).unwrap_or_default();
+    Some(Shelf { title: parse::runs_text(&reel["title"]), videos, kind: "shorts".to_owned(), ..Default::default() })
+}
+
+fn parse_rich_section(r: &serde_json::Value, page: &mut HomePage) -> Vec<Shelf> {
+    let Some(content) = r.get("content") else { return Vec::new() };
     if let Some(shelf) = content.get("richShelfRenderer") {
-        return parse_rich_shelf(shelf);
+        return parse_rich_shelf(shelf).into_iter().collect();
     }
     if let Some(shelf) = content.get("shelfRenderer") {
-        return parse_shelf_renderer(shelf);
+        return parse_shelf_renderer(shelf).into_iter().collect();
+    }
+    if let Some(reel) = content.get("reelShelfRenderer") {
+        return parse_reel_shelf(reel).into_iter().collect();
     }
     if let Some(grid) = content.get("richGridRenderer") {
-        let mut page = HomePage::default();
         let mut shelves = Vec::new();
-        parse_rich_grid(grid, &mut page, &mut shelves);
-        return shelves.into_iter().next();
+        parse_rich_grid(grid, page, &mut shelves);
+        return shelves;
     }
-    None
+    Vec::new()
 }
 
 fn parse_rich_shelf(shelf: &serde_json::Value) -> Option<Shelf> {
@@ -140,16 +213,18 @@ fn parse_rich_shelf(shelf: &serde_json::Value) -> Option<Shelf> {
             if let Some(v) = parse::parse_video_item(&r["content"]) {
                 s.videos.push(v);
             }
+        } else if let Some(v) = parse::parse_video_item(c) {
+            s.videos.push(v);
         }
     }
-    Some(s)
+    Some(finish_shelf(s))
 }
 
 fn parse_shelf_renderer(shelf: &serde_json::Value) -> Option<Shelf> {
     let title = parse::runs_text(&shelf["title"]);
     let items = shelf.get("content").and_then(|c| c.get("verticalListRenderer")?.get("items").or_else(|| c.get("horizontalListRenderer")?.get("items")));
     let videos = items.and_then(serde_json::Value::as_array).map(|a| a.iter().filter_map(parse::parse_video_item).collect()).unwrap_or_default();
-    Some(Shelf { title, videos, ..Default::default() })
+    Some(finish_shelf(Shelf { title, videos, ..Default::default() }))
 }
 
 fn parse_section(section: &serde_json::Value) -> Option<Shelf> {
@@ -158,6 +233,12 @@ fn parse_section(section: &serde_json::Value) -> Option<Shelf> {
     let items = isr.get("contents").and_then(serde_json::Value::as_array).cloned().unwrap_or_default();
     let mut s = Shelf { title, ..Default::default() };
     for it in &items {
+        if let Some(reel) = it.get("reelShelfRenderer") {
+            if let Some(reel_shelf) = parse_reel_shelf(reel) {
+                s.videos.extend(reel_shelf.videos);
+            }
+            continue;
+        }
         if let Some(v) = parse::parse_video_item(it) {
             s.videos.push(v);
         }
@@ -168,7 +249,7 @@ fn parse_section(section: &serde_json::Value) -> Option<Shelf> {
             s.channels.push(c);
         }
     }
-    Some(s)
+    Some(finish_shelf(s))
 }
 
 /// The trending feed, used when the home feed is empty (signed out).
@@ -194,36 +275,59 @@ pub async fn home(client: &InnertubeClient, session: Option<&Session>) -> Result
     }
 }
 
-/// The next page of the home feed by its continuation token.
-pub async fn home_continue(client: &InnertubeClient, token: &str, session: Option<&Session>) -> Result<Shelf, YtError> {
-    let mut resp = client.call(&WEB, "browse", json!({"continuation": token}), session).await?;
-    strip_ads(&mut resp);
-    let mut videos = Vec::new();
-    collect_videos(&resp, &mut videos);
-    Ok(Shelf { title: String::new(), videos, ..Default::default() })
-}
-
-/// Depth-first collection of every video renderer in a response, in order.
-fn collect_videos(v: &serde_json::Value, out: &mut Vec<Video>) {
-    match v {
-        serde_json::Value::Object(map) => {
-            for key in ["videoRenderer", "compactVideoRenderer", "lockupViewModel", "gridVideoRenderer"] {
-                if let Some(child) = map.get(key) {
-                    if let Some(video) = parse::parse_video_child(key, child) {
-                        out.push(video);
+/// Parses a home continuation response into a [`HomePage`].
+///
+/// Infinite-scroll answers append items:
+/// `onResponseReceivedActions[].appendContinuationItemsAction.continuationItems`
+/// (or the same under `onResponseReceivedEndpoints`). Chip answers often
+/// return a whole new rich grid (with header chips) or a
+/// `reloadContinuationItemsCommand` instead; both shapes are parsed and
+/// merged, duplicates dropped. Chips are empty for a plain append.
+pub fn parse_home_continuation(resp: &serde_json::Value) -> HomePage {
+    // Full-grid shape (chip click): shelves, chips and token from parse_home.
+    let mut page = parse_home(resp);
+    let mut extra: Vec<Shelf> = Vec::new();
+    for key in ["onResponseReceivedActions", "onResponseReceivedEndpoints"] {
+        for action in resp.get(key).and_then(serde_json::Value::as_array).into_iter().flatten() {
+            for cmd in ["appendContinuationItemsAction", "reloadContinuationItemsCommand"] {
+                if let Some(items) = action.pointer(&format!("/{cmd}/continuationItems")).and_then(serde_json::Value::as_array) {
+                    process_items(items, &mut page, &mut extra);
+                }
+            }
+        }
+    }
+    // Older continuationContents shapes.
+    if let Some(cc) = resp.get("continuationContents") {
+        if let Some(grid) = cc.get("richGridRenderer") {
+            parse_rich_grid(grid, &mut page, &mut extra);
+        }
+        if let Some(items) = cc.pointer("/richGridContinuation/contents").and_then(serde_json::Value::as_array) {
+            process_items(items, &mut page, &mut extra);
+        }
+        for list_key in ["sectionListRenderer", "sectionListContinuation"] {
+            if let Some(sections) = cc.pointer(&format!("/{list_key}/contents")).and_then(serde_json::Value::as_array) {
+                for section in sections {
+                    if let Some(s) = parse_section(section) {
+                        if shelf_has_items(&s) {
+                            extra.push(s);
+                        }
                     }
                 }
             }
-            for (k, child) in map {
-                if matches!(k.as_str(), "videoRenderer" | "compactVideoRenderer" | "lockupViewModel" | "gridVideoRenderer") {
-                    continue;
-                }
-                collect_videos(child, out);
-            }
         }
-        serde_json::Value::Array(items) => items.iter().for_each(|x| collect_videos(x, out)),
-        _ => {}
     }
+    page.shelves.extend(extra);
+    dedupe_page(&mut page);
+    page
+}
+
+/// The next page of the home feed by its continuation token (also used for
+/// filter-chip tokens). Returns a full [`HomePage`]: shelves in feed order,
+/// the next continuation token, and chips when the answer carried them.
+pub async fn home_continue(client: &InnertubeClient, token: &str, session: Option<&Session>) -> Result<HomePage, YtError> {
+    let mut resp = client.call(&WEB, "browse", json!({"continuation": token}), session).await?;
+    strip_ads(&mut resp);
+    Ok(parse_home_continuation(&resp))
 }
 
 /// Also used by the search fallback: parse an ANDROID browse response's
@@ -277,6 +381,8 @@ mod tests {
         assert_eq!(page.shelves[1].videos[0].id, "v3");
         assert_eq!(page.shelves[2].videos[0].id, "sh1");
         assert!(page.shelves[2].videos[0].is_short);
+        assert_eq!(page.shelves[0].kind, "videos");
+        assert_eq!(page.shelves[2].kind, "shorts");
     }
 
     #[test]
@@ -319,15 +425,83 @@ mod tests {
         assert!(page.continuation.is_none());
     }
 
+    fn rich_video(id: &str) -> serde_json::Value {
+        json!({"richItemRenderer": {"content": {"videoRenderer": {"videoId": id, "title": {"simpleText": id}, "thumbnail": {"thumbnails": []}}}}})
+    }
+
     #[test]
-    fn collect_videos_finds_nested_renderers_in_order() {
-        let resp = json!({"contents": {
-            "first": {"videoRenderer": {"videoId": "a", "title": {"simpleText": "A"}}},
-            "list": [{"compactVideoRenderer": {"videoId": "b"}}, {"lockupViewModel": {"contentId": "c", "contentType": "LOCKUP_CONTENT_TYPE_VIDEO", "metadata": {"lockupMetadataViewModel": {"title": {"content": "C"}}}}}]
-        }});
-        let mut out = Vec::new();
-        collect_videos(&resp, &mut out);
-        let ids: Vec<&str> = out.iter().map(|v| v.id.as_str()).collect();
-        assert_eq!(ids, vec!["a", "b", "c"]);
+    fn loose_videos_keep_feed_order_around_shelves() {
+        let resp = json!({"contents": {"richGridRenderer": {"contents": [
+            rich_video("v1"),
+            {"richSectionRenderer": {"content": {"richShelfRenderer": {"title": {"simpleText": "Trending"}, "contents": [rich_video("v2")]}}}},
+            rich_video("v3"),
+            rich_video("v3"),
+            {"richItemRenderer": {"content": {"reelShelfRenderer": {"title": {"simpleText": "Shorts"}, "items": [
+                {"reelItemRenderer": {"videoId": "sh1", "headline": {"simpleText": "S"}, "thumbnail": {"thumbnails": []}}}
+            ]}}}},
+            rich_video("v4")
+        ]}}});
+        let page = parse_home(&resp);
+        let shape: Vec<(&str, &str, Vec<&str>)> = page
+            .shelves
+            .iter()
+            .map(|s| (s.title.as_str(), s.kind.as_str(), s.videos.iter().map(|v| v.id.as_str()).collect()))
+            .collect();
+        assert_eq!(
+            shape,
+            vec![
+                ("", "videos", vec!["v1"]),
+                ("Trending", "videos", vec!["v2"]),
+                ("", "videos", vec!["v3"]),
+                ("Shorts", "shorts", vec!["sh1"]),
+                ("", "videos", vec!["v4"]),
+            ]
+        );
+    }
+
+    #[test]
+    fn continuation_append_with_shorts_section_and_next_token() {
+        let resp = json!({"onResponseReceivedActions": [{"appendContinuationItemsAction": {"continuationItems": [
+            rich_video("n1"),
+            rich_video("n1"),
+            {"richSectionRenderer": {"content": {"richShelfRenderer": {"title": {"simpleText": "Shorts"}, "contents": [
+                {"richItemRenderer": {"content": {"shortsLockupViewModel": {"entityId": "sh9", "overlayMetadata": {"primaryText": {"content": "Nine"}, "secondaryText": {"content": "2M views"}}, "thumbnail": {"thumbnailViewModel": {"image": {"sources": []}}}}}}}
+            ]}}}},
+            rich_video("n2"),
+            {"continuationItemRenderer": {"continuationEndpoint": {"continuationCommand": {"token": "PAGE_3"}}}}
+        ]}}]});
+        let page = parse_home_continuation(&resp);
+        assert!(page.chips.is_empty());
+        assert_eq!(page.continuation.as_deref(), Some("PAGE_3"));
+        let shape: Vec<(&str, &str, Vec<&str>)> = page
+            .shelves
+            .iter()
+            .map(|s| (s.title.as_str(), s.kind.as_str(), s.videos.iter().map(|v| v.id.as_str()).collect()))
+            .collect();
+        assert_eq!(shape, vec![("", "videos", vec!["n1"]), ("Shorts", "shorts", vec!["sh9"]), ("", "videos", vec!["n2"])]);
+        assert_eq!(page.shelves[1].videos[0].view_count, Some(2_000_000));
+    }
+
+    #[test]
+    fn continuation_chip_full_grid_and_endpoints_shape() {
+        // Chip answer: a whole rich grid with header chips.
+        let chip = json!({"contents": {"twoColumnBrowseResultsRenderer": {"tabs": [{"tabRenderer": {"content": {"richGridRenderer": {
+            "header": {"feedFilterChipBarRenderer": {"contents": [
+                {"chipCloudChipRenderer": {"text": {"simpleText": "Music"}, "navigationEndpoint": {"continuationCommand": {"token": "CHIP_MUSIC"}}}}
+            ]}},
+            "contents": [rich_video("m1"), {"continuationItemRenderer": {"continuationEndpoint": {"continuationCommand": {"token": "MUSIC_2"}}}}]
+        }}}}]}}});
+        let page = parse_home_continuation(&chip);
+        assert_eq!(page.chips.len(), 1);
+        assert_eq!(page.shelves[0].videos[0].id, "m1");
+        assert_eq!(page.continuation.as_deref(), Some("MUSIC_2"));
+        // Same append under onResponseReceivedEndpoints.
+        let endpoints = json!({"onResponseReceivedEndpoints": [{"appendContinuationItemsAction": {"continuationItems": [
+            rich_video("e1"),
+            {"continuationItemRenderer": {"button": {"buttonRenderer": {"command": {"continuationCommand": {"token": "E_2"}}}}}}
+        ]}}]});
+        let page = parse_home_continuation(&endpoints);
+        assert_eq!(page.shelves[0].videos[0].id, "e1");
+        assert_eq!(page.continuation.as_deref(), Some("E_2"));
     }
 }

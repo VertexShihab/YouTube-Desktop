@@ -1,6 +1,6 @@
 //! In-app update check (round 10, reworked round 50): compare the running
 //! version against the latest GitHub release of
-//! `VertexShihab/YouTube-Desktop`, and resolve the Windows installer asset
+//! `VertexShihab/YouTube`, and resolve the Windows installer asset
 //! for it. No auth, no secrets. Pure Rust (no Tauri dependency) so the
 //! comparison, asset picking and error classification are unit-testable
 //! here; the Tauri commands in `src-tauri/src/main.rs` are thin wrappers.
@@ -35,15 +35,15 @@ use std::time::Duration;
 /// newest non-prerelease, non-draft release — the same release the REST
 /// API's `/releases/latest` returns, but with no API rate limit.
 pub const RELEASES_LATEST_PAGE_URL: &str =
-    "https://github.com/VertexShihab/YouTube-Desktop/releases/latest";
+    "https://github.com/VertexShihab/YouTube/releases/latest";
 
 /// The public releases API for this repo. `/releases/latest` returns the
 /// newest non-prerelease, non-draft release. Unauthenticated calls share
 /// a 60/hour/IP quota, so this is the fallback / enrichment path only.
 pub const RELEASES_LATEST_URL: &str =
-    "https://api.github.com/repos/VertexShihab/YouTube-Desktop/releases/latest";
+    "https://api.github.com/repos/VertexShihab/YouTube/releases/latest";
 
-const RELEASES_BASE: &str = "https://github.com/VertexShihab/YouTube-Desktop/releases";
+const RELEASES_BASE: &str = "https://github.com/VertexShihab/YouTube/releases";
 
 /// Per-attempt timeout. Round 50: the old single attempt had a 10 s
 /// total budget (DNS + TCP + TLS + response) — the strictest timeout
@@ -351,7 +351,7 @@ pub fn release_info_for_tag(tag: &str) -> Option<ReleaseInfo> {
 }
 
 /// Extract the tag from a `releases/latest` redirect `Location` header,
-/// e.g. `https://github.com/VertexShihab/YouTube-Desktop/releases/tag/v2.3.32`.
+/// e.g. `https://github.com/VertexShihab/YouTube/releases/tag/v2.3.32`.
 /// Relative locations and percent-escaped tags are handled; anything
 /// that does not end in `/releases/tag/<semver-ish>` is rejected.
 pub fn tag_from_location(location: &str) -> Option<String> {
@@ -1368,12 +1368,12 @@ mod tests {
         serde_json::json!({
             "tag_name": "v2.4.0",
             "body": "## What's new in 2.4.0\n\n- **Faster** startup\n- Bug fixes",
-            "html_url": "https://github.com/VertexShihab/YouTube-Desktop/releases/tag/v2.4.0",
+            "html_url": "https://github.com/VertexShihab/YouTube/releases/tag/v2.4.0",
             "assets": [
-                { "name": "YouTube_2.4.0_x64_en-US.msi", "browser_download_url": "https://github.com/VertexShihab/YouTube-Desktop/releases/download/v2.4.0/YouTube_2.4.0_x64_en-US.msi" },
-                { "name": "YouTube_2.4.0_x64-setup.exe", "size": 4844563, "digest": "sha256:8b6dc03e07812e4ae1f8b5b8305bfd18129687abbc4d89d2e826c7eca5f99fc7", "browser_download_url": "https://github.com/VertexShihab/YouTube-Desktop/releases/download/v2.4.0/YouTube_2.4.0_x64-setup.exe" },
-                { "name": "YouTube_2.4.0_amd64.deb", "browser_download_url": "https://github.com/VertexShihab/YouTube-Desktop/releases/download/v2.4.0/YouTube_2.4.0_amd64.deb" },
-                { "name": "YouTube_2.4.0_amd64.AppImage", "browser_download_url": "https://github.com/VertexShihab/YouTube-Desktop/releases/download/v2.4.0/YouTube_2.4.0_amd64.AppImage" }
+                { "name": "YouTube_2.4.0_x64_en-US.msi", "browser_download_url": "https://github.com/VertexShihab/YouTube/releases/download/v2.4.0/YouTube_2.4.0_x64_en-US.msi" },
+                { "name": "YouTube_2.4.0_x64-setup.exe", "size": 4844563, "digest": "sha256:8b6dc03e07812e4ae1f8b5b8305bfd18129687abbc4d89d2e826c7eca5f99fc7", "browser_download_url": "https://github.com/VertexShihab/YouTube/releases/download/v2.4.0/YouTube_2.4.0_x64-setup.exe" },
+                { "name": "YouTube_2.4.0_amd64.deb", "browser_download_url": "https://github.com/VertexShihab/YouTube/releases/download/v2.4.0/YouTube_2.4.0_amd64.deb" },
+                { "name": "YouTube_2.4.0_amd64.AppImage", "browser_download_url": "https://github.com/VertexShihab/YouTube/releases/download/v2.4.0/YouTube_2.4.0_amd64.AppImage" }
             ]
         })
     }
@@ -1385,11 +1385,11 @@ mod tests {
         assert_eq!(info.version, "2.4.0");
         assert_eq!(
             info.html_url,
-            "https://github.com/VertexShihab/YouTube-Desktop/releases/tag/v2.4.0"
+            "https://github.com/VertexShihab/YouTube/releases/tag/v2.4.0"
         );
         assert_eq!(
             info.download_url.as_deref(),
-            Some("https://github.com/VertexShihab/YouTube-Desktop/releases/download/v2.4.0/YouTube_2.4.0_x64-setup.exe")
+            Some("https://github.com/VertexShihab/YouTube/releases/download/v2.4.0/YouTube_2.4.0_x64-setup.exe")
         );
         assert!(is_newer("2.3.1", &info.tag));
         // Round 50: size + digest + cleaned notes ride along for the
@@ -1729,13 +1729,13 @@ mod tests {
     fn tag_from_redirect_location() {
         assert_eq!(
             tag_from_location(
-                "https://github.com/VertexShihab/YouTube-Desktop/releases/tag/v2.3.32"
+                "https://github.com/VertexShihab/YouTube/releases/tag/v2.3.32"
             )
             .as_deref(),
             Some("v2.3.32")
         );
         assert_eq!(
-            tag_from_location("/VertexShihab/YouTube-Desktop/releases/tag/v2.4.0").as_deref(),
+            tag_from_location("/VertexShihab/YouTube/releases/tag/v2.4.0").as_deref(),
             Some("v2.4.0")
         );
         assert_eq!(tag_from_location("https://github.com/login"), None);
@@ -1752,7 +1752,7 @@ mod tests {
         assert_eq!(info.version, "2.3.33");
         assert_eq!(
             info.download_url.as_deref(),
-            Some("https://github.com/VertexShihab/YouTube-Desktop/releases/download/v2.3.33/YouTube_2.3.33_x64-setup.exe")
+            Some("https://github.com/VertexShihab/YouTube/releases/download/v2.3.33/YouTube_2.3.33_x64-setup.exe")
         );
         assert_eq!(info.asset_size, None);
         assert_eq!(info.asset_digest, None);
@@ -1882,7 +1882,7 @@ mod tests {
             302,
             vec![(
                 "Location".to_string(),
-                format!("https://github.com/VertexShihab/YouTube-Desktop/releases/tag/{tag}"),
+                format!("https://github.com/VertexShihab/YouTube/releases/tag/{tag}"),
             )],
             String::new(),
         ))
@@ -1895,13 +1895,13 @@ mod tests {
             vec![("Content-Type".to_string(), "application/json".to_string())],
             serde_json::json!({
                 "tag_name": tag,
-                "html_url": format!("https://github.com/VertexShihab/YouTube-Desktop/releases/tag/{tag}"),
+                "html_url": format!("https://github.com/VertexShihab/YouTube/releases/tag/{tag}"),
                 "body": "## What's new\n\n- Fixture notes",
                 "assets": [{
                     "name": format!("YouTube_{version}_x64-setup.exe"),
                     "size": 12345,
                     "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                    "browser_download_url": format!("https://github.com/VertexShihab/YouTube-Desktop/releases/download/{tag}/YouTube_{version}_x64-setup.exe")
+                    "browser_download_url": format!("https://github.com/VertexShihab/YouTube/releases/download/{tag}/YouTube_{version}_x64-setup.exe")
                 }]
             })
             .to_string(),

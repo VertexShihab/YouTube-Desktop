@@ -21,6 +21,7 @@
 
 // The YouTube backend (InnerTube, sign-in, media proxy, downloads), in its
 // own file: `yt_*` Tauri commands, plus the `--yt-login` child mode.
+mod window_state;
 mod yt_commands;
 
 use youtube_core::api::{ApiRequest, ApiResponse};
@@ -37,8 +38,8 @@ use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, State, Window, WindowEvent};
@@ -133,6 +134,304 @@ fn load_close_to_tray(app: &AppHandle) -> bool {
     std::fs::read_to_string(tray_settings_path(app))
         .map(|t| t.contains("\"close_to_tray\":true") || t.contains("\"close_to_tray\": true"))
         .unwrap_or(false)
+}
+
+/* ------------- diagnostics, crash flag, startup marks (26/36) ------------- */
+//
+// A small persisted diagnostics log in app-data (`diagnostics.log`,
+// ring-trimmed), a `running.flag` that exists only while the app is
+// alive, and startup timing marks. If the flag is still there at the
+// next boot, the previous session ended without a clean exit (crash,
+// kill, power loss) and `previous_crash` says so in the diagnostics
+// export. The flag is created in `setup`, not in `main`: a second
+// launch (deep-link hand-off) exits inside the single-instance plugin
+// before setup, so it can neither fake a crash nor clear the real
+// instance's flag. Panics are appended to the same log via a hook.
+
+/// Process start, set as the first thing in `main` (item 36).
+static PROCESS_START: OnceLock<Instant> = OnceLock::new();
+static PROCESS_START_UNIX_MS: OnceLock<u64> = OnceLock::new();
+
+fn unix_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+fn mark_process_start() {
+    let _ = PROCESS_START.set(Instant::now());
+    let _ = PROCESS_START_UNIX_MS.set(unix_ms());
+}
+
+/// Milliseconds since process start (0 before `mark_process_start`).
+fn elapsed_ms() -> u64 {
+    PROCESS_START.get().map(|t| t.elapsed().as_millis() as u64).unwrap_or(0)
+}
+
+/// The app-data directory before Tauri exists, mirroring Tauri's own
+/// per-OS location for identifier `net.youtube.desktop`. Used only for
+/// the early proxy read and the panic hook; `setup` re-checks against
+/// the real `app_data_dir()` and that one wins.
+fn candidate_app_data() -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            return PathBuf::from(appdata).join("net.youtube.desktop");
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(home) = std::env::var("HOME") {
+            return PathBuf::from(home).join("Library/Application Support/net.youtube.desktop");
+        }
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
+            if !xdg.is_empty() {
+                return PathBuf::from(xdg).join("net.youtube.desktop");
+            }
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            return PathBuf::from(home).join(".local/share/net.youtube.desktop");
+        }
+    }
+    std::env::temp_dir().join("youtube")
+}
+
+const DIAG_FILE: &str = "diagnostics.log";
+const RUNNING_FLAG: &str = "running.flag";
+/// Ring cap: trim back to the newest half when the log passes this.
+const DIAG_MAX_BYTES: u64 = 256 * 1024;
+
+#[derive(Serialize, Clone)]
+struct StartupMark {
+    name: String,
+    /// Milliseconds since process start.
+    at_ms: u64,
+}
+
+struct DiagState {
+    dir: PathBuf,
+    previous_crash: bool,
+    marks: Mutex<Vec<StartupMark>>,
+    /// Clean-exit cleanup runs once, whichever exit event lands first.
+    cleaned: AtomicBool,
+}
+
+impl DiagState {
+    fn log(&self, message: &str) {
+        diag_append(&self.dir, message);
+    }
+
+    fn mark(&self, name: &str) -> u64 {
+        let at_ms = elapsed_ms();
+        if let Ok(mut marks) = self.marks.lock() {
+            // First occurrence wins: a repeated mark (renderer remount)
+            // must not move the original timing.
+            if !marks.iter().any(|m| m.name == name) {
+                marks.push(StartupMark { name: name.to_string(), at_ms });
+            }
+        }
+        self.log(&format!("startup mark {name} at +{at_ms}ms"));
+        at_ms
+    }
+
+    fn marks(&self) -> Vec<StartupMark> {
+        self.marks.lock().map(|m| m.clone()).unwrap_or_default()
+    }
+
+    /// Clean exit: drop the running flag so the next boot does not
+    /// report a crash that never happened.
+    fn clean_exit(&self) {
+        if self.cleaned.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        self.log(&format!("clean exit at +{}ms", elapsed_ms()));
+        let _ = std::fs::remove_file(self.dir.join(RUNNING_FLAG));
+    }
+}
+
+/// Append one timestamped line to the diagnostics ring buffer.
+/// Best-effort and panic-free: diagnostics must never break the app.
+/// Callers must never pass secrets (cookies, proxy credentials).
+fn diag_append(dir: &Path, message: &str) {
+    let _ = std::fs::create_dir_all(dir);
+    let path = dir.join(DIAG_FILE);
+    let line = format!("[{}] [+{}ms] {}\n", unix_ms(), elapsed_ms(), message.replace('\n', " "));
+    use std::io::Write as _;
+    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = file.write_all(line.as_bytes());
+    }
+    // Ring trim, only when over the cap (rare: boot/exit/marks/errors).
+    if std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) > DIAG_MAX_BYTES {
+        if let Ok(bytes) = std::fs::read(&path) {
+            let keep_from = bytes.len() / 2;
+            let start = bytes[keep_from..]
+                .iter()
+                .position(|b| *b == b'\n')
+                .map(|i| keep_from + i + 1)
+                .unwrap_or(keep_from);
+            let _ = std::fs::write(&path, &bytes[start..]);
+        }
+    }
+}
+
+/// The newest `max_bytes` of the diagnostics log, for the export.
+fn diag_tail(dir: &Path, max_bytes: usize) -> String {
+    let Ok(bytes) = std::fs::read(dir.join(DIAG_FILE)) else {
+        return String::new();
+    };
+    let start = bytes.len().saturating_sub(max_bytes);
+    String::from_utf8_lossy(&bytes[start..]).into_owned()
+}
+
+/// Append panics to the diagnostics log (then chain the default hook,
+/// so stderr behaviour is unchanged). Location + message only.
+fn install_panic_hook() {
+    let dir = candidate_app_data();
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let location = info
+            .location()
+            .map(|l| format!("{}:{}", l.file(), l.line()))
+            .unwrap_or_else(|| "unknown".to_string());
+        let message = info
+            .payload()
+            .downcast_ref::<&str>()
+            .map(|s| s.to_string())
+            .or_else(|| info.payload().downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "panic".to_string());
+        diag_append(&dir, &format!("PANIC at {location}: {message}"));
+        default_hook(info);
+    }));
+}
+
+/// Renderer-reported startup mark (item 36): the frontend calls this
+/// once after first paint (`startup_mark("first_paint")`), so the
+/// export shows process-start → first-paint, not just backend times.
+/// Returns milliseconds since process start.
+#[tauri::command]
+fn startup_mark(app: AppHandle, name: String) -> u64 {
+    let name: String = name.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').take(40).collect();
+    if name.is_empty() {
+        return elapsed_ms();
+    }
+    match app.try_state::<DiagState>() {
+        Some(state) => state.mark(&name),
+        None => elapsed_ms(),
+    }
+}
+
+/// Persisted diagnostics for the export (item 26): whether the previous
+/// session crashed, the startup marks, and the log tail.
+#[derive(Serialize)]
+struct DiagnosticsLog {
+    previous_crash: bool,
+    process_start_unix_ms: u64,
+    startup_marks: Vec<StartupMark>,
+    tail: String,
+}
+
+#[tauri::command]
+fn diagnostics_log(app: AppHandle) -> DiagnosticsLog {
+    match app.try_state::<DiagState>() {
+        Some(state) => DiagnosticsLog {
+            previous_crash: state.previous_crash,
+            process_start_unix_ms: PROCESS_START_UNIX_MS.get().copied().unwrap_or(0),
+            startup_marks: state.marks(),
+            tail: diag_tail(&state.dir, 64 * 1024),
+        },
+        None => DiagnosticsLog {
+            previous_crash: false,
+            process_start_unix_ms: PROCESS_START_UNIX_MS.get().copied().unwrap_or(0),
+            startup_marks: Vec::new(),
+            tail: String::new(),
+        },
+    }
+}
+
+/* ---------------------- proxy setting commands (34) ---------------------- */
+
+#[derive(Serialize)]
+struct ProxyConfigView {
+    enabled: bool,
+    /// As saved (may hold credentials the user typed; shown back to
+    /// them in Settings, never logged).
+    url: String,
+    /// Credential-free form, safe to display/log.
+    redacted: String,
+    /// The proxy this process actually started with, redacted.
+    active: Option<String>,
+    /// True when the saved setting differs from the running one:
+    /// clients are built once, so it applies on next launch.
+    restart_required: bool,
+}
+
+fn proxy_view(config: &youtube_core::proxy::ProxyConfig) -> ProxyConfigView {
+    let active_url = youtube_core::proxy::active_proxy_url();
+    let active = active_url.as_ref().map(|url| {
+        youtube_core::proxy::ProxyConfig { enabled: true, url: url.clone() }.redacted()
+    });
+    ProxyConfigView {
+        enabled: config.enabled,
+        url: config.url.clone(),
+        redacted: config.redacted(),
+        restart_required: config.active_url() != active_url,
+        active,
+    }
+}
+
+#[tauri::command]
+fn get_proxy_config(app: AppHandle) -> ProxyConfigView {
+    let dir = app.path().app_data_dir().unwrap_or_else(|_| candidate_app_data());
+    proxy_view(&youtube_core::proxy::load_proxy_config(&dir))
+}
+
+/// The Settings proxy shape (localStorage `yt.proxy.v1`, forwarded by
+/// the bridge as `yt_set_proxy { proxy }`): type/host/port, no
+/// credentials — the backend file keeps the URL form.
+#[derive(serde::Deserialize)]
+struct ProxySettingInput {
+    #[serde(default)]
+    enabled: bool,
+    #[serde(default, rename = "type")]
+    kind: String,
+    #[serde(default)]
+    host: String,
+    #[serde(default)]
+    port: Option<u16>,
+}
+
+/// Save the proxy setting to `<app_data>/proxy.json`. Takes effect on
+/// next launch (see `youtube_core::proxy` item-34 notes); the reply's
+/// `restart_required` tells Settings to say so.
+#[tauri::command]
+fn yt_set_proxy(app: AppHandle, proxy: ProxySettingInput) -> Result<ProxyConfigView, String> {
+    let kind = match proxy.kind.trim().to_ascii_lowercase().as_str() {
+        "http" | "https" | "socks5" | "socks5h" | "socks4" => proxy.kind.trim().to_ascii_lowercase(),
+        _ => return Err("proxy type must be http, https or socks5".to_string()),
+    };
+    let host = proxy.host.trim();
+    if proxy.enabled
+        && (host.is_empty() || host.contains(['/', '@', ' ', ':']) && !host.starts_with('['))
+    {
+        return Err("enter a proxy host (no scheme, no port)".to_string());
+    }
+    let url = match proxy.port {
+        Some(port) if port > 0 => format!("{kind}://{host}:{port}"),
+        _ if proxy.enabled => return Err("enter a proxy port".to_string()),
+        _ => String::new(),
+    };
+    let dir = app.path().app_data_dir().unwrap_or_else(|_| candidate_app_data());
+    let config = youtube_core::proxy::ProxyConfig { enabled: proxy.enabled, url };
+    youtube_core::proxy::save_proxy_config(&dir, &config)?;
+    if let Some(state) = app.try_state::<DiagState>() {
+        state.log(&format!(
+            "proxy setting saved: {} {}",
+            if config.enabled { "enabled" } else { "disabled" },
+            config.redacted()
+        ));
+    }
+    Ok(proxy_view(&config))
 }
 
 fn show_main_window(app: &AppHandle) {
@@ -1426,15 +1725,28 @@ struct DiagnosticsInfo {
     os: String,
     arch: String,
     family: String,
+    /// Item 26: the previous session ended without a clean exit.
+    previous_crash: bool,
+    /// Item 36: process start (unix ms) and the startup marks so far
+    /// (backend marks plus the renderer's `first_paint`).
+    process_start_unix_ms: u64,
+    startup_marks: Vec<StartupMark>,
 }
 
 #[tauri::command]
-fn diagnostics_info() -> DiagnosticsInfo {
+fn diagnostics_info(app: AppHandle) -> DiagnosticsInfo {
+    let (previous_crash, startup_marks) = match app.try_state::<DiagState>() {
+        Some(state) => (state.previous_crash, state.marks()),
+        None => (false, Vec::new()),
+    };
     DiagnosticsInfo {
         app_version: env!("CARGO_PKG_VERSION").to_string(),
         os: std::env::consts::OS.to_string(),
         arch: std::env::consts::ARCH.to_string(),
         family: std::env::consts::FAMILY.to_string(),
+        previous_crash,
+        process_start_unix_ms: PROCESS_START_UNIX_MS.get().copied().unwrap_or(0),
+        startup_marks,
     }
 }
 
@@ -1613,7 +1925,7 @@ async fn download_update(
     if !cfg!(windows) {
         return Err("updates install from the Windows setup.exe".to_string());
     }
-    if !url.starts_with("https://github.com/VertexShihab/YouTube-Desktop/releases/download/") {
+    if !url.starts_with("https://github.com/VertexShihab/YouTube/releases/download/") {
         return Err("unexpected download url".to_string());
     }
     if state.busy.swap(true, Ordering::SeqCst) {
@@ -1741,10 +2053,23 @@ fn open_external(app: AppHandle, url: String) {
 }
 
 fn main() {
+    // Item 36: the startup clock starts before anything else.
+    mark_process_start();
     // `--yt-login <profile dir>`: run only the Google sign-in window (child
     // process of the app) and exit. Handled before anything else starts.
     if yt_commands::maybe_run_login_child() {
         return;
+    }
+    install_panic_hook();
+    // Item 34: read the saved proxy setting before any HTTP client is
+    // built (the legacy media proxy below, then InnerTube in setup).
+    // `setup` re-reads from the real app-data dir and wins if the
+    // candidate path guessed wrong. Only the redacted form is printed.
+    {
+        let config = youtube_core::proxy::load_proxy_config(&candidate_app_data());
+        if let Some(redacted) = youtube_core::proxy::install_proxy_env(&config) {
+            eprintln!("[youtube] proxy enabled: {redacted}");
+        }
     }
 
     // Start the in-app media proxy (loopback only) before opening the
@@ -1791,16 +2116,68 @@ fn main() {
                 .path()
                 .app_data_dir()
                 .unwrap_or_else(|_| std::env::temp_dir().join("youtube"));
+            // Items 26/36: crash flag + diagnostics ring + startup
+            // marks. A leftover flag means the last session never
+            // exited cleanly. Created here (setup), so a second
+            // instance handing off a deep link cannot touch it.
+            {
+                let previous_crash = app_data.join(RUNNING_FLAG).exists();
+                let diag = DiagState {
+                    dir: app_data.clone(),
+                    previous_crash,
+                    marks: Mutex::new(vec![StartupMark { name: "process_start".to_string(), at_ms: 0 }]),
+                    cleaned: AtomicBool::new(false),
+                };
+                let _ = std::fs::create_dir_all(&app_data);
+                let _ = std::fs::write(
+                    app_data.join(RUNNING_FLAG),
+                    format!("pid={} started_unix_ms={}\n", std::process::id(), PROCESS_START_UNIX_MS.get().copied().unwrap_or(0)),
+                );
+                diag.log(&format!(
+                    "boot version={} previous_crash={previous_crash}",
+                    env!("CARGO_PKG_VERSION")
+                ));
+                if previous_crash {
+                    eprintln!("[youtube] previous session did not exit cleanly");
+                }
+                diag.mark("setup");
+                app.manage(diag);
+            }
+            // Item 34: proxy setting from the real app-data dir, before
+            // the InnerTube/media clients below are built. (The early
+            // read in `main` covered the legacy proxy; this one wins.)
+            {
+                let config = youtube_core::proxy::load_proxy_config(&app_data);
+                if let Some(redacted) = youtube_core::proxy::install_proxy_env(&config) {
+                    if let Some(state) = app.try_state::<DiagState>() {
+                        state.log(&format!("proxy enabled: {redacted}"));
+                    }
+                }
+            }
             // YouTube backend state: InnerTube client, EJS solver, media proxy,
             // saved Google session, downloads folder (`<app_data>/youtube*`).
             match yt_commands::YtState::create(&app_data) {
                 Ok(yt_state) => {
+                    // Solver + visitor warm-up in the background, so the
+                    // first play doesn't pay for either.
+                    yt_state.spawn_warmup();
                     app.manage(yt_state);
+                    if let Some(state) = app.try_state::<DiagState>() {
+                        state.mark("backend_ready");
+                    }
                 }
                 Err(e) => {
                     eprintln!("[youtube] backend unavailable: {e}");
+                    if let Some(state) = app.try_state::<DiagState>() {
+                        state.log(&format!("backend unavailable: {e}"));
+                    }
                 }
             }
+            // Last session's window size/position/maximized, clamped to
+            // the monitors connected now. The tracker is fed by the
+            // window-event handler below.
+            app.manage(window_state::restore(app.handle(), &app_data));
+
             app.manage(DownloadsState {
                 root: downloads_root(&app_data),
                 port: Mutex::new(None),
@@ -1826,6 +2203,7 @@ fn main() {
                 if let Ok(downloads) = app.path().download_dir() {
                     dirs.push(downloads);
                 }
+                let diag_dir = app_data.clone();
                 std::thread::spawn(move || {
                     for dir in &dirs {
                         let out = youtube_core::update::cleanup_old_installers(
@@ -1838,6 +2216,15 @@ fn main() {
                                 dir.display(),
                                 out.removed.len(),
                                 out.failed.len()
+                            );
+                            diag_append(
+                                &diag_dir,
+                                &format!(
+                                    "installer cleanup in {}: removed {}, failed {}",
+                                    dir.display(),
+                                    out.removed.len(),
+                                    out.failed.len()
+                                ),
                             );
                         }
                     }
@@ -1875,12 +2262,32 @@ fn main() {
                 }
             });
 
+            // Item 36: backend setup done; the renderer's first paint
+            // arrives via the `startup_mark("first_paint")` command.
+            if let Some(state) = app.try_state::<DiagState>() {
+                state.mark("setup_done");
+            }
             Ok(())
         })
         .on_window_event(|window, event| {
             let app = window.app_handle();
             match event {
+                WindowEvent::Resized(_) | WindowEvent::Moved(_) => {
+                    // Main window only: PiP geometry is its own business.
+                    if window.label() == "main" {
+                        if let Some(tracker) = app.try_state::<window_state::WindowStateTracker>() {
+                            tracker.note(window);
+                        }
+                    }
+                }
                 WindowEvent::CloseRequested { api, .. } => {
+                    // Persist placement immediately, whether the window is
+                    // really closing or only hiding into the tray.
+                    if window.label() == "main" {
+                        if let Some(tracker) = app.try_state::<window_state::WindowStateTracker>() {
+                            tracker.save_now(window);
+                        }
+                    }
                     // Close-to-tray is the MAIN window's behaviour only:
                     // applying it to the PiP window would hide PiP instead
                     // of closing it, stranding playback with no way back.
@@ -1955,6 +2362,10 @@ fn main() {
             set_theme,
             app_version,
             diagnostics_info,
+            diagnostics_log,
+            startup_mark,
+            get_proxy_config,
+            yt_set_proxy,
             save_log_file,
             check_update,
             download_update,
@@ -1972,6 +2383,10 @@ fn main() {
             yt_commands::yt_status,
             yt_commands::yt_home,
             yt_commands::yt_home_continue,
+            yt_commands::yt_account,
+            yt_commands::yt_switch_channel,
+            yt_commands::yt_history,
+            yt_commands::yt_preview,
             yt_commands::yt_search,
             yt_commands::yt_suggest,
             yt_commands::yt_watch,
@@ -1994,8 +2409,32 @@ fn main() {
             yt_commands::yt_download_remove,
             yt_commands::yt_download_cancel,
             yt_commands::yt_download_reveal,
-            yt_commands::yt_data_dir
+            yt_commands::yt_data_dir,
+            yt_commands::yt_stream,
+            yt_commands::yt_stream_invalidate,
+            yt_commands::yt_comment_post,
+            yt_commands::yt_playlists,
+            yt_commands::yt_playlist_create,
+            yt_commands::yt_playlist_add,
+            yt_commands::yt_playlist_remove,
+            yt_commands::yt_playlist_delete,
+            yt_commands::yt_subscriptions_export,
+            yt_commands::yt_subscriptions_import,
+            yt_commands::yt_dearrow
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|app, event| {
+            // Item 26: a clean exit removes the running flag. Both
+            // events are handled (ExitRequested first; Exit as the
+            // backstop) and the cleanup itself runs once. A crash or
+            // kill reaches neither, leaving the flag for next boot.
+            // Tray Quit goes through app.exit(0), which lands here too;
+            // close-to-tray hiding the window does not.
+            if matches!(event, tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit) {
+                if let Some(state) = app.try_state::<DiagState>() {
+                    state.clean_exit();
+                }
+            }
+        });
 }

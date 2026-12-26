@@ -6,7 +6,7 @@
   <!-- Same CSP as index.html: the PiP window loads the same renderer
        modules, the same proxy/loopback media and the same posters. -->
   <meta http-equiv="Content-Security-Policy"
-        content="default-src 'self' tauri: asset:; img-src 'self' https: data: tauri: asset:; media-src 'self' https: blob: http://127.0.0.1:*; connect-src 'self' tauri: asset: ipc: http://ipc.localhost https: blob: http://127.0.0.1:*; style-src 'self' 'unsafe-inline'; script-src 'self'; worker-src 'self' blob:;" />
+        content="default-src 'self' tauri: asset:; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: asset: http://asset.localhost https://*.ytimg.com https://*.ggpht.com https://*.googleusercontent.com https://dearrow-thumb.ajay.app; media-src 'self' blob: asset: http://asset.localhost http://127.0.0.1:* https://*.googlevideo.com; connect-src 'self' ipc: http://ipc.localhost asset: http://asset.localhost http://127.0.0.1:* blob: https://www.youtube.com https://*.googlevideo.com https://github.com https://api.github.com https://release-assets.githubusercontent.com https://sponsor.ajay.app; font-src 'self' data:; worker-src 'self' blob:; frame-src 'none'; object-src 'none'; base-uri 'self'; form-action 'self'" />
   <title>YouTube — Picture in picture</title>
   <link rel="icon" type="image/png" href="logo-dark.png" />
   <link rel="stylesheet" href="styles.css" />

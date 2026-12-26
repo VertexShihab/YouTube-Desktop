@@ -14,7 +14,7 @@ use crate::youtube::innertube::{is_login_required, playability_reason, Innertube
 use crate::youtube::jsc::Solver;
 use crate::youtube::models::{Comment, Video, VideoDetails, WatchPage};
 use crate::youtube::parse;
-use crate::youtube::player::{resolve_stream, DEFAULT_MAX_HEIGHT};
+use crate::youtube::player::{resolve_stream_with_audio, DEFAULT_MAX_HEIGHT};
 use crate::youtube::sanitize::strip_ads;
 use crate::youtube::session::Session;
 use crate::youtube::sponsorblock;
@@ -57,45 +57,81 @@ pub fn parse_watch_details(resp: &Value, video_id: &str) -> VideoDetails {
     details
 }
 
-/// Parses related videos from a `/next` response, walking into
-/// `secondaryResults.results[]` (and any nested results list).
+/// Parses related videos from a `/next` response. The secondary
+/// results subtree is walked deeply: current WEB answers wrap the
+/// items in itemSectionRenderer / richItemRenderer layers and mix
+/// lockupViewModel, compactVideoRenderer and reel shelves, which a
+/// shallow results[] scan misses (empty Up next on the PC test).
 pub fn parse_related(resp: &Value) -> Vec<Video> {
+    parse_related_for(resp, "")
+}
+
+pub fn parse_related_for(resp: &Value, current_id: &str) -> Vec<Video> {
     let mut out: Vec<Video> = Vec::new();
-    let mut found_list = false;
-    let primary = resp
-        .pointer("/contents/twoColumnWatchNextResults/results/results/contents")
-        .or_else(|| resp.pointer("/contents/singleColumnWatchNextResults/results/results/contents"))
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    // Some responses put a `secondaryResults` item in the primary list (watch_next_results).
-    for item in &primary {
-        if let Some(sec) = item.get("secondaryResults").and_then(|s| s.get("secondaryResults")).and_then(|s| s.get("results")).and_then(Value::as_array) {
-            found_list = true;
-            collect_related(sec, &mut out);
+    let secondary = resp
+        .pointer("/contents/twoColumnWatchNextResults/secondaryResults")
+        .or_else(|| resp.pointer("/contents/singleColumnWatchNextResults/secondaryResults"));
+    if let Some(sec) = secondary {
+        collect_related_deep(sec, current_id, &mut out);
+    }
+    if out.is_empty() {
+        // Some responses put a `secondaryResults` item in the primary list.
+        let primary = resp
+            .pointer("/contents/twoColumnWatchNextResults/results/results/contents")
+            .or_else(|| resp.pointer("/contents/singleColumnWatchNextResults/results/results/contents"))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        for item in &primary {
+            if let Some(sec) = item.get("secondaryResults") {
+                collect_related_deep(sec, current_id, &mut out);
+            }
         }
     }
-    if !found_list {
-        if let Some(list) = resp.pointer("/contents/twoColumnWatchNextResults/secondaryResults/secondaryResults/results").and_then(Value::as_array) {
-            collect_related(list, &mut out);
-        }
-    }
+    out.truncate(40);
     out
 }
 
-fn collect_related(items: &[Value], out: &mut Vec<Video>) {
-    for item in items {
-        if let Some(v) = parse::parse_video_item(item) {
-            out.push(v);
-            continue;
-        }
-        if let Some(shelf) = item.get("reelShelfRenderer") {
-            for ri in shelf.get("items").and_then(Value::as_array).into_iter().flatten() {
-                if let Some(v) = parse::parse_video_item(ri) {
-                    out.push(v);
+fn collect_related_deep(v: &Value, current_id: &str, out: &mut Vec<Video>) {
+    match v {
+        Value::Object(map) => {
+            for key in ["compactVideoRenderer", "videoRenderer", "lockupViewModel", "gridVideoRenderer"] {
+                if let Some(child) = map.get(key) {
+                    if let Some(video) = parse::parse_video_child(key, child) {
+                        push_related(video, current_id, out);
+                    }
+                    return;
                 }
             }
+            if let Some(reel) = map.get("reelShelfRenderer") {
+                for ri in reel.get("items").and_then(Value::as_array).into_iter().flatten() {
+                    if let Some(video) = parse::parse_video_item(ri) {
+                        push_related(video, current_id, out);
+                    }
+                }
+                return;
+            }
+            if map.contains_key("reelItemRenderer") || map.contains_key("shortsLockupViewModel") {
+                if let Some(video) = parse::parse_video_item(v) {
+                    push_related(video, current_id, out);
+                }
+                return;
+            }
+            for child in map.values() {
+                collect_related_deep(child, current_id, out);
+            }
         }
+        Value::Array(items) => items.iter().for_each(|x| collect_related_deep(x, current_id, out)),
+        _ => {}
+    }
+}
+
+fn push_related(video: Video, current_id: &str, out: &mut Vec<Video>) {
+    if video.id.is_empty() || video.id == current_id {
+        return;
+    }
+    if !out.iter().any(|x: &Video| x.id == video.id) {
+        out.push(video);
     }
 }
 
@@ -115,14 +151,39 @@ pub async fn fetch_next(client: &InnertubeClient, video_id: &str, session: Optio
 ///
 /// `max_height` is the highest video quality to offer (see [`DEFAULT_MAX_HEIGHT`]).
 /// When `sponsorblock` is true, SponsorBlock segments are fetched (errors ignored).
+/// Options of [`watch_with_options`].
+#[derive(Clone, Debug, Default)]
+pub struct WatchOptions {
+    /// Audio track to resolve streams for (`AudioTrack.id`);
+    /// `None` = the original track.
+    pub audio_track_id: Option<String>,
+    /// Skip the stream cache (403 / expired-URL recovery).
+    pub refresh_stream: bool,
+}
+
 pub async fn watch(client: &InnertubeClient, http: &reqwest::Client, solver: &Solver, video_id: &str, session: Option<&Session>, max_height: u32, sponsorblock: bool) -> Result<WatchPage, YtError> {
+    watch_with_options(client, http, solver, video_id, session, max_height, sponsorblock, &WatchOptions::default()).await
+}
+
+/// [`watch`] with an audio-track choice / cache refresh.
+pub async fn watch_with_options(client: &InnertubeClient, http: &reqwest::Client, solver: &Solver, video_id: &str, session: Option<&Session>, max_height: u32, sponsorblock: bool, options: &WatchOptions) -> Result<WatchPage, YtError> {
     let height = if max_height == 0 { DEFAULT_MAX_HEIGHT } else { max_height };
-    // Streams, the /next metadata and the SponsorBlock segments are three
-    // independent calls: ask for them at once so the watch page is ready sooner.
+    // Streams, the /next metadata (+ its comments first page, chained
+    // off the token only /next carries) and the SponsorBlock segments
+    // are independent chains: run them at once so the comments fetch
+    // overlaps the player instead of waiting behind it.
     // A sign-in-required or unplayable stream answer is still the error reported.
+    let next_and_comments = async {
+        let next = fetch_next(client, video_id, session).await?;
+        let comments = match parse_comments_token(&next) {
+            Some(token) => crate::youtube::comments::comments(client, &token, session).await.ok(),
+            None => None,
+        };
+        Ok::<_, YtError>((next, comments))
+    };
     let (streams_res, next_res, sponsor_segments) = tokio::join!(
-        resolve_stream(client, http, solver, video_id, session, height),
-        fetch_next(client, video_id, session),
+        resolve_stream_with_audio(client, http, solver, video_id, session, height, options.audio_track_id.as_deref(), options.refresh_stream),
+        next_and_comments,
         async {
             if sponsorblock {
                 sponsorblock::segments(http, video_id).await.unwrap_or_default()
@@ -132,7 +193,7 @@ pub async fn watch(client: &InnertubeClient, http: &reqwest::Client, solver: &So
         }
     );
     let info = streams_res?;
-    let next = next_res?;
+    let (next, comments) = next_res?;
 
     if is_login_required(&next) {
         return Err(YtError::SignInRequired(playability_reason(&next).unwrap_or_else(|| "Sign in required".into())));
@@ -167,7 +228,23 @@ pub async fn watch(client: &InnertubeClient, http: &reqwest::Client, solver: &So
         }
     }
 
-    let related = parse_related(&next);
+    let mut related = parse_related_for(&next, video_id);
+    if related.is_empty() {
+        // Never a blank Up next column: fall back to the home feed.
+        if let Ok(home) = crate::youtube::home::home(client, session).await {
+            for shelf in home.shelves {
+                for v in shelf.videos {
+                    if !v.is_short {
+                        push_related(v, video_id, &mut related);
+                    }
+                }
+                if related.len() >= 20 {
+                    break;
+                }
+            }
+            related.truncate(20);
+        }
+    }
     let comments_continuation = parse_comments_token(&next);
     let comments_title = "Comments".to_owned();
 
@@ -175,7 +252,36 @@ pub async fn watch(client: &InnertubeClient, http: &reqwest::Client, solver: &So
     // Keep only streams we can hand to the proxy; sort dash_pair by height, HLS last.
     streams.sort_by_key(|s| (s.kind == "hls", std::cmp::Reverse(s.height)));
 
-    Ok(WatchPage { details, related, comments_continuation, comments_title, subtitles: info.subtitles, streams, sponsor_segments })
+    let markers = crate::youtube::markers::parse_markers(&next, &details.description, details.duration_secs as f64);
+    let sort_token = |label: &str| {
+        comments.as_ref().and_then(|page| {
+            page.sort_options
+                .iter()
+                .find(|o| o.label.to_lowercase().contains(label))
+                .map(|o| o.token.clone())
+        })
+    };
+    let comments_continuation_top = sort_token("top");
+    let comments_continuation_newest = sort_token("new");
+    Ok(WatchPage {
+        details,
+        related,
+        comments_continuation,
+        comments_title,
+        subtitles: info.subtitles,
+        streams,
+        sponsor_segments,
+        audio_tracks: info.audio_tracks,
+        storyboard: info.storyboard.clone(),
+        chapters: markers.chapters,
+        heatmap: markers.heatmap.clone(),
+        most_replayed_peak_secs: markers.most_replayed_peak_secs,
+        storyboard_spec: info.storyboard.clone(),
+        most_replayed: markers.heatmap.clone(),
+        comments_continuation_top,
+        comments_continuation_newest,
+        comments,
+    })
 }
 
 /// A comment list placeholder for the watch page's comments panel, shaped so the
@@ -261,6 +367,23 @@ mod tests {
         assert_eq!(rel.len(), 1);
         assert_eq!(rel[0].id, "lk1");
         assert_eq!(rel[0].title, "Lockup Video");
+    }
+
+    #[test]
+    fn parses_related_wrapped_in_item_sections() {
+        // Current WEB shape: results wrapped in itemSectionRenderer,
+        // richItemRenderer around lockups, current video excluded.
+        let resp = json!({"contents": {"twoColumnWatchNextResults": {"secondaryResults": {"secondaryResults": {"results": [
+            {"itemSectionRenderer": {"contents": [
+                {"richItemRenderer": {"content": {"lockupViewModel": {"contentId": "cur", "contentType": "LOCKUP_CONTENT_TYPE_VIDEO", "metadata": {"lockupMetadataViewModel": {"title": {"content": "Current"}}}}}}},
+                {"richItemRenderer": {"content": {"lockupViewModel": {"contentId": "n1", "contentType": "LOCKUP_CONTENT_TYPE_VIDEO", "metadata": {"lockupMetadataViewModel": {"title": {"content": "Next 1"}}}}}}},
+                {"compactVideoRenderer": {"videoId": "n2", "title": {"simpleText": "Next 2"}, "thumbnail": {"thumbnails": []}}}
+            ]}},
+            {"continuationItemRenderer": {"continuationEndpoint": {"continuationCommand": {"token": "MORE"}}}}
+        ]}}}}});
+        let rel = parse_related_for(&resp, "cur");
+        let ids: Vec<&str> = rel.iter().map(|v| v.id.as_str()).collect();
+        assert_eq!(ids, vec!["n1", "n2"]);
     }
 
     #[test]

@@ -367,3 +367,53 @@ body.reduce-motion .p-ambient { transition: none; }
   --card: color-mix(in srgb, rgb(var(--tint-rgb)) 5%, #fcfbfd);
   --raised: color-mix(in srgb, rgb(var(--tint-rgb)) 7%, #efedf2);
 }
+
+/* ------------------- player extras: audio / chapters / heatmap -------------------
+   Audio uses AniFam's one-line dropdown exactly (pm-field /
+   pm-select-field / pm-lang-btn / pm-list overlay, copied in
+   yt-player.js); only the seekbar layers below are new. The
+   seekbar sits over video, so its colours stay the pinned player
+   tokens in both themes; the popup rows inherit the sheet's
+   dark/light token sets above. */
+.yt-chapter-segs {
+  position: absolute; inset: 0; pointer-events: none; z-index: 0;
+}
+.yt-chapter-seg {
+  position: absolute; top: 50%; transform: translateY(-50%);
+  height: 4px; border-radius: var(--pill);
+  background: rgba(255, 255, 255, 0.34);
+  transition: height var(--fast) var(--ease);
+}
+.seek-track:hover .yt-chapter-seg, .seek-track.drag .yt-chapter-seg { height: 7px; }
+/* Fill/thumb/buffer paint above the chapter segments. */
+#p-buffer, #p-fill { z-index: 1; }
+#p-thumb { z-index: 2; }
+#p-marks { z-index: 1; }
+#p-seek { z-index: 3; }
+
+/* Most-replayed heatmap: a low wash above the bar, full strength
+   on hover/drag like YouTube's, faint at rest so it never fights
+   the picture. */
+.yt-heatmap {
+  position: absolute; left: 0; right: 0; bottom: 13px; height: 30px;
+  pointer-events: none; z-index: 0; opacity: 0.35;
+  transition: opacity var(--fast) var(--ease);
+}
+.yt-heatmap svg { display: block; width: 100%; height: 100%; }
+.yt-heatmap path { fill: rgba(255, 255, 255, 0.55); }
+.seek-track:hover .yt-heatmap, .seek-track.drag .yt-heatmap { opacity: 0.9; }
+#player-root.mini .yt-heatmap { display: none; }
+
+/* Storyboard sprite inside the existing seek tip frame; the clone
+   video hides beneath it while a sprite cell is showing. */
+.seek-tip-sprite {
+  position: absolute; inset: 0; display: block;
+  background-repeat: no-repeat; background-color: #000;
+}
+.seek-tip-sprite[hidden] { display: none; }
+.seek-tip-chapter {
+  display: block; max-width: 200px; padding: 5px 8px 0;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-size: 11px; font-weight: 650; color: rgba(255, 255, 255, 0.82);
+}
+.seek-tip-chapter[hidden] { display: none; }

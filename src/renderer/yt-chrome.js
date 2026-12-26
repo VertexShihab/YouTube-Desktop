@@ -14,7 +14,7 @@
 // session state to pip.html through the Rust pip_* commands.
 
 import { icon } from "./icons.js";
-import { escapeHtml, formatDuration, state, setSponsorBlock } from "./yt-state.js";
+import { escapeHtml, formatDuration, state, setSponsorBlock, isIncognito, onIncognitoChange, youtubeQueue } from "./yt-state.js";
 import { attachPlayer, pickQuality, qualityOptions } from "./yt-player.js";
 
 /* ------------------------------ pure helpers ------------------------------ */
@@ -214,8 +214,10 @@ function build() {
 
   // Top cluster: CC + settings at the right end of row 2 (AniFam order
   // minus Cast, see above).
+  p.incognitoPill = el("span", { id: "p-incognito", class: "p-incognito-pill", hidden: !isIncognito(), title: "Incognito is on: history and resume positions are not recorded" }, "Incognito");
+  onIncognitoChange((on) => { p.incognitoPill.hidden = !on; });
   p.topActions = el("div", { id: "p-top-actions", class: "player-top-actions" });
-  p.topActions.append($("p-subs"), $("p-settings"));
+  p.topActions.append(p.incognitoPill, $("p-subs"), $("p-settings"));
   root.querySelector(".player-sub").append(p.topActions);
 
   // Ambient layer + loading stage + next card + mini bar/up-next.
@@ -327,7 +329,7 @@ function wireChrome() {
   v.addEventListener("play", () => { if (p.countdown) dismissCountdown(); paintPlay(); wake(); ambientSync(); });
   v.addEventListener("pause", () => { paintPlay(); wake(true); ambientSync(); });
   v.addEventListener("waiting", () => spinnerArm());
-  v.addEventListener("playing", () => { p.hasPlayed = true; spinnerHide(); shellSwitching(false); });
+  v.addEventListener("playing", () => { p.hasPlayed = true; p.playbackFailed = false; spinnerHide(); shellSwitching(false); });
   v.addEventListener("canplay", () => { p.hasPlayed = true; spinnerHide(); });
   v.addEventListener("loadedmetadata", () => { $("p-dur").textContent = formatDuration(v.duration); paintMarks(); paintTime(); });
   v.addEventListener("timeupdate", () => { paintTime(); updateSkipPill(); });
@@ -672,6 +674,7 @@ function spinnerHide() {
   loadStageHide();
 }
 function loadStageShow(stage) {
+  playbackErrorHide();
   const s = P.session;
   if (stage) P.loadStage.textContent = stage;
   P.loadTitle.textContent = s?.details?.title || "";
@@ -688,6 +691,24 @@ function loadStageShow(stage) {
   if (P.spinner.parentElement !== P.loadStatus) P.loadStatus.prepend(P.spinner);
   P.loadEl.hidden = false;
   P.root.classList.add("loading-stage");
+}
+/** Playback failed for good (auto re-resolve exhausted): keep the
+ *  loading stage up with the reason and a Retry that re-resolves
+ *  fresh streams, instead of a black player and a toast. */
+function playbackErrorShow(message, retry) {
+  loadStageShow(message || "Playback failed");
+  P.spinner.classList.remove("on");
+  let btn = P.loadStatus.querySelector(".p-load-retry");
+  if (!btn) {
+    btn = el("button", { class: "btn primary p-load-retry", type: "button" }, "Retry");
+    P.loadStatus.append(btn);
+  }
+  btn.hidden = false;
+  btn.onclick = () => { btn.hidden = true; retry?.(); };
+}
+function playbackErrorHide() {
+  const btn = P.loadStatus?.querySelector(".p-load-retry");
+  if (btn) btn.hidden = true;
 }
 function loadStageHide() {
   P.loadEl.hidden = true;
@@ -1063,7 +1084,8 @@ function keysGuide() {
   const rows = [
     ["Space / K", "Play · pause"], ["← → / J L", "Back · forward 10s"],
     ["↑ ↓", "Volume"], ["M", "Mute"], ["A / Shift+A", "Aspect ratio"],
-    ["+ −", "Speed up · down"], ["C", "Subtitles"], ["N / P", "Next · previous video"],
+    ["+ −", "Speed up · down"], ["C", "Subtitles"], ["G / H", "Subtitle delay earlier · later"],
+    ["N / P", "Next · previous video"],
     ["F", "Fullscreen"], ["F11", "Window fullscreen"], ["I", "Picture-in-picture"],
     ["Esc", "Close menu · back"],
   ];
@@ -1076,6 +1098,24 @@ function keysGuide() {
 function stepQueue(dir) {
   const s = P.session;
   if (!s) return;
+  // Canonical queue (yt-state) wins when it holds the current
+  // video: repeat/shuffle live there. Otherwise the session queue
+  // (playlist / related) steps as before.
+  const q = youtubeQueue.getState();
+  if (q.items.some((i) => i.id === s.videoId)) {
+    youtubeQueue.setCurrent(s.videoId);
+    const queued = dir > 0 ? youtubeQueue.next() : youtubeQueue.previous();
+    if (queued && queued.id !== s.videoId) {
+      dismissCountdown();
+      s.onNavigate?.(queued.id, s);
+      return;
+    }
+    if (queued && queued.id === s.videoId && dir > 0) {
+      seekTo(0); // repeat one
+      P.video.play().catch(() => {});
+      return;
+    }
+  }
   const next = queueStep(s.queue, s.videoId, dir);
   if (!next) { toast(dir > 0 ? "No next video" : "No previous video", 1800); return; }
   dismissCountdown();
@@ -1085,6 +1125,26 @@ function onEnded() {
   const s = P.session;
   if (!s) return;
   s.onEnded?.();
+  const q = youtubeQueue.getState();
+  if (q.items.some((i) => i.id === s.videoId)) {
+    youtubeQueue.setCurrent(s.videoId);
+    // Repeat-one / shuffle have no honest peek: consult next()
+    // itself (it advances current; cancelling the countdown
+    // restores the session video as current, see cancelAutoNext).
+    const queued =
+      q.repeat === "one" || q.shuffle
+        ? youtubeQueue.next()
+        : youtubeQueue.peekNext();
+    if (queued) {
+      if (queued.id === s.videoId) {
+        seekTo(0); // repeat one
+        P.video.play().catch(() => {});
+      } else if (s.autoplayNext !== false) {
+        showAutoNext(queued);
+      }
+      return;
+    }
+  }
   const next = queueStep(s.queue, s.videoId, 1);
   if (next && s.autoplayNext !== false) showAutoNext(next);
 }
@@ -1114,12 +1174,21 @@ function showAutoNext(next) {
 function cancelAutoNext() {
   if (!P.countdown) return;
   dismissCountdown();
+  // Ended consulted youtubeQueue.next() (repeat/shuffle), which
+  // already advanced current: put it back on the playing video.
+  const s = P.session;
+  if (s && youtubeQueue.getState().items.some((i) => i.id === s.videoId)) {
+    youtubeQueue.setCurrent(s.videoId);
+  }
   wake(true);
 }
 function advanceAutoNext() {
   const st = P.countdown;
   if (!st) return;
   dismissCountdown();
+  if (youtubeQueue.getState().items.some((i) => i.id === st.next.id)) {
+    youtubeQueue.setCurrent(st.next.id);
+  }
   P.session?.onNavigate?.(st.next.id, P.session);
 }
 function dismissCountdown() {
@@ -1252,6 +1321,11 @@ function pipPayload() {
     channelName: s.details?.channelName || "",
     thumb: s.thumb || "",
     streams: s.streams,
+    audioTracks: p.engine?.audioTracks || s.audioTracks || [],
+    selectedAudioTrackId: p.engine?.audioTrack?.id || s.selectedAudioTrackId || null,
+    storyboard: s.storyboard || null,
+    chapters: s.chapters || [],
+    heatmap: s.heatmap || null,
     subtitles: s.subtitles,
     sponsorSegments: s.sponsorSegments,
     queue: s.queue,
@@ -1343,13 +1417,68 @@ export function playerToast(msg, ms) { build(); toast(msg, ms); }
  *   youtube, onNavigate(id, session, opts), onExpand(id), onBack(),
  *   onDownload(), onEnded(), onMiniChange(mini), onSponsorChange(on) }
  */
+const MAX_AUTO_RECOVER = 2;
+/**
+ * A stream was refused (expired / range-limited signed URL).
+ * Re-resolve fresh streams and reopen at the same position.
+ * Auto-recovery is capped; after that the error stage offers a
+ * manual Retry that re-resolves again. Never a dead black player.
+ */
+async function recoverPlayback(session, slot, api, manual, cause) {
+  const p = build();
+  if (p.session && p.session.videoId !== session.videoId) return; // superseded
+  const tries = manual ? 0 : session._recoverTries || 0;
+  if (!manual && tries >= MAX_AUTO_RECOVER) {
+    p.playbackFailed = true;
+    spinnerHide();
+    playbackErrorShow(
+      "Playback failed" + (cause?.message ? `: ${cause.message}` : ""),
+      () => recoverPlayback(session, slot, api, true)
+    );
+    return;
+  }
+  session._recoverTries = tries + 1;
+  const at = p.video.currentTime || session.startAt || 0;
+  const wasPlaying = !p.video.paused || !p.hasPlayed;
+  loadStageShow("Stream refused, reloading…");
+  try {
+    const fresh = await api.watch(session.videoId, state.maxHeight, state.sponsorBlock);
+    if (!fresh?.streams?.length) throw new Error("no streams in fresh resolve");
+    session.streams = fresh.streams;
+    session.sponsorSegments = fresh.sponsorSegments || session.sponsorSegments;
+    session.subtitles = fresh.subtitles || session.subtitles;
+    if (Array.isArray(fresh.audioTracks)) session.audioTracks = fresh.audioTracks;
+    if (fresh.storyboard || fresh.storyboardSpec) session.storyboard = fresh.storyboard || fresh.storyboardSpec;
+    if (fresh.chapters) session.chapters = fresh.chapters;
+    if (fresh.heatmap || fresh.mostReplayed) session.heatmap = fresh.heatmap || fresh.mostReplayed;
+    const keep = { ...session, startAt: at, resumePlay: wasPlaying };
+    p.session = null; // force a fresh engine on the new URLs
+    p.playbackFailed = false;
+    if (p.engine) { p.engine.stop(); p.engine = null; }
+    await openSession(keep, p.mini ? document.body : slot);
+    if (p.mini) enterMiniKeep();
+  } catch (e) {
+    p.playbackFailed = true;
+    spinnerHide();
+    playbackErrorShow(
+      "Playback failed: " + (e?.message || cause?.message || "could not reload the stream"),
+      () => recoverPlayback(session, slot, api, true)
+    );
+  }
+}
+
 export async function openSession(session, slot) {
   const p = build();
-  if (p.session && p.session.videoId === session.videoId && p.engine && !p.pipOut) {
-    // Same video (mini expand / back to watch): keep the stream.
+  if (p.session && p.session.videoId === session.videoId && p.engine && !p.pipOut && !p.playbackFailed) {
+    // Same video (mini expand / back to watch) and the stream is
+    // healthy: keep it. A failed stream never survives a reopen —
+    // the caller just fetched fresh streams, use those.
     p.session = { ...p.session, ...session };
     if (p.mini) leaveMiniToSlot(slot);
     else { slot.append(p.root); p.root.classList.add("watch-page"); p.root.hidden = false; }
+    if (session.startAt > 0 && Math.abs((p.video.currentTime || 0) - session.startAt) > 2) {
+      seekTo(session.startAt);
+    }
     paintTitles();
     paintPlay();
     wake();
@@ -1365,6 +1494,7 @@ export async function openSession(session, slot) {
   if (p.engine) { p.engine.stop(); p.engine = null; }
   p.session = session;
   p.hasPlayed = false;
+  p.playbackFailed = false;
   p.captionIndex = pickCaptionIndex(session.subtitles || []);
   if (p.mini) {
     // Next video from the mini card keeps the card (AniFam rule for
@@ -1388,6 +1518,11 @@ export async function openSession(session, slot) {
   const api = session.youtube || window.youtube;
   p.engine = await attachPlayer(p.video, null, session.streams, {
     youtube: api,
+    audioTracks: session.audioTracks || [],
+    selectedAudioTrackId: session.selectedAudioTrackId || null,
+    storyboard: session.storyboard || null,
+    chapters: session.chapters || [],
+    heatmap: session.heatmap || null,
     maxHeight: state.maxHeight,
     sponsorSegments: session.sponsorSegments || [],
     sponsorBlock: state.sponsorBlock,
@@ -1395,28 +1530,8 @@ export async function openSession(session, slot) {
     onSponsorSkip: (seg) => toast(`Skipped ${seg.category} segment`, 3400),
     onStatus: (text) => { if (text) loadStageShow(text); },
     onEnded: () => { /* chrome's own ended listener runs the queue */ },
-    onExpired: async () => {
-      const at = p.video.currentTime || 0;
-      const wasPlaying = !p.video.paused;
-      try {
-        const fresh = await api.watch(session.videoId, state.maxHeight, state.sponsorBlock);
-        session.streams = fresh.streams || session.streams;
-        session.sponsorSegments = fresh.sponsorSegments || session.sponsorSegments;
-        session.subtitles = fresh.subtitles || session.subtitles;
-        const keep = { ...session, startAt: at, resumePlay: wasPlaying };
-        p.session = null; // force a fresh engine on the new URLs
-        if (p.engine) { p.engine.stop(); p.engine = null; }
-        await openSession(keep, p.mini ? document.body : slot);
-        if (p.mini) enterMiniKeep();
-      } catch {
-        toast("Stream expired and could not be reloaded.", 4200);
-        spinnerHide();
-      }
-    },
-    onError: (e) => {
-      spinnerHide();
-      toast("Playback error: " + (e?.message || e), 5200);
-    },
+    onExpired: () => recoverPlayback(session, slot, api, false),
+    onError: (e) => recoverPlayback(session, slot, api, false, e),
   });
   if (p.session !== session) return session; // superseded while loading
   p.engine.setSpeed(p.speed);
@@ -1441,8 +1556,10 @@ function paintTitles() {
   const s = P.session;
   $("p-title").textContent = s?.details?.title || "";
   $("p-sub").textContent = s?.details?.channelName || "";
-  const hasPrev = !!queueStep(s?.queue, s?.videoId, -1);
-  const hasNext = !!queueStep(s?.queue, s?.videoId, 1);
+  const q = youtubeQueue.getState();
+  const inQueue = q.items.some((i) => i.id === s?.videoId);
+  const hasPrev = !!queueStep(s?.queue, s?.videoId, -1) || (inQueue && q.currentIndex > 0);
+  const hasNext = !!queueStep(s?.queue, s?.videoId, 1) || (inQueue && q.items.length > 1);
   $("p-prev").disabled = !hasPrev;
   $("p-next").disabled = !hasNext;
 }

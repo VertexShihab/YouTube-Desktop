@@ -24,7 +24,12 @@ import { icon, winGlyph } from "./icons.js";
 import { setTheme, getTheme, resolvedTheme, onThemeChange } from "./theme.js";
 import { applyDefaultTint, reapplyStoredTint, applyVideoAccent } from "./accent.js";
 import "./themes.js"; // preset surfaces reapply at boot
-import { state, loadSettings, setMaxHeight, setSponsorBlock, escapeHtml } from "./yt-state.js";
+import {
+  state, loadSettings, setMaxHeight, setSponsorBlock, escapeHtml,
+  installQueueGlobal, isIncognito, setIncognito, suggestionCache,
+  readSessionState, writeSessionState, markSessionClean, crashedSession,
+  markStartup,
+} from "./yt-state.js";
 import {
   toast,
   openMenu,
@@ -41,16 +46,39 @@ import {
   PREF_KEYS,
   initialDisc,
   paintPage,
+  autoCheckForUpdates,
+  confirmModal,
 } from "./yt-shell.js";
-import { mountHome } from "./yt-home.js";
-import { mountSearch } from "./yt-search.js";
-import { mountWatch } from "./yt-watch.js";
-import { mountLibrary, mountHistory, mountSubscriptions, mountPlaylist, mountShorts } from "./yt-library.js";
-import { mountDownloads, mountOfflineWatch, noteDownloadProgress, noteDownloadDone, noteDownloadError } from "./yt-downloads.js";
+import { mountHome, clearHomeSession } from "./yt-home.js";
 import { installDiagnostics } from "./diagnostics.js";
-import { mountChannel } from "./yt-channel.js";
-import { mountProfile } from "./yt-profile.js";
-import { openSettings, closeSettings, isSettingsOpen } from "./yt-settings.js";
+import { createScrollStore, classifyNavigation } from "./yt-cache.js";
+
+// Route modules load on first navigation (and warm at idle after
+// boot), so startup parses the shell + home only. Settings and
+// downloads have shell-level entry points, wrapped below.
+const loadSearch = () => import("./yt-search.js");
+const loadWatch = () => import("./yt-watch.js");
+const loadLibrary = () => import("./yt-library.js");
+const loadDownloads = () => import("./yt-downloads.js");
+const loadChannel = () => import("./yt-channel.js");
+const loadProfile = () => import("./yt-profile.js");
+let settingsMod = null;
+let settingsLoading = null;
+function loadSettingsMod() {
+  if (!settingsLoading) {
+    settingsLoading = import("./yt-settings.js").then((mod) => {
+      settingsMod = mod;
+      return mod;
+    });
+  }
+  return settingsLoading;
+}
+function closeSettings() {
+  settingsMod?.closeSettings();
+}
+function isSettingsOpen() {
+  return settingsMod ? settingsMod.isSettingsOpen() : false;
+}
 
 const api = window.youtube;
 const view = document.getElementById("view");
@@ -77,29 +105,71 @@ function setNavActive(hash) {
 }
 
 /* ------------------------------ account ----------------------------- */
+// Aeri profile system: the notch button is the account photo (or
+// the name's initial, or a guest glyph signed out); clicking opens
+// the account menu — header with photo/name/handle, profile and
+// library shortcuts, channel switch when the Google account has
+// more than one channel, settings, sign out. Name/photo/channels
+// come from yt_account (account_menu + accounts_list).
 
-/** Notch account chip: initial disc when signed in, guest glyph out. */
-function paintAccount(status) {
+function paintAccount() {
   const account = document.getElementById("account");
   if (!account) return;
-  const signedIn = !!(status && status.signedIn);
+  const signedIn = !!state.signedIn;
+  const info = state.account;
   account.classList.toggle("on", signedIn);
-  account.innerHTML = signedIn
-    ? initialDisc(status.channel || "YouTube", "ac-mini fallback")
-    : `<span class="ac-mini guest">${icon("user", 16)}</span>`;
-  account.title = signedIn ? status.channel || "Account" : "Sign in";
+  if (signedIn && info?.photo) {
+    account.innerHTML = `<img class="ac-mini" src="${escapeHtml(info.photo)}" alt="" />`;
+  } else if (signedIn) {
+    account.innerHTML = initialDisc(info?.name || "YouTube", "ac-mini fallback");
+  } else {
+    account.innerHTML = `<span class="ac-mini guest">${icon("user", 16)}</span>`;
+  }
+  account.title = signedIn ? info?.name || "Account" : "Sign in";
   account.setAttribute("aria-label", account.title);
+}
+
+function paintIncognito() {
+  document.body.classList.toggle("incognito", isIncognito());
+  const chip = document.getElementById("incognito-chip");
+  if (chip) chip.hidden = !isIncognito();
+}
+function toggleIncognito() {
+  const on = setIncognito(!isIncognito());
+  paintIncognito();
+  toast(on ? "Incognito on — nothing will be recorded" : "Incognito off");
+  clearHomeSession();
+  route({ freshScroll: true });
+}
+
+async function refreshAccount() {
+  if (!state.signedIn || !api.account) {
+    state.account = null;
+    paintAccount();
+    return null;
+  }
+  try {
+    const info = await api.account();
+    state.account = info?.signedIn ? info : null;
+    if (info?.name) state.channel = info.name;
+  } catch {
+    state.account = null; // menu still works with the initial disc
+  }
+  paintAccount();
+  return state.account;
 }
 
 async function refreshStatus() {
   try {
     const status = await api.status();
     state.signedIn = !!status.signedIn;
-    state.channel = status.channel || null;
-    paintAccount(status);
+    paintAccount();
+    await refreshAccount();
     return status;
   } catch {
-    paintAccount({ signedIn: false });
+    state.signedIn = false;
+    state.account = null;
+    paintAccount();
     return { signedIn: false };
   }
 }
@@ -108,13 +178,14 @@ async function doSignIn() {
   try {
     const status = await api.loginStart();
     state.signedIn = !!status.signedIn;
-    state.channel = status.channel || null;
-    paintAccount(status);
+    paintAccount();
+    if (state.signedIn) await refreshAccount();
     toast(status.signedIn ? "Signed in" : "Sign-in was not completed");
   } catch (e) {
     toast(e?.message || "Sign-in failed");
   }
-  await route();
+  clearHomeSession();
+  await route({ freshScroll: true });
 }
 
 async function doSignOut() {
@@ -123,25 +194,67 @@ async function doSignOut() {
   } catch { /* ignore */ }
   state.signedIn = false;
   state.channel = null;
-  paintAccount({ signedIn: false });
+  state.account = null;
+  paintAccount();
   toast("Signed out");
-  await route();
+  clearHomeSession();
+  await route({ freshScroll: true });
+}
+
+async function doSwitchChannel(channel) {
+  try {
+    const info = await api.switchChannel(channel.pageId ?? null);
+    state.account = info?.signedIn ? info : state.account;
+    if (info?.name) state.channel = info.name;
+    paintAccount();
+    toast(`Switched to ${channel.name}`);
+  } catch (e) {
+    toast(e?.message || "Could not switch channel");
+  }
+  clearHomeSession();
+  await route({ freshScroll: true });
 }
 
 function openAccountMenu(anchor) {
   if (!state.signedIn) {
-    doSignIn();
+    openMenu(anchor, [
+      { header: { name: "You're not signed in", sub: "Sign in for your feed, subscriptions and history" } },
+      { label: "Sign in with Google", icon: "user", onClick: () => doSignIn() },
+      { label: isIncognito() ? "Turn off incognito" : "Turn on incognito", icon: "shield", hint: isIncognito() ? "On" : "", onClick: () => toggleIncognito() },
+      { label: "Settings", icon: "gear", hint: "Ctrl+,", onClick: () => openSettingsSheet() },
+    ], { width: 300 });
     return;
   }
-  openMenu(anchor, [
-    { label: state.channel || "Profile", icon: "user", hint: "Profile", onClick: () => { location.hash = "#/profile"; } },
+  const info = state.account || {};
+  const items = [
+    {
+      header: {
+        name: info.name || "YouTube account",
+        sub: info.handle || info.email || "Signed in with Google",
+        photo: info.photo || "",
+      },
+    },
+    { label: "Profile", icon: "user", onClick: () => { location.hash = "#/profile"; } },
     { label: "Library", icon: "bookmark", onClick: () => { location.hash = "#/library"; } },
     { label: "History", icon: "clock", onClick: () => { location.hash = "#/history"; } },
     { label: "Downloads", icon: "download", onClick: () => { location.hash = "#/downloads"; } },
+    { label: isIncognito() ? "Turn off incognito" : "Turn on incognito", icon: "shield", hint: isIncognito() ? "On" : "", onClick: () => toggleIncognito() },
     { label: "Settings", icon: "gear", hint: "Ctrl+,", onClick: () => openSettingsSheet() },
-    { divider: true },
-    { label: "Sign out", icon: "close", danger: true, onClick: () => doSignOut() },
-  ]);
+  ];
+  const channels = Array.isArray(info.channels) ? info.channels : [];
+  if (channels.length > 1) {
+    items.push({ divider: true }, { section: "Switch channel" });
+    for (const ch of channels) {
+      items.push({
+        label: ch.name,
+        icon: ch.selected ? "check" : "switchAccount",
+        hint: ch.selected ? "Current" : ch.handle || (ch.hasChannel ? "" : "No channel"),
+        onClick: () => { if (!ch.selected) doSwitchChannel(ch); },
+      });
+    }
+  }
+  items.push({ divider: true }, { label: "Sign out", icon: "logOut", danger: true, onClick: () => doSignOut() });
+  openMenu(anchor, items, { width: 300 });
 }
 
 /* ------------------------------ settings ---------------------------- */
@@ -151,21 +264,27 @@ function settingsDeps() {
     youtube: api,
     state,
     appVersion: () => window.desktop?.appVersion?.() || Promise.resolve(""),
-    onSignIn: (status) => {
+    onSignIn: async (status) => {
       state.signedIn = !!status.signedIn;
-      state.channel = status.channel || null;
-      paintAccount(status);
-      route();
+      paintAccount();
+      await refreshAccount();
+      clearHomeSession();
+      route({ freshScroll: true });
     },
     onSignOut: () => {
       state.signedIn = false;
       state.channel = null;
-      paintAccount({ signedIn: false });
-      route();
+      state.account = null;
+      paintAccount();
+      clearHomeSession();
+      route({ freshScroll: true });
     },
+    onSwitchChannel: () => refreshStatus(),
     setMaxHeight,
     setSponsorBlock,
     onBackupImported: () => { loadSettings(); applyReduceMotion(); },
+    onIncognitoToggle: () => { paintIncognito(); clearHomeSession(); },
+    onDataImported: () => { clearHomeSession(); },
     onSidebarToggle: (collapsed) => setSidebarCollapsed(collapsed),
     onReset: () => {
       setTheme("auto");
@@ -179,12 +298,32 @@ function settingsDeps() {
 }
 
 function openSettingsSheet(page) {
-  openSettings(settingsDeps(), page);
+  loadSettingsMod()
+    .then((mod) => mod.openSettings(settingsDeps(), page))
+    .catch(() => toast("Settings could not load"));
 }
 
 /* ------------------------------- router ----------------------------- */
 
-async function route() {
+/* Scroll restore: positions are remembered per hash. Only
+   back/forward (popstate) restores; a fresh navigation click
+   starts at the top, and a same-hash re-route (reload, online
+   retry) preserves the place. Page data comes from the bridge
+   SWR cache / home session, so back paints instantly. */
+const scrollStore = createScrollStore();
+let popstatePending = false;
+let routing = false;
+
+async function route(opts = {}) {
+  routing = true;
+  try {
+    await routeInner(opts);
+  } finally {
+    routing = false;
+  }
+}
+
+async function routeInner(opts = {}) {
   const hash = location.hash || "#/";
   // Settings is a sheet over the current page, not a page itself:
   // #/settings opens it and the hash returns to the page under it.
@@ -194,6 +333,17 @@ async function route() {
     return;
   }
   const prevHash = lastHash;
+  const navKind = opts.freshScroll
+    ? "fresh"
+    : classifyNavigation({ viaPopstate: !!opts.viaPopstate, hash, lastHash: prevHash });
+  // Remember where the outgoing page was scrolled to.
+  scrollStore.save(prevHash, view.scrollTop);
+  const restoreTop =
+    navKind === "restore"
+      ? scrollStore.get(hash)
+      : navKind === "preserve"
+        ? view.scrollTop
+        : null;
   lastHash = hash;
   const token = ++routeToken;
   // Leaving a watch page for anywhere else drops the live session
@@ -212,6 +362,15 @@ async function route() {
   const arg = parts[1] ? decodeURIComponent(parts[1]) : "";
   view.scrollTop = 0;
   const isCurrent = () => token === routeToken;
+  const restoreScroll = () => {
+    if (restoreTop === null || !isCurrent()) return;
+    view.scrollTop = restoreTop;
+    // One more frame: late layout (thumbs, shelves) can clamp the
+    // first set before the page reaches its full height.
+    requestAnimationFrame(() => {
+      if (isCurrent()) view.scrollTop = restoreTop;
+    });
+  };
   const onSave = async (videoId) => {
     try {
       await api.action({ kind: "addToWatchLater", videoId });
@@ -222,6 +381,8 @@ async function route() {
   };
 
   if (page === "watch" && arg) {
+    const { mountWatch } = await loadWatch();
+    if (!isCurrent()) return;
     const controller = await mountWatch(view, arg, {
       youtube: api,
       startAt: Number(params.get("t")) || 0,
@@ -235,23 +396,38 @@ async function route() {
     }
     activeCleanup = (mini) => controller?.stop?.({ mini: !!mini });
     paintPage(view);
+    restoreScroll();
     return;
   }
   document.title = "YouTube";
   let cleanup = null;
   if (page === "search") {
+    const { mountSearch } = await loadSearch();
+    if (!isCurrent()) return;
     await mountSearch(view, arg, { youtube: api });
   } else if (page === "subscriptions") {
+    const { mountSubscriptions } = await loadLibrary();
+    if (!isCurrent()) return;
     await mountSubscriptions(view, { youtube: api, onSignIn: doSignIn, onSave });
   } else if (page === "library") {
+    const { mountLibrary } = await loadLibrary();
+    if (!isCurrent()) return;
     await mountLibrary(view, { youtube: api, onSignIn: doSignIn, onSave }, params.get("tab") || "history");
   } else if (page === "history") {
+    const { mountHistory } = await loadLibrary();
+    if (!isCurrent()) return;
     await mountHistory(view, { youtube: api, onSignIn: doSignIn, onSave });
   } else if (page === "playlist" && arg) {
+    const { mountPlaylist } = await loadLibrary();
+    if (!isCurrent()) return;
     await mountPlaylist(view, arg, { youtube: api });
   } else if (page === "channel" && arg) {
+    const { mountChannel } = await loadChannel();
+    if (!isCurrent()) return;
     await mountChannel(view, arg, params.get("tab") || "videos", { youtube: api, onSave });
   } else if (page === "downloads" && arg === "play" && parts[2]) {
+    const { mountOfflineWatch } = await loadDownloads();
+    if (!isCurrent()) return;
     const controller = await mountOfflineWatch(view, decodeURIComponent(parts[2]), {
       youtube: api,
       onTitle: (details) => { document.title = `${details.title || "Downloads"} — YouTube`; },
@@ -262,17 +438,27 @@ async function route() {
     }
     activeCleanup = (mini) => controller?.stop?.({ mini: !!mini });
     paintPage(view);
+    restoreScroll();
     return;
   } else if (page === "downloads") {
+    const { mountDownloads } = await loadDownloads();
+    if (!isCurrent()) return;
     cleanup = await mountDownloads(view, { youtube: api });
   } else if (page === "profile") {
-    await mountProfile(view, { youtube: api, onSignIn: doSignIn, onSignOut: () => refreshStatus() });
+    const { mountProfile } = await loadProfile();
+    if (!isCurrent()) return;
+    await mountProfile(view, { youtube: api, onSignIn: doSignIn, onSignOut: () => refreshStatus(), onSwitchChannel: () => refreshStatus(), onIncognitoToggle: () => { paintIncognito(); clearHomeSession(); } });
   } else if (page === "shorts") {
+    const { mountShorts } = await loadLibrary();
+    if (!isCurrent()) return;
     await mountShorts(view, { youtube: api });
   } else {
     cleanup = await mountHome(view, {
       youtube: api,
+      signedIn: state.signedIn,
       onSave,
+      isCurrent,
+      forceRefresh: !!opts.forceRefresh,
       onHeroSlide: (video, thumb) => applyVideoAccent({ title: video.title, thumbnail: thumb }),
     });
   }
@@ -282,7 +468,36 @@ async function route() {
   }
   activeCleanup = cleanup;
   paintPage(view);
+  restoreScroll();
   armOfflineRetryIfNeeded();
+}
+
+/* Explicit reload / back-online / offline retry: drop cached
+   page reads first so the re-route really refetches, keeping the
+   scroll place. */
+async function reloadRoute() {
+  try { await api.invalidateCache?.(); } catch { /* ignore */ }
+  route({ forceRefresh: true });
+}
+
+/* Idle warm-up: route modules deferred at startup parse here,
+   after first paint, so first navigation to them is instant. */
+function scheduleWarm() {
+  const idle =
+    typeof window.requestIdleCallback === "function"
+      ? (fn) => window.requestIdleCallback(fn, { timeout: 3000 })
+      : (fn) => setTimeout(fn, 1500);
+  idle(() => {
+    loadWatch().catch(() => {});
+    loadLibrary().catch(() => {});
+    loadSearch().catch(() => {});
+    idle(() => {
+      loadSettingsMod().catch(() => {});
+      loadDownloads().catch(() => {});
+      loadChannel().catch(() => {});
+      loadProfile().catch(() => {});
+    });
+  });
 }
 
 /* ------------------------------- offline ---------------------------- */
@@ -293,8 +508,13 @@ let offlineTimer = null;
 let offlineCount = 0;
 
 function paintNet() {
+  const offline = navigator.onLine === false;
+  state.offline = offline;
+  document.body.classList.toggle("offline", offline);
   const net = document.getElementById("net");
-  if (net) net.hidden = navigator.onLine !== false;
+  if (net) net.hidden = !offline;
+  const banner = document.getElementById("offline-banner");
+  if (banner) banner.hidden = !offline;
 }
 
 function stopOfflineRetry() {
@@ -320,7 +540,7 @@ function armOfflineRetryIfNeeded() {
       clearInterval(offlineTimer);
       offlineTimer = null;
       offlineCount += 1;
-      route();
+      reloadRoute();
     } else {
       paint();
     }
@@ -354,7 +574,7 @@ function paintSidebarToggle() {
 function wireShell() {
   document.getElementById("nav-back")?.addEventListener("click", () => history.back());
   document.getElementById("nav-fwd")?.addEventListener("click", () => history.forward());
-  document.getElementById("nav-reload")?.addEventListener("click", () => route());
+  document.getElementById("nav-reload")?.addEventListener("click", () => reloadRoute());
 
   document.querySelectorAll("#nav a[data-icon]").forEach((a) => {
     const ico = a.querySelector(".nav-ico");
@@ -420,7 +640,7 @@ function wireShell() {
   window.addEventListener("online", () => {
     paintNet();
     toast("Back online");
-    route();
+    reloadRoute();
   });
   window.addEventListener("offline", paintNet);
 }
@@ -465,7 +685,7 @@ function wireSearch() {
   };
 
   function showRecent() {
-    const recent = listRecentSearches();
+    const recent = isIncognito() ? [] : listRecentSearches();
     if (!suggestBox || !recent.length) {
       hideSuggest();
       return;
@@ -494,6 +714,29 @@ function wireSearch() {
   }
 
   let suggestTimer = null;
+  let suggestGen = 0;
+  let suggestAbort = null;
+  const paintSuggestions = (suggestions) => {
+    if (!suggestBox) return;
+    if (!suggestions.length) {
+      hideSuggest();
+      return;
+    }
+    suggestBox.innerHTML = suggestions
+      .map(
+        (item) =>
+          `<div class="yt-suggest-item" role="option"><span class="yt-suggest-ico">${icon("search", 15)}</span><span>${escapeHtml(item)}</span></div>`
+      )
+      .join("");
+    suggestBox.hidden = false;
+    suggestBox.querySelectorAll(".yt-suggest-item").forEach((el) => {
+      el.addEventListener("mousedown", (ev) => {
+        ev.preventDefault();
+        searchBox.value = el.textContent.trim();
+        goSearch(searchBox.value);
+      });
+    });
+  };
   searchBox.addEventListener("focus", () => {
     if (!searchBox.value.trim()) showRecent();
   });
@@ -504,33 +747,25 @@ function wireSearch() {
       showRecent();
       return;
     }
+    // Cached suggestions paint at once; a fresh query aborts and
+    // supersedes the previous request (generation guard, since the
+    // backend invoke itself cannot be aborted).
+    const cached = suggestionCache.get(q);
+    if (cached) paintSuggestions(cached);
     suggestTimer = setTimeout(async () => {
+      const gen = ++suggestGen;
+      suggestAbort?.abort();
+      suggestAbort = typeof AbortController !== "undefined" ? new AbortController() : null;
       let suggestions = [];
       try {
-        suggestions = await api.suggest(q);
+        suggestions = await api.suggest(q, { signal: suggestAbort?.signal });
       } catch {
         suggestions = [];
       }
-      if (!suggestBox || searchBox.value.trim() !== q) return;
-      if (!suggestions.length) {
-        hideSuggest();
-        return;
-      }
-      suggestBox.innerHTML = suggestions
-        .map(
-          (s) =>
-            `<div class="yt-suggest-item" role="option"><span class="yt-suggest-ico">${icon("search", 15)}</span><span>${escapeHtml(s)}</span></div>`
-        )
-        .join("");
-      suggestBox.hidden = false;
-      suggestBox.querySelectorAll(".yt-suggest-item").forEach((el) => {
-        el.addEventListener("mousedown", (ev) => {
-          ev.preventDefault();
-          searchBox.value = el.textContent.trim();
-          goSearch(searchBox.value);
-        });
-      });
-    }, 180);
+      if (gen !== suggestGen || !suggestBox || searchBox.value.trim() !== q) return;
+      if (Array.isArray(suggestions)) suggestionCache.set(q, suggestions);
+      paintSuggestions(Array.isArray(suggestions) ? suggestions : []);
+    }, cached ? 60 : 180);
   });
   searchBox.addEventListener("blur", () => setTimeout(hideSuggest, 120));
   searchForm.addEventListener("submit", (e) => {
@@ -583,7 +818,7 @@ function wireKeyboard() {
     } else if (action === "theme") {
       setTheme(resolvedTheme() === "dark" ? "light" : "dark");
     } else if (action === "reload") {
-      route();
+      reloadRoute();
     } else if (action === "sidebar") {
       setSidebarCollapsed(!document.documentElement.classList.contains("sidebar-collapsed"));
     } else if (action === "search") {
@@ -601,10 +836,28 @@ function wireKeyboard() {
 
 /* ---------------------------- download events ----------------------- */
 
+let downloadsMod = null;
+let downloadsLoading = null;
+function noteDownload(name, arg) {
+  if (downloadsMod) {
+    downloadsMod[name]?.(arg);
+    return;
+  }
+  if (!downloadsLoading) {
+    downloadsLoading = loadDownloads()
+      .then((mod) => {
+        downloadsMod = mod;
+        return mod;
+      })
+      .catch(() => null);
+  }
+  downloadsLoading.then((mod) => mod?.[name]?.(arg));
+}
+
 function wireDownloadEvents() {
   if (!api || typeof api.onDownloadProgress !== "function") return;
   api.onDownloadProgress((p) => {
-    noteDownloadProgress(p);
+    noteDownload("noteDownloadProgress", p);
     const el = document.getElementById("yt-dl-progress");
     if (!el || !p) return;
     if (state.videoId && p.videoId && p.videoId !== state.videoId) return;
@@ -612,7 +865,7 @@ function wireDownloadEvents() {
     el.textContent = p.total > 0 ? `Downloading… ${pct}%` : "Downloading…";
   });
   api.onDownloadDone((item) => {
-    noteDownloadDone(item);
+    noteDownload("noteDownloadDone", item);
     const el = document.getElementById("yt-dl-progress");
     if (el) el.textContent = `Downloaded: ${item && item.title ? item.title : ""}`;
     const btn = document.getElementById("yt-download");
@@ -624,7 +877,7 @@ function wireDownloadEvents() {
     toast(`Downloaded: ${item && item.title ? item.title : "video"}`);
   });
   api.onDownloadError((e) => {
-    noteDownloadError(e);
+    noteDownload("noteDownloadError", e);
     const el = document.getElementById("yt-dl-progress");
     if (el) el.textContent = `Download failed: ${e && e.error ? e.error : ""}`;
     const btn = document.getElementById("yt-download");
@@ -639,18 +892,118 @@ function wireDownloadEvents() {
 
 /* ------------------------------- bootstrap -------------------------- */
 
+markStartup("boot");
 installDiagnostics();
 loadSettings();
+installQueueGlobal();
 applyReduceMotion();
+paintIncognito();
 // Re-apply stored general prefs to the backend (autostart/tray are
 // Rust-side state; the stored preference is the source of truth).
 if (getPref(PREF_KEYS.autostart)) window.desktop?.setAutostart?.(true).catch(() => {});
 if (getPref(PREF_KEYS.closeToTray)) window.desktop?.setCloseToTray?.(true).catch(() => {});
 wireShell();
 wireDownloadEvents();
+wireScrollBlur();
 refreshStatus();
-window.addEventListener("hashchange", route);
-route();
+markStartup("shell-wired");
+window.addEventListener("popstate", () => {
+  popstatePending = true;
+});
+window.addEventListener("hashchange", () => {
+  const viaPopstate = popstatePending;
+  popstatePending = false;
+  route({ viaPopstate });
+});
+view.addEventListener(
+  "scroll",
+  () => {
+    if (!routing) scrollStore.save(lastHash, view.scrollTop);
+  },
+  { passive: true }
+);
+
+/* Scroll blur-off (Speed 13): while scrolling, body.is-scrolling
+   pauses the glass blur layers (styles-glass.css) and the settings
+   sheet drops its backdrop blur (.stg-scrolling, styles-settings.css);
+   both restore 140 ms after scrolling stops. */
+function wireScrollBlur() {
+  let viewTimer = null;
+  view.addEventListener(
+    "scroll",
+    () => {
+      document.body.classList.add("is-scrolling");
+      clearTimeout(viewTimer);
+      viewTimer = setTimeout(() => document.body.classList.remove("is-scrolling"), 140);
+    },
+    { passive: true }
+  );
+  let sheetTimer = null;
+  document.addEventListener(
+    "scroll",
+    (e) => {
+      const sheet = e.target?.closest?.(".stg-sheet");
+      if (!sheet) return;
+      sheet.classList.add("stg-scrolling");
+      clearTimeout(sheetTimer);
+      sheetTimer = setTimeout(() => sheet.classList.remove("stg-scrolling"), 140);
+    },
+    { passive: true, capture: true }
+  );
+}
+
+/* Crash recovery (Speed 26, frontend): persist route + video +
+   position every 5 s and on route change; a clean unload marks
+   the session clean. A previous session without that mark is
+   offered for restore once, after first paint. */
+const previousSession = crashedSession(readSessionState());
+function persistSession() {
+  const video = document.getElementById("video");
+  writeSessionState({
+    route: location.hash || "#/",
+    videoId: state.videoId || null,
+    position: video && !video.paused ? video.currentTime || 0 : undefined,
+    title: document.title || "",
+    cleanUnload: false,
+  });
+}
+persistSession();
+setInterval(persistSession, 5000);
+window.addEventListener("hashchange", persistSession);
+window.addEventListener("pagehide", () => markSessionClean());
+window.addEventListener("beforeunload", () => markSessionClean());
+
+route().then(() => {
+  markStartup("first-route");
+  // Backend startup mark after the first painted frame (double rAF
+  // so the route DOM has actually reached the screen).
+  requestAnimationFrame(() => requestAnimationFrame(() => {
+    markStartup("first_paint");
+    (window.desktop?.startupMark?.("first_paint") ||
+      window.youtube?.startupMark?.("first_paint") ||
+      Promise.resolve()).catch(() => {});
+  }));
+  scheduleWarm();
+  autoCheckForUpdates();
+  if (previousSession) {
+    const label = previousSession.title && previousSession.title !== "YouTube"
+      ? previousSession.title.replace(/ — YouTube$/, "")
+      : previousSession.route;
+    confirmModal({
+      title: "Restore your last session?",
+      body: `YouTube closed unexpectedly last time. Restore ${label}?`,
+      confirmLabel: "Restore",
+      cancelLabel: "Not now",
+    }).then((ok) => {
+      if (!ok) return;
+      let target = previousSession.route;
+      if (previousSession.videoId && previousSession.position > 10 && !target.includes("?t=")) {
+        target += `${target.includes("?") ? "&" : "?"}t=${Math.floor(previousSession.position)}`;
+      }
+      location.hash = target;
+    });
+  }
+});
 
 // Exposed for the live-use test harness (layer count only).
 window.__ytShell = { layerCount, toast };

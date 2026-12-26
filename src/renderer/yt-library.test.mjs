@@ -195,3 +195,33 @@ test("settings index search matches rows to pages", () => {
   assert.ok(settings.SETTINGS_INDEX.length >= 12);
   assert.ok(settings.QUALITY_CHOICES.some((q) => q.value === 1080));
 });
+
+test("renderProfilePage shows account photo, handle and channel switch", async () => {
+  const profile = await import("./yt-profile.js");
+  const html = profile.renderProfilePage({
+    signedIn: true,
+    name: "Shihab",
+    handle: "@shihab",
+    email: "s@example.com",
+    photo: "https://yt3/me.jpg",
+    channels: [
+      { name: "Shihab", handle: "@shihab", hasChannel: true, pageId: null, selected: true },
+      { name: "Brand", handle: "@brand", hasChannel: true, pageId: "PAGE1", selected: false },
+    ],
+  }, { history: 3 });
+  assert.ok(html.includes("yt-profile-photo"));
+  assert.ok(html.includes("https://yt3/me.jpg"));
+  assert.ok(html.includes("@shihab · s@example.com"));
+  assert.ok(html.includes("Switch channel"));
+  assert.ok(html.includes("Current channel"));
+  assert.ok(html.includes('data-switch-channel="1"'));
+});
+
+test("renderShortsPage uses portrait short cards with views", () => {
+  const html = library.renderShortsPage([
+    { id: "sh1", title: "A short", isShort: true, viewCount: 476000, thumbnails: [{ url: "https://i/sh.jpg", width: 360, height: 640 }] },
+  ]);
+  assert.ok(html.includes("yt-shorts-grid"));
+  assert.ok(html.includes("yt-short-title"));
+  assert.ok(html.includes("476,000 views"));
+});

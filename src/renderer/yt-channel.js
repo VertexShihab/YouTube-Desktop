@@ -5,7 +5,7 @@
 
 import { escapeHtml, bestThumbnail } from "./yt-state.js";
 import { renderPlaylistCard } from "./yt-search.js";
-import { renderVideoCard, wireHoverPreview } from "./yt-home.js";
+import { renderVideoCard, renderShortCard, wireHoverPreview, applyDeArrow } from "./yt-home.js";
 import {
   initialDisc,
   skeletonGridPage,
@@ -64,12 +64,7 @@ export function renderChannelPage(page, tab) {
   } else if (active === "shorts") {
     const shorts = Array.isArray(p.shorts) ? p.shorts : [];
     body = shorts.length
-      ? `<div class="yt-shorts-grid">${shorts
-          .map((v) => {
-            const thumb = (v.thumbnails || [])[v.thumbnails.length - 1]?.url || "";
-            return `<a class="yt-short-card" href="#/watch/${escapeHtml(v.id)}"><div class="yt-short-thumb">${thumb ? `<img src="${escapeHtml(thumb)}" alt="" loading="lazy" />` : ""}</div><div class="yt-card-title">${escapeHtml(v.title || "")}</div></a>`;
-          })
-          .join("")}</div>`
+      ? `<div class="yt-shorts-grid">${shorts.map(renderShortCard).join("")}</div>`
       : emptyState({ iconName: "bolt", title: "No shorts", sub: "This channel has not posted any shorts." });
   } else if (active === "playlists") {
     const lists = Array.isArray(p.playlists) ? p.playlists : [];
@@ -109,7 +104,8 @@ export async function mountChannel(root, channelId, tab, deps = {}) {
   }
   root.innerHTML = renderChannelPage(page, activeTab);
   paintPage(root);
-  wireHoverPreview(root, { onSave: deps.onSave });
+  wireHoverPreview(root, { api, onSave: deps.onSave });
+  applyDeArrow(root);
 
   const sub = root.querySelector("#yt-channel-subscribe");
   sub?.addEventListener("click", async () => {
@@ -137,16 +133,12 @@ export async function mountChannel(root, channelId, tab, deps = {}) {
           activeTab === "playlists"
             ? (next.playlists || []).map(renderPlaylistCard).join("")
             : activeTab === "shorts"
-              ? (next.shorts || [])
-                  .map((v) => {
-                    const thumb = (v.thumbnails || [])[v.thumbnails.length - 1]?.url || "";
-                    return `<a class="yt-short-card" href="#/watch/${escapeHtml(v.id)}"><div class="yt-short-thumb">${thumb ? `<img src="${escapeHtml(thumb)}" alt="" loading="lazy" />` : ""}</div><div class="yt-card-title">${escapeHtml(v.title || "")}</div></a>`;
-                  })
-                  .join("")
+              ? (next.shorts || []).map(renderShortCard).join("")
               : (next.videos || []).map((v) => renderVideoCard(v)).join("");
         grid.insertAdjacentHTML("beforeend", items);
         paintPage(root);
-        wireHoverPreview(grid, { onSave: deps.onSave });
+        applyDeArrow(grid);
+        wireHoverPreview(grid, { api, onSave: deps.onSave });
       }
       continuation = next.continuation || null;
       if (!continuation) more.remove();

@@ -1,6 +1,6 @@
 [package]
 name = "youtube-tauri"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2021"
 description = "YouTube Desktop for Windows — Tauri v2 app with the YouTube backend in youtube-core."
 license = "GPL-3.0-only"
@@ -10,11 +10,15 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 youtube-core = { path = "../youtube-core" }
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "rustls-tls-native-roots", "gzip", "json"] }
+# "socks" (item 34): enables SOCKS5 for the user proxy setting. It is
+# declared here, in the shell crate, and feature unification turns it on
+# for youtube-core's reqwest in the app build too — core alone (tests)
+# still compiles, it just cannot speak SOCKS there.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "rustls-tls-native-roots", "gzip", "json", "socks"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tauri = { version = "2", features = ["tray-icon", "protocol-asset"] }
 tauri-plugin-deep-link = "2"
 tauri-plugin-opener = "2"
 tauri-plugin-single-instance = "2"
-tokio = { version = "1", features = ["sync", "time"] }
+tokio = { version = "1", features = ["sync", "time", "macros"] }

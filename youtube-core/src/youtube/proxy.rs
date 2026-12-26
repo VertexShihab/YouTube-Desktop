@@ -9,6 +9,14 @@
 //!
 //! Also serves rewritten HLS via `/hls?u=<master playlist url>&ua=<id>`: every
 //! URI in the master playlist is rewritten to go through `/media`.
+//!
+//! Connections are reused on both sides: one shared reqwest client pools
+//! upstream (googlevideo) connections across requests instead of a fresh
+//! client — and a fresh TLS handshake — per range request, and the loopback
+//! side honours HTTP/1.1 keep-alive so the renderer's sequential range
+//! requests share one socket. A response whose length isn't known up front
+//! (no upstream `Content-Length`) still closes, since its end can't be
+//! delimited for a next request.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -32,6 +40,13 @@ pub struct ProxyTarget {
 pub struct MediaProxy {
     addr: SocketAddr,
     targets: Arc<Mutex<HashMap<String, ProxyTarget>>>,
+    /// The one upstream client for every connection this proxy serves.
+    /// Cloning it shares the connection pool, so googlevideo connections
+    /// (and their TLS sessions) are reused across range requests. The
+    /// accept loop holds its own clone; this field keeps the pool's owner
+    /// named on the proxy itself.
+    #[allow(dead_code)]
+    http: reqwest::Client,
 }
 
 impl MediaProxy {
@@ -46,6 +61,8 @@ impl MediaProxy {
         listener.set_nonblocking(true)?;
         let targets: Arc<Mutex<HashMap<String, ProxyTarget>>> = Arc::new(Mutex::new(HashMap::new()));
         let targets_for_loop = Arc::clone(&targets);
+        let http = http_client();
+        let http_for_loop = http.clone();
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
         std::thread::Builder::new().name("yt-proxy".into()).spawn(move || {
             rt.block_on(async move {
@@ -53,13 +70,14 @@ impl MediaProxy {
                 loop {
                     let Ok((sock, _)) = listener.accept().await else { continue };
                     let targets = Arc::clone(&targets_for_loop);
+                    let http = http_for_loop.clone();
                     tokio::spawn(async move {
-                        let _ = handle(sock, targets).await;
+                        let _ = handle(sock, targets, http).await;
                     });
                 }
             });
         })?;
-        Ok(MediaProxy { addr, targets })
+        Ok(MediaProxy { addr, targets, http })
     }
 
     /// The base URL, e.g. `http://127.0.0.1:53112`.
@@ -131,6 +149,7 @@ fn url_encode(s: &str) -> String {
 struct Request {
     method: String,
     path: String,
+    version: String,
     headers: Vec<(String, String)>,
 }
 
@@ -138,30 +157,46 @@ impl Request {
     fn header(&self, name: &str) -> Option<&str> {
         self.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
     }
-}
 
-async fn read_request(sock: &mut TcpStream) -> Option<Request> {
-    let mut buf = Vec::new();
-    let mut tmp = [0u8; 4096];
-    loop {
-        let n = sock.read(&mut tmp).await.ok()?;
-        if n == 0 {
-            break;
-        }
-        buf.extend_from_slice(&tmp[..n]);
-        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
-            break;
-        }
-        if buf.len() > 64 * 1024 {
-            break;
+    /// Whether this connection may carry another request after the answer:
+    /// HTTP/1.1 unless `Connection: close`, HTTP/1.0 only on request.
+    fn keep_alive(&self) -> bool {
+        let connection = self.header("connection").unwrap_or_default().to_ascii_lowercase();
+        if self.version == "HTTP/1.0" {
+            connection.contains("keep-alive")
+        } else {
+            !connection.contains("close")
         }
     }
+}
+
+/// Reads one request head from `sock`, starting from bytes a previous read
+/// over-fetched into `leftover` (a pipelined next request) and leaving any
+/// bytes past this head there for the next call.
+async fn read_request(sock: &mut TcpStream, leftover: &mut Vec<u8>) -> Option<Request> {
+    let mut buf = std::mem::take(leftover);
+    let mut tmp = [0u8; 4096];
+    let head_len = loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+        if buf.len() > 64 * 1024 {
+            return None;
+        }
+        let n = sock.read(&mut tmp).await.ok()?;
+        if n == 0 {
+            return None;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+    };
+    *leftover = buf.split_off(head_len);
     let text = String::from_utf8_lossy(&buf);
     let mut lines = text.split("\r\n");
     let first = lines.next()?;
     let mut parts = first.split_whitespace();
     let method = parts.next()?.to_owned();
     let path = parts.next()?.to_owned();
+    let version = parts.next().unwrap_or("HTTP/1.1").to_owned();
     let mut headers = Vec::new();
     for line in lines {
         if line.is_empty() {
@@ -171,7 +206,7 @@ async fn read_request(sock: &mut TcpStream) -> Option<Request> {
             headers.push((k.trim().to_owned(), v.trim().to_owned()));
         }
     }
-    Some(Request { method, path, headers })
+    Some(Request { method, path, version, headers })
 }
 
 const CORS: &str = "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: *\r\nAccess-Control-Allow-Methods: GET, HEAD, OPTIONS\r\nAccess-Control-Expose-Headers: *\r\nAccess-Control-Allow-Private-Network: true\r\n";
@@ -191,29 +226,49 @@ fn reason(status: u16) -> &'static str {
     }
 }
 
-async fn write_simple(sock: &mut TcpStream, status: u16, body: &[u8], content_type: &str) -> std::io::Result<()> {
-    let head = format!("HTTP/1.1 {status} {}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n{}Connection: close\r\n\r\n", reason(status), body.len(), CORS);
+/// A complete response with a known length. Returns whether the
+/// connection may be reused for another request.
+async fn write_simple(sock: &mut TcpStream, status: u16, body: &[u8], content_type: &str, keep_alive: bool) -> std::io::Result<bool> {
+    let connection = if keep_alive { "keep-alive" } else { "close" };
+    let head = format!("HTTP/1.1 {status} {}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n{}Connection: {connection}\r\n\r\n", reason(status), body.len(), CORS);
     sock.write_all(head.as_bytes()).await?;
     sock.write_all(body).await?;
+    Ok(keep_alive)
+}
+
+/// Serves requests on one connection until the client closes it, asks to
+/// close, an answer can't be delimited for reuse, or the idle timeout
+/// between requests passes.
+async fn handle(mut sock: TcpStream, targets: Arc<Mutex<HashMap<String, ProxyTarget>>>, http: reqwest::Client) -> std::io::Result<()> {
+    let mut leftover: Vec<u8> = Vec::new();
+    loop {
+        let req = tokio::time::timeout(Duration::from_secs(60), read_request(&mut sock, &mut leftover)).await;
+        let Ok(Some(req)) = req else { break };
+        let keep_alive = req.keep_alive();
+        match handle_one(&mut sock, &targets, &http, &req, keep_alive).await {
+            Ok(true) if keep_alive => continue,
+            _ => break,
+        }
+    }
     let _ = sock.shutdown().await;
     Ok(())
 }
 
-async fn handle(mut sock: TcpStream, targets: Arc<Mutex<HashMap<String, ProxyTarget>>>) -> std::io::Result<()> {
-    let Some(req) = read_request(&mut sock).await else { return Ok(()) };
+/// Answers one request; `Ok(true)` when the connection may carry another.
+async fn handle_one(sock: &mut TcpStream, targets: &Arc<Mutex<HashMap<String, ProxyTarget>>>, http: &reqwest::Client, req: &Request, keep_alive: bool) -> std::io::Result<bool> {
     if req.method == "OPTIONS" {
-        let head = format!("HTTP/1.1 204 No Content\r\n{}\r\n", CORS);
+        let connection = if keep_alive { "keep-alive" } else { "close" };
+        let head = format!("HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n{}Connection: {connection}\r\n\r\n", CORS);
         sock.write_all(head.as_bytes()).await?;
-        let _ = sock.shutdown().await;
-        return Ok(());
+        return Ok(keep_alive);
     }
     if req.method != "GET" && req.method != "HEAD" {
-        return write_simple(&mut sock, 400, b"{\"error\":\"bad method\"}", "application/json").await;
+        return write_simple(sock, 400, b"{\"error\":\"bad method\"}", "application/json", keep_alive).await;
     }
     let parsed = url::Url::parse(&format!("http://local{}", req.path)).ok();
-    let Some(parsed) = parsed else { return write_simple(&mut sock, 400, b"{\"error\":\"bad url\"}", "application/json").await };
+    let Some(parsed) = parsed else { return write_simple(sock, 400, b"{\"error\":\"bad url\"}", "application/json", keep_alive).await };
     let q: HashMap<String, String> = parsed.query_pairs().into_owned().collect();
-    let Some(raw_target) = q.get("u") else { return write_simple(&mut sock, 400, b"{\"error\":\"missing u\"}", "application/json").await };
+    let Some(raw_target) = q.get("u") else { return write_simple(sock, 400, b"{\"error\":\"missing u\"}", "application/json", keep_alive).await };
     let id = q.get("ua").cloned().unwrap_or_default();
 
     let registered = targets.lock().ok().and_then(|m| m.get(&id).cloned());
@@ -222,37 +277,51 @@ async fn handle(mut sock: TcpStream, targets: Arc<Mutex<HashMap<String, ProxyTar
         None => (crate::youtube::clients::VISIONOS_UA.to_owned(), Some("https://www.youtube.com/".to_owned())),
     };
 
-    let http = http_client();
     if parsed.path() == "/hls" {
-        return serve_hls(&mut sock, &http, raw_target, &ua, &id, &req.method).await;
+        return serve_hls(sock, http, raw_target, &ua, &id, &req.method, keep_alive).await;
     }
     if parsed.path() != "/media" {
-        return write_simple(&mut sock, 404, b"{\"error\":\"not found\"}", "application/json").await;
+        return write_simple(sock, 404, b"{\"error\":\"not found\"}", "application/json", keep_alive).await;
     }
     let range = req.header("range").map(str::to_owned);
     let target_url = raw_target.as_str();
-    let up = match build_upstream(&http, &req.method, target_url, &ua, referer.as_deref(), range.as_deref()).await {
+    let up = match build_upstream(http, &req.method, target_url, &ua, referer.as_deref(), range.as_deref()).await {
         Ok(u) => u,
-        Err(e) => return write_simple(&mut sock, 502, format!("{{\"error\":\"{}\"}}", escape(&e.to_string())).as_bytes(), "application/json").await,
+        Err(e) => return write_simple(sock, 502, format!("{{\"error\":\"{}\"}}", escape(&e.to_string())).as_bytes(), "application/json", keep_alive).await,
     };
     if up.status == 403 || up.status == 410 {
-        return write_simple(&mut sock, 410, b"{\"yt_error\":\"stream_expired\"}", "application/json").await;
+        // Drain nothing: dropping the response closes that upstream
+        // connection, which is fine for an expired URL.
+        return write_simple(sock, 410, b"{\"yt_error\":\"stream_expired\"}", "application/json", keep_alive).await;
     }
-    write_upstream(&mut sock, up, req.method == "HEAD").await
+    write_upstream(sock, up, req.method == "HEAD", keep_alive).await
 }
 
 fn escape(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', " ")
 }
 
+/// Builds the proxy's one shared upstream client. Built once in
+/// [`MediaProxy::start`] and cloned per connection — a clone shares the
+/// pool, a fresh client would not.
 fn http_client() -> reqwest::Client {
     // No total timeout: a 2-hour video streams for longer than any fixed
     // limit. Only the connect and the gap between two reads are bounded.
-    reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(15))
-        .read_timeout(Duration::from_secs(60))
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
+    // Idle pooled connections are kept for a seek/quality-switch burst and
+    // probed with TCP keep-alive so a dead one is noticed before reuse.
+    // Item 34: the user's proxy setting, when configured at startup,
+    // applies to upstream googlevideo fetches too (see
+    // `crate::proxy::install_proxy_env`); direct otherwise.
+    crate::proxy::apply_proxy_async(
+        reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(15))
+            .read_timeout(Duration::from_secs(60))
+            .pool_idle_timeout(Duration::from_secs(90))
+            .pool_max_idle_per_host(8)
+            .tcp_keepalive(Duration::from_secs(60)),
+    )
+    .build()
+    .unwrap_or_else(|_| reqwest::Client::new())
 }
 
 struct Upstream {
@@ -281,52 +350,73 @@ async fn build_upstream(http: &reqwest::Client, method: &str, url: &str, ua: &st
     Ok(Upstream { status, headers, resp })
 }
 
-async fn write_upstream(sock: &mut TcpStream, mut up: Upstream, head_only: bool) -> std::io::Result<()> {
+/// Streams an upstream answer to the renderer. Returns whether the
+/// connection may carry another request: only when the client asked for
+/// keep-alive, the body length was known (or there is no body: HEAD/204),
+/// and every byte of it was written.
+async fn write_upstream(sock: &mut TcpStream, mut up: Upstream, head_only: bool, keep_alive: bool) -> std::io::Result<bool> {
+    let content_length = up
+        .headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+        .and_then(|(_, v)| v.trim().parse::<u64>().ok());
+    let reusable = keep_alive && (head_only || up.status == 204 || content_length.is_some());
+    let connection = if reusable { "keep-alive" } else { "close" };
     let mut head = format!("HTTP/1.1 {} {}\r\n", up.status, reason(up.status));
     head.push_str(CORS);
     for (k, v) in &up.headers {
         head.push_str(&format!("{k}: {v}\r\n"));
     }
-    head.push_str("Connection: close\r\n\r\n");
+    head.push_str(&format!("Connection: {connection}\r\n\r\n"));
     sock.write_all(head.as_bytes()).await?;
-    if !head_only {
-        // Stream in chunks, never buffering the whole file.
-        loop {
-            match up.resp.chunk().await {
-                Ok(Some(bytes)) => {
-                    if sock.write_all(&bytes).await.is_err() {
-                        break;
-                    }
+    if head_only {
+        return Ok(reusable);
+    }
+    // Stream in chunks, never buffering the whole file.
+    let mut written: u64 = 0;
+    let mut complete = true;
+    loop {
+        match up.resp.chunk().await {
+            Ok(Some(bytes)) => {
+                written += bytes.len() as u64;
+                if sock.write_all(&bytes).await.is_err() {
+                    complete = false;
+                    break;
                 }
-                Ok(None) => break,
-                Err(_) => break,
+            }
+            Ok(None) => break,
+            Err(_) => {
+                complete = false;
+                break;
             }
         }
     }
-    let _ = sock.shutdown().await;
-    Ok(())
+    if let Some(expected) = content_length {
+        complete = complete && written == expected;
+    }
+    Ok(reusable && complete)
 }
 
-async fn serve_hls(sock: &mut TcpStream, http: &reqwest::Client, master_url: &str, ua: &str, ua_id: &str, method: &str) -> std::io::Result<()> {
+async fn serve_hls(sock: &mut TcpStream, http: &reqwest::Client, master_url: &str, ua: &str, ua_id: &str, method: &str, keep_alive: bool) -> std::io::Result<bool> {
     let resp = match http.get(master_url).header("User-Agent", ua).header("Referer", "https://www.youtube.com/").send().await {
         Ok(r) if r.status().is_success() => r,
         Ok(r) if r.status().as_u16() == 403 || r.status().as_u16() == 410 => {
-            return write_simple(sock, 410, b"{\"yt_error\":\"stream_expired\"}", "application/json").await;
+            return write_simple(sock, 410, b"{\"yt_error\":\"stream_expired\"}", "application/json", keep_alive).await;
         }
-        _ => return write_simple(sock, 502, b"{\"error\":\"hls upstream failed\"}", "application/json").await,
+        _ => return write_simple(sock, 502, b"{\"error\":\"hls upstream failed\"}", "application/json", keep_alive).await,
     };
     let text = match resp.text().await {
         Ok(t) => t,
-        Err(_) => return write_simple(sock, 502, b"{\"error\":\"hls read failed\"}", "application/json").await,
+        Err(_) => return write_simple(sock, 502, b"{\"error\":\"hls read failed\"}", "application/json", keep_alive).await,
     };
     let rewritten = rewrite_master_playlist(&text, master_url, ua_id);
     if method == "HEAD" {
-        let head = format!("HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: {}\r\n{}Connection: close\r\n\r\n", rewritten.len(), CORS);
+        let connection = if keep_alive { "keep-alive" } else { "close" };
+        let head = format!("HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: {}\r\n{}Connection: {connection}\r\n\r\n", rewritten.len(), CORS);
         sock.write_all(head.as_bytes()).await?;
-        let _ = sock.shutdown().await;
-        return Ok(());
+        return Ok(keep_alive);
     }
-    write_simple(sock, 200, rewritten.as_bytes(), "application/vnd.apple.mpegurl").await
+    write_simple(sock, 200, rewritten.as_bytes(), "application/vnd.apple.mpegurl", keep_alive).await
 }
 
 /// Rewrites every URI in an HLS playlist to go through the proxy `/media`
@@ -413,6 +503,9 @@ mod tests {
     }
 
     async fn raw_request(addr: SocketAddr, req: &str) -> Vec<u8> {
+        // Ask to close: the proxy honours keep-alive now, and this helper
+        // reads until EOF.
+        let req = req.replace("\r\n\r\n", "\r\nConnection: close\r\n\r\n");
         let mut sock = TcpStream::connect(addr).await.unwrap();
         sock.write_all(req.as_bytes()).await.unwrap();
         let mut out = Vec::new();
@@ -535,6 +628,53 @@ mod tests {
         assert!(text.contains("application/vnd.apple.mpegurl"));
         assert!(text.contains("/media?u=https%3A%2F%2Fa%2Faudio.m3u8&ua=hls"));
         assert!(text.contains("/media?u=https%3A%2F%2Fa%2F720.m3u8&ua=hls"));
+    }
+
+    /// Reads one response (head + `Content-Length` body) from a keep-alive
+    /// socket, leaving it open for the next request.
+    async fn read_one_response(sock: &mut TcpStream, buf: &mut Vec<u8>) -> String {
+        let mut tmp = [0u8; 8192];
+        loop {
+            let text = String::from_utf8_lossy(buf).to_string();
+            if let Some(head_end) = text.find("\r\n\r\n") {
+                let cl = text[..head_end]
+                    .lines()
+                    .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0)))
+                    .unwrap_or(0);
+                if buf.len() >= head_end + 4 + cl {
+                    let resp: Vec<u8> = buf.drain(..head_end + 4 + cl).collect();
+                    return String::from_utf8_lossy(&resp).to_string();
+                }
+            }
+            let n = sock.read(&mut tmp).await.unwrap();
+            assert!(n > 0, "connection closed mid-response");
+            buf.extend_from_slice(&tmp[..n]);
+        }
+    }
+
+    #[tokio::test]
+    async fn keep_alive_serves_two_requests_on_one_connection() {
+        let upstream = start_upstream(|req| {
+            let body = if req.contains("bytes=0-3") { "aaaa" } else { "bbbb" };
+            format!("HTTP/1.1 206 Partial Content\r\nContent-Type: video/mp4\r\nContent-Length: 4\r\nConnection: close\r\n\r\n{body}").into_bytes()
+        })
+        .await;
+        let proxy = proxy_for_test();
+        proxy.register("video", ProxyTarget { url: upstream.clone(), user_agent: "UA".into(), referer: None });
+        let url = proxy.media_url_for("video", &ProxyTarget { url: upstream, user_agent: "UA".into(), referer: None });
+        let path = url.strip_prefix(&proxy.base_url()).unwrap().to_owned();
+        let mut sock = TcpStream::connect(proxy.addr).await.unwrap();
+        let mut buf: Vec<u8> = Vec::new();
+        // No Connection: close — HTTP/1.1 keep-alive is the default.
+        sock.write_all(format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nRange: bytes=0-3\r\n\r\n").as_bytes()).await.unwrap();
+        let first = read_one_response(&mut sock, &mut buf).await;
+        assert!(first.starts_with("HTTP/1.1 206"), "{first}");
+        assert!(first.contains("Connection: keep-alive"), "{first}");
+        assert!(first.ends_with("aaaa"), "{first}");
+        sock.write_all(format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nRange: bytes=4-7\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+        let second = read_one_response(&mut sock, &mut buf).await;
+        assert!(second.contains("Connection: close"), "{second}");
+        assert!(second.ends_with("bbbb"), "{second}");
     }
 
     #[tokio::test]

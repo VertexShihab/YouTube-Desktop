@@ -17,12 +17,14 @@ use std::time::Duration;
 
 use tauri::{AppHandle, Emitter, State};
 use tauri_plugin_opener::OpenerExt;
+use youtube_core::youtube::clients::{VISIONOS, WEB};
 use youtube_core::youtube::innertube::InnertubeClient;
-use youtube_core::youtube::jsc::Solver;
+use youtube_core::youtube::jsc::{Script, Solver};
 use youtube_core::youtube::login::{Outcome, FLAG as LOGIN_FLAG};
 use youtube_core::youtube::models::{
-    ChannelPage, CommentsPage, DownloadItem, HomePage, LibraryPage, PlaylistPage,
-    SearchPage, Shelf, SponsorSegment, StreamChoice, Video, WatchPage, YtStatus,
+    AccountInfo, ChannelPage, Comment, CommentsPage, DearrowBranding, DownloadItem, HomePage,
+    LibraryPage, Playlist, PlaylistPage, SearchFilters, SearchPage, SponsorSegment, StreamChoice,
+    StreamResolution, SubscriptionsExport, SubscriptionsImport, Video, WatchPage, YtStatus,
 };
 use youtube_core::youtube::probe_report::ProbeReport;
 use youtube_core::youtube::proxy::MediaProxy;
@@ -62,17 +64,26 @@ impl YtState {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(30))
             .connect_timeout(Duration::from_secs(15))
+            .pool_idle_timeout(Duration::from_secs(90))
+            .tcp_keepalive(Duration::from_secs(60))
             .user_agent(youtube_core::youtube::clients::WEB_UA)
             .build()
             .map_err(|e| format!("http client: {e}"))?;
         let stream_http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(15))
             .read_timeout(Duration::from_secs(60))
+            .pool_idle_timeout(Duration::from_secs(90))
+            .pool_max_idle_per_host(8)
+            .tcp_keepalive(Duration::from_secs(60))
             .build()
             .map_err(|e| format!("stream http client: {e}"))?;
         let session_dir = app_data.join("youtube");
         let session = Session::load(&session_dir);
         let client = Arc::new(InnertubeClient::new(http.clone()));
+        // Visitor data minted last launch, so the first play doesn't pay
+        // the refused-then-retried VISIONOS round trip. Updates persist
+        // back to the same directory.
+        client.load_visitor_store(&session_dir);
         let solver = Arc::new(Solver::new(app_data));
         let proxy = Arc::new(MediaProxy::start().map_err(|e| format!("media proxy: {e}"))?);
         let downloads_dir = app_data.join("youtube-downloads");
@@ -97,7 +108,18 @@ impl YtState {
     }
 
     /// Replaces and saves the session (or clears it when `None`).
+    ///
+    /// Signing out, or signing in as a different Google account, also
+    /// forgets the persisted visitor data: the WEB visitor can be tied to
+    /// the account that minted it. A channel switch (same account) keeps
+    /// it, and so does a first sign-in after browsing signed out.
     pub fn set_session(&self, next: Option<Session>) {
+        let previous = self.session();
+        let forget_visitors = match (&previous, &next) {
+            (Some(_), None) => true,
+            (Some(old), Some(new)) => !old.same_account(new),
+            _ => false,
+        };
         if let Ok(mut g) = self.session.lock() {
             match &next {
                 Some(s) => {
@@ -107,7 +129,54 @@ impl YtState {
             }
             *g = next;
         }
+        if forget_visitors {
+            self.client.clear_visitors();
+        }
+        // Resolved stream URLs are account-bound; never serve the
+        // previous account's (or signed-out) URLs after a change.
+        youtube_core::youtube::player::stream_cache().clear();
         self.session_epoch.fetch_xor(true, Ordering::SeqCst);
+    }
+
+    /// Background warm-up, spawned once at app start: prepare the EJS
+    /// solver's web player (download/preprocess only when the player
+    /// version rolled) and mint any visitor data that isn't already
+    /// persisted, so the first play goes straight to a stream instead of
+    /// paying solver preparation plus a refused-then-retried player call.
+    ///
+    /// Delayed a moment so it doesn't compete with first paint and the
+    /// home feed; the WEB browse below is the home call itself, so if the
+    /// feed is still in flight the InnerTube de-duplication merges them
+    /// into one request. Everything is best-effort: a failure here only
+    /// means the first play does the work itself, as before.
+    pub fn spawn_warmup(&self) {
+        let client = Arc::clone(&self.client);
+        let solver = Arc::clone(&self.solver);
+        let http = self.stream_http.clone();
+        let session = self.session();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(1200)).await;
+            let mint_visitors = async {
+                if client.visionos_visitor_data().is_empty() {
+                    // Any VISIONOS answer carries the visitor it minted in
+                    // responseContext; the call stores and persists it.
+                    let _ = client
+                        .call(&VISIONOS, "browse", serde_json::json!({"browseId": "FEwhat_to_watch"}), None)
+                        .await;
+                }
+                if client.visitor_data().is_empty() {
+                    let _ = client
+                        .call(&WEB, "browse", serde_json::json!({"browseId": "FEwhat_to_watch"}), session.as_ref())
+                        .await;
+                }
+            };
+            let warm_solver = async {
+                if let Err(e) = solver.warm(&http, Script::Web).await {
+                    eprintln!("[youtube] solver warm-up skipped: {e:#}");
+                }
+            };
+            tokio::join!(mint_visitors, warm_solver);
+        });
     }
 }
 
@@ -243,18 +312,57 @@ pub async fn yt_home(state: State<'_, YtState>) -> Result<HomePage, String> {
     youtube_core::youtube::home::home(&state.client, session.as_ref()).await.map_err(err_string)
 }
 
-/// The next page of the home feed.
+/// The next page of the home feed (also filter-chip tokens). Returns a full
+/// `HomePage`: shelves in feed order, next continuation, chips when present.
 #[tauri::command]
-pub async fn yt_home_continue(state: State<'_, YtState>, token: String) -> Result<Shelf, String> {
+pub async fn yt_home_continue(state: State<'_, YtState>, token: String) -> Result<HomePage, String> {
     let session = state.session();
     youtube_core::youtube::home::home_continue(&state.client, &token, session.as_ref()).await.map_err(err_string)
 }
 
-/// YouTube search.
+/// The signed-in profile (name, handle, photo, channels). Signed out returns
+/// `signedIn: false`, not an error.
 #[tauri::command]
-pub async fn yt_search(state: State<'_, YtState>, query: String, continuation: Option<String>) -> Result<SearchPage, String> {
+pub async fn yt_account(state: State<'_, YtState>) -> Result<AccountInfo, String> {
     let session = state.session();
-    youtube_core::youtube::search::search(&state.client, &query, continuation.as_deref(), session.as_ref()).await.map_err(err_string)
+    youtube_core::youtube::account::account(&state.client, session.as_ref()).await.map_err(err_string)
+}
+
+/// Switches the channel the session acts as (`None`: the Google account's
+/// own channel), saves it, and returns the refreshed profile.
+#[tauri::command]
+pub async fn yt_switch_channel(state: State<'_, YtState>, page_id: Option<String>) -> Result<AccountInfo, String> {
+    let session = state.session().ok_or_else(|| err_string(YtError::NotSignedIn))?;
+    let page_id = page_id.filter(|p| !p.trim().is_empty());
+    let next = session.on_channel(page_id);
+    state.set_session(Some(next.clone()));
+    youtube_core::youtube::account::account(&state.client, Some(&next)).await.map_err(err_string)
+}
+
+/// The account's watch history (Continue Watching), newest first.
+#[tauri::command]
+pub async fn yt_history(state: State<'_, YtState>) -> Result<Vec<Video>, String> {
+    let session = state.session();
+    youtube_core::youtube::library::history(&state.client, session.as_ref()).await.map_err(err_string)
+}
+
+/// A muted hover-preview stream for a video (lowest dash pair without audio,
+/// else lowest progressive, else HLS).
+#[tauri::command]
+pub async fn yt_preview(state: State<'_, YtState>, video_id: String) -> Result<StreamChoice, String> {
+    let session = state.session();
+    youtube_core::youtube::player::preview_stream(&state.client, &state.stream_http, &state.solver, &video_id, session.as_ref())
+        .await
+        .map_err(err_string)
+}
+
+/// YouTube search. `filters` (optional): `{sort, uploadDate, type,
+/// duration}` — see `SearchFilters` for accepted values; omitted/null
+/// is the plain relevance search.
+#[tauri::command]
+pub async fn yt_search(state: State<'_, YtState>, query: String, continuation: Option<String>, filters: Option<SearchFilters>) -> Result<SearchPage, String> {
+    let session = state.session();
+    youtube_core::youtube::search::search_filtered(&state.client, &query, continuation.as_deref(), filters.as_ref(), session.as_ref()).await.map_err(err_string)
 }
 
 /// Search suggestions for the search box.
@@ -263,13 +371,58 @@ pub async fn yt_suggest(state: State<'_, YtState>, query: String) -> Result<Vec<
     youtube_core::youtube::search::suggestions(&state.client, &query).await.map_err(err_string)
 }
 
-/// The watch page: details, streams, subtitles, related, comments token, SponsorBlock.
+/// The watch page: details, streams, subtitles, related, comments
+/// (first page + token), SponsorBlock, audio tracks, storyboard,
+/// chapters and the most-replayed heatmap. `audioTrackId` picks a
+/// dubbed/descriptive track (default: original); `refresh: true`
+/// bypasses the stream cache (403 recovery).
 #[tauri::command]
-pub async fn yt_watch(state: State<'_, YtState>, video_id: String, max_height: Option<u32>, sponsorblock: Option<bool>) -> Result<WatchPage, String> {
+pub async fn yt_watch(state: State<'_, YtState>, video_id: String, max_height: Option<u32>, sponsorblock: Option<bool>, audio_track_id: Option<String>, refresh: Option<bool>) -> Result<WatchPage, String> {
     let session = state.session();
-    youtube_core::youtube::watch::watch(&state.client, &state.stream_http, &state.solver, &video_id, session.as_ref(), max_height.unwrap_or(0), sponsorblock.unwrap_or(true))
+    let options = youtube_core::youtube::watch::WatchOptions {
+        audio_track_id: audio_track_id.filter(|id| !id.is_empty()),
+        refresh_stream: refresh.unwrap_or(false),
+    };
+    youtube_core::youtube::watch::watch_with_options(&state.client, &state.stream_http, &state.solver, &video_id, session.as_ref(), max_height.unwrap_or(0), sponsorblock.unwrap_or(true), &options)
         .await
         .map_err(err_string)
+}
+
+/// Fresh streams for a video — the audio-track switch and the
+/// 403/expired-URL recovery (`refresh: true`) without reloading the
+/// whole watch page. Returns `{videoId, streams, audioTracks,
+/// storyboard, subtitles}`; each dash_pair stream carries
+/// `audioTrackId`/`audioLanguage`.
+#[tauri::command]
+pub async fn yt_stream(state: State<'_, YtState>, video_id: String, max_height: Option<u32>, audio_track_id: Option<String>, refresh: Option<bool>) -> Result<StreamResolution, String> {
+    let session = state.session();
+    let info = youtube_core::youtube::player::resolve_stream_with_audio(
+        &state.client,
+        &state.stream_http,
+        &state.solver,
+        &video_id,
+        session.as_ref(),
+        max_height.filter(|h| *h > 0).unwrap_or(youtube_core::youtube::player::DEFAULT_MAX_HEIGHT),
+        audio_track_id.as_deref().filter(|id| !id.is_empty()),
+        refresh.unwrap_or(false),
+    )
+    .await
+    .map_err(err_string)?;
+    Ok(StreamResolution {
+        video_id,
+        streams: info.streams,
+        audio_tracks: info.audio_tracks,
+        storyboard: info.storyboard,
+        subtitles: info.subtitles,
+    })
+}
+
+/// Drops cached stream URLs for one video (all qualities/tracks), so
+/// the next resolve asks YouTube again. The 403 recovery can also
+/// just pass `refresh: true` to `yt_stream`/`yt_watch`.
+#[tauri::command]
+pub fn yt_stream_invalidate(video_id: String) {
+    youtube_core::youtube::player::stream_cache().invalidate_video(&video_id);
 }
 
 /// A page of comments by continuation token.
@@ -284,6 +437,86 @@ pub async fn yt_comments(state: State<'_, YtState>, continuation: String) -> Res
 pub async fn yt_replies(state: State<'_, YtState>, continuation: String) -> Result<CommentsPage, String> {
     let session = state.session();
     youtube_core::youtube::comments::replies(&state.client, &continuation, session.as_ref()).await.map_err(err_string)
+}
+
+/// Posts a top-level comment; returns the created comment. Either
+/// `createCommentParams` (from the first comments page:
+/// `comments.createCommentParams` on the watch payload /
+/// `yt_comments`) or just `videoId` (params are fetched first).
+#[tauri::command]
+pub async fn yt_comment_post(state: State<'_, YtState>, create_comment_params: Option<String>, video_id: Option<String>, text: String) -> Result<Comment, String> {
+    let session = state.session();
+    match create_comment_params.filter(|p| !p.trim().is_empty()) {
+        Some(params) => youtube_core::youtube::comments::post_comment(&state.client, session.as_ref(), &params, &text).await.map_err(err_string),
+        None => {
+            let video_id = video_id.unwrap_or_default();
+            youtube_core::youtube::comments::post_comment_for_video(&state.client, session.as_ref(), &video_id, &text).await.map_err(err_string)
+        }
+    }
+}
+
+/// The signed-in account's playlists (playlist picker).
+#[tauri::command]
+pub async fn yt_playlists(state: State<'_, YtState>) -> Result<Vec<Playlist>, String> {
+    let session = state.session();
+    youtube_core::youtube::library::user_playlists(&state.client, session.as_ref()).await.map_err(err_string)
+}
+
+/// Creates a playlist (`privacy`: public|unlisted|private, default
+/// private), optionally seeded with `videoId`. Returns the playlist.
+#[tauri::command]
+pub async fn yt_playlist_create(state: State<'_, YtState>, title: String, privacy: Option<String>, video_id: Option<String>) -> Result<Playlist, String> {
+    let session = state.session();
+    youtube_core::youtube::library::create_playlist(&state.client, session.as_ref(), &title, privacy.as_deref().unwrap_or("private"), video_id.as_deref())
+        .await
+        .map_err(err_string)
+}
+
+/// Adds a video to a playlist (same as `yt_action` addToPlaylist).
+#[tauri::command]
+pub async fn yt_playlist_add(state: State<'_, YtState>, video_id: String, playlist_id: String) -> Result<(), String> {
+    let session = state.session();
+    let action = youtube_core::youtube::actions::Action::AddToPlaylist { video_id, playlist_id };
+    youtube_core::youtube::actions::act(&state.client, session.as_ref(), &action).await.map_err(err_string)
+}
+
+/// Removes a video from a playlist (`setVideoId` when the playlist
+/// page provided one).
+#[tauri::command]
+pub async fn yt_playlist_remove(state: State<'_, YtState>, video_id: String, playlist_id: String, set_video_id: Option<String>) -> Result<(), String> {
+    let session = state.session();
+    let action = youtube_core::youtube::actions::Action::RemoveFromPlaylist { video_id, playlist_id, set_video_id };
+    youtube_core::youtube::actions::act(&state.client, session.as_ref(), &action).await.map_err(err_string)
+}
+
+/// Deletes one of the account's playlists (not WL/LL).
+#[tauri::command]
+pub async fn yt_playlist_delete(state: State<'_, YtState>, playlist_id: String) -> Result<(), String> {
+    let session = state.session();
+    youtube_core::youtube::library::delete_playlist(&state.client, session.as_ref(), &playlist_id).await.map_err(err_string)
+}
+
+/// Subscribed channels as an export document `{exportedAt, channels:
+/// [{channelId, title, handle, url}]}` for the frontend to save.
+#[tauri::command]
+pub async fn yt_subscriptions_export(state: State<'_, YtState>) -> Result<SubscriptionsExport, String> {
+    let session = state.session();
+    youtube_core::youtube::subscriptions::export_subscriptions(&state.client, session.as_ref()).await.map_err(err_string)
+}
+
+/// Subscribes to every id in `channelIds`; returns `{subscribed,
+/// failedChannelIds}`.
+#[tauri::command]
+pub async fn yt_subscriptions_import(state: State<'_, YtState>, channel_ids: Vec<String>) -> Result<SubscriptionsImport, String> {
+    let session = state.session();
+    youtube_core::youtube::subscriptions::import_subscriptions(&state.client, session.as_ref(), &channel_ids).await.map_err(err_string)
+}
+
+/// DeArrow community title/thumbnail for a video (opt-in setting
+/// only; the frontend decides when to call this).
+#[tauri::command]
+pub async fn yt_dearrow(state: State<'_, YtState>, video_id: String) -> Result<DearrowBranding, String> {
+    youtube_core::youtube::dearrow::branding(&state.http, &video_id).await.map_err(err_string)
 }
 
 /// The subscriptions feed.
@@ -314,11 +547,47 @@ pub async fn yt_channel(state: State<'_, YtState>, channel_id: String, tab: Opti
     youtube_core::youtube::channel::channel(&state.client, &channel_id, tab.as_deref(), continuation.as_deref(), session.as_ref()).await.map_err(err_string)
 }
 
-/// An account action (like, subscribe, watch later, add to playlist...).
+/// An account action (like, subscribe, watch later, add to playlist,
+/// likeComment/unlikeComment, postComment, createPlaylist...).
+/// Returns the created comment / playlist for those two kinds,
+/// `null` for the rest.
 #[tauri::command]
-pub async fn yt_action(state: State<'_, YtState>, action: serde_json::Value) -> Result<(), String> {
+pub async fn yt_action(state: State<'_, YtState>, action: serde_json::Value) -> Result<serde_json::Value, String> {
     let session = state.session();
-    youtube_core::youtube::actions::act_json(&state.client, session.as_ref(), &action).await.map_err(err_string)
+    let kind = action.get("kind").and_then(serde_json::Value::as_str).unwrap_or_default();
+    let text_of = |keys: &[&str]| keys.iter().find_map(|k| action.get(k).and_then(serde_json::Value::as_str)).unwrap_or_default().to_owned();
+    match kind {
+        "postComment" => {
+            let text = text_of(&["text"]);
+            let params = text_of(&["createCommentParams", "params"]);
+            let comment = if params.trim().is_empty() {
+                youtube_core::youtube::comments::post_comment_for_video(&state.client, session.as_ref(), &text_of(&["videoId"]), &text).await
+            } else {
+                youtube_core::youtube::comments::post_comment(&state.client, session.as_ref(), &params, &text).await
+            }
+            .map_err(err_string)?;
+            serde_json::to_value(comment).map_err(|e| e.to_string())
+        }
+        "createPlaylist" => {
+            let title = text_of(&["title", "name"]);
+            let privacy = text_of(&["privacy"]);
+            let video_id = text_of(&["videoId"]);
+            let playlist = youtube_core::youtube::library::create_playlist(
+                &state.client,
+                session.as_ref(),
+                &title,
+                if privacy.is_empty() { "private" } else { &privacy },
+                Some(video_id.as_str()).filter(|v| !v.is_empty()),
+            )
+            .await
+            .map_err(err_string)?;
+            serde_json::to_value(playlist).map_err(|e| e.to_string())
+        }
+        _ => {
+            youtube_core::youtube::actions::act_json(&state.client, session.as_ref(), &action).await.map_err(err_string)?;
+            Ok(serde_json::Value::Null)
+        }
+    }
 }
 
 /// Registers a stream on the loopback media proxy and returns the proxy URLs.
