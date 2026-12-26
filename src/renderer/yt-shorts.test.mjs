@@ -590,9 +590,9 @@ test("audio gate: Shorts audio held until first presented frame, no restart seek
   assert.match(src, /Held silent at the video's timestamp/);
   // Gate opens from the presented-frame callback, aligning once.
   assert.match(src, /function openShortAudio\(slide\)/);
-  assert.match(src, /openShortAudio\(slide\);\n      const item = items\.find/);
+  assert.match(src, /openShortAudio\(slide\);\r?\n      const item = items\.find/);
   // Drift correction (the restart seek) only runs after the gate.
-  assert.match(src, /slide\.dataset\.frameGate === "open" &&\n          !video\.paused/);
+  assert.match(src, /slide\.dataset\.frameGate === "open" &&\r?\n          !video\.paused/);
 });
 
 test("audio gate: watch player holds audio until first presented frame", async () => {
