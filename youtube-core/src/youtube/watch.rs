@@ -828,7 +828,7 @@ mod tests {
         assert!(!page.streams.is_empty());
         assert!(page.comments.is_none(), "comments page is loaded by the panel, not watch");
         assert_eq!(page.comments_continuation.as_deref(), Some("TOKEN123"));
-        assert_eq!(player_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(player_calls.load(Ordering::SeqCst), 2, "VISIONOS + parallel WEB VP9 player calls");
         assert_eq!(next_calls.load(Ordering::SeqCst), 1, "exactly one /next: no chained comments call");
         assert!(started.elapsed() < std::time::Duration::from_secs(4));
     }
