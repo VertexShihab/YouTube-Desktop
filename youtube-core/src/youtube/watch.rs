@@ -768,6 +768,9 @@ mod tests {
         let player_body = json!({
             "playabilityStatus": {"status": "OK"},
             "videoDetails": {"videoId": "vidwatch1", "title": "T", "author": "C", "channelId": "UCx", "lengthSeconds": "100", "viewCount": "5"},
+            "captions": {"playerCaptionsTracklistRenderer": {"captionTracks": [
+                {"baseUrl": "https://www.youtube.com/api/timedtext?v=vidwatch1&lang=en&kind=asr", "languageCode": "en", "kind": "asr", "name": {"runs": [{"text": "English (auto-generated)"}]}}
+            ]}},
             "streamingData": {"adaptiveFormats": [
                 {"itag": 136, "mimeType": "video/mp4; codecs=\"avc1.4D401F\"", "url": "https://x/v720", "height": 720, "bitrate": 2000000, "qualityLabel": "720p"},
                 {"itag": 140, "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"", "url": "https://x/a140", "bitrate": 128000}
