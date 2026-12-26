@@ -45,12 +45,16 @@
   height: 100%;
   aspect-ratio: 9 / 16;
   max-width: calc(100% - 92px);
-  background: #000;
+  /* Never a black box: poster covers this, and before the poster
+     lands the stage is a soft dark gradient (both themes). */
+  background: linear-gradient(160deg, #26222c 0%, #17141d 55%, #201b28 100%);
   border-radius: 16px;
   overflow: hidden;
   flex: 0 1 auto;
   box-shadow: var(--shadow, 0 18px 50px rgba(0, 0, 0, 0.35));
 }
+/* Poster and video share one box and one crop transform; the
+   first presented frame crossfades over the poster in place. */
 .yt-short-poster,
 .yt-short-video {
   position: absolute;
@@ -59,14 +63,32 @@
   height: 100%;
   object-fit: cover;
   display: block;
+  transform: scale(var(--short-crop, 1));
+  transform-origin: 50% var(--short-crop-origin, 50%);
+  transition: opacity 0.25s ease, transform 0.35s ease;
 }
-.yt-short-video { background: transparent; z-index: 0; }
+.yt-short-video { background: transparent; z-index: 0; opacity: 0; }
 .yt-short-poster {
   z-index: 1;
   pointer-events: none;
-  transition: opacity 0.25s ease;
 }
+.yt-short-slide.has-frame .yt-short-video { opacity: 1; }
 .yt-short-slide.has-frame .yt-short-poster { opacity: 0; }
+/* Seedless skeleton / posterless slide: shimmer over the gradient,
+   same stage geometry as the loaded player. */
+.yt-short-slide.is-skeleton .yt-short-stage::after,
+.yt-short-slide.no-poster .yt-short-stage::after {
+  content: "";
+  position: absolute; inset: 0;
+  background: linear-gradient(100deg, transparent 30%, rgb(255 255 255 / 0.07) 50%, transparent 70%);
+  animation: yt-short-stage-shimmer 1.4s ease-in-out infinite;
+  pointer-events: none;
+}
+@keyframes yt-short-stage-shimmer {
+  from { transform: translateX(-60%); }
+  to { transform: translateX(60%); }
+}
+body.reduce-motion .yt-short-slide .yt-short-stage::after { animation: none; }
 .yt-short-audio { display: none; }
 
 .yt-short-spinner {
@@ -84,16 +106,18 @@
   pointer-events: none;
   transition: opacity 0.15s ease;
 }
-.yt-short-slide.active.loading .yt-short-spinner,
-.yt-shorts-loading .yt-short-spinner {
+/* Delayed: a cached/prefetched open reaches first frame before
+   the spinner ever shows; only a real wait earns one. */
+.yt-short-slide.active.loading .yt-short-spinner {
   opacity: 1;
+  transition-delay: 0.35s;
   animation: yt-short-spin 0.8s linear infinite;
 }
 @keyframes yt-short-spin { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) {
-  .yt-short-slide.active.loading .yt-short-spinner,
-  .yt-shorts-loading .yt-short-spinner { animation-duration: 2.4s; }
-  .yt-short-poster { transition: none; }
+  .yt-short-slide.active.loading .yt-short-spinner { animation-duration: 2.4s; }
+  .yt-short-poster, .yt-short-video { transition: none; }
+  .yt-short-slide .yt-short-stage::after { animation: none; }
 }
 
 .yt-short-mute {
@@ -155,6 +179,10 @@
   font-family: inherit;
 }
 
+/* Fixed geometry: chip slot, channel row and a two-line title
+   slot are always reserved, so skeleton, seed (title only) and
+   fully-loaded metadata all paint the identical bottom box —
+   nothing moves when detail lands. */
 .yt-short-bottom {
   position: absolute;
   left: 0;
@@ -174,6 +202,8 @@
   align-items: center;
   gap: 7px;
   max-width: 100%;
+  height: 32px;
+  flex: 0 0 32px;
   border: 0;
   border-radius: var(--pill, 999px);
   background: rgba(0, 0, 0, 0.55);
@@ -183,6 +213,8 @@
   font-family: inherit;
   cursor: pointer;
 }
+/* No chip yet (skeleton/seed): keep the slot, hide the pill. */
+.yt-short-chip.chip-empty { visibility: hidden; pointer-events: none; }
 .yt-short-chip span {
   white-space: nowrap;
   overflow: hidden;
@@ -194,6 +226,8 @@
   align-items: center;
   gap: 10px;
   max-width: 100%;
+  height: 34px;
+  flex: 0 0 34px;
 }
 .yt-short-channel-link {
   display: inline-flex;
@@ -217,6 +251,8 @@
 .yt-short-handle {
   font-weight: 650;
   font-size: 14.5px;
+  line-height: 20px;
+  height: 20px;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -228,6 +264,7 @@
   color: #0f0f0f;
   font-weight: 650;
   font-size: 13.5px;
+  height: 34px;
   padding: 8px 16px;
   cursor: pointer;
   font-family: inherit;
@@ -242,12 +279,29 @@
   color: #fff;
   font-size: 14.5px;
   line-height: 1.35;
+  /* Two lines reserved whether the title is empty, one line or
+     two: the channel row above never shifts. */
+  height: calc(14.5px * 1.35 * 2);
+  flex: 0 0 calc(14.5px * 1.35 * 2);
+  width: 100%;
   display: -webkit-box;
   -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
   overflow: hidden;
   text-shadow: 0 1px 6px rgba(0, 0, 0, 0.6);
 }
+/* Skeleton placeholder bars inside the reserved slots. */
+.yt-short-slide.is-skeleton .yt-short-handle,
+.yt-short-slide.is-skeleton .yt-short-title {
+  background: rgb(255 255 255 / 0.16);
+  border-radius: 6px;
+  color: transparent;
+  text-shadow: none;
+}
+.yt-short-slide.is-skeleton .yt-short-handle { width: 118px; }
+.yt-short-slide.is-skeleton .yt-short-title { width: 72%; }
+.yt-short-slide.is-skeleton .yt-short-subscribe { opacity: 0.45; }
+.yt-short-slide.is-skeleton .yt-short-rail-btn { opacity: 0.55; }
 .yt-short-progress {
   position: absolute;
   left: 0;
@@ -313,7 +367,10 @@
   font-size: 12.5px;
   font-weight: 600;
   color: var(--text);
-  min-height: 15px;
+  /* Fixed slot: empty skeleton counts and loaded counts occupy
+     the same rail height. */
+  height: 18px;
+  line-height: 18px;
 }
 
 /* Up / down, youtube.com style, clear of the rail */
@@ -352,8 +409,6 @@
   font-size: 13.5px;
   padding: 26px 0 34px;
 }
-.yt-shorts-loading { align-items: center; justify-content: center; padding: 14px; }
-.yt-shorts-loading .yt-short-stage { max-height: 100%; }
 
 /* Comments panel */
 .yt-shorts-comments {
@@ -640,24 +695,3 @@
   background: hsl(var(--disc-hue, 350) 62% 46%);
   color: #fff;
 }
-
-/* Baked letterbox crop (yt-shorts band detection) + seedless
-   loading stage shimmer instead of a black box. */
-.yt-short-poster,
-.yt-short-video {
-  transform: scale(var(--short-crop, 1));
-}
-.yt-shorts-loading .yt-short-stage {
-  background: linear-gradient(160deg, #26222c 0%, #17141d 55%, #201b28 100%);
-}
-.yt-shorts-loading .yt-short-stage::after {
-  content: "";
-  position: absolute; inset: 0;
-  background: linear-gradient(100deg, transparent 30%, rgb(255 255 255 / 0.07) 50%, transparent 70%);
-  animation: yt-short-stage-shimmer 1.4s ease-in-out infinite;
-}
-@keyframes yt-short-stage-shimmer {
-  from { transform: translateX(-60%); }
-  to { transform: translateX(60%); }
-}
-body.reduce-motion .yt-shorts-loading .yt-short-stage::after { animation: none; }

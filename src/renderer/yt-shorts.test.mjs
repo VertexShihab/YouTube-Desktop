@@ -196,3 +196,54 @@ test("fix3 band crop: low-detail top/bottom bands scale, normal frame 1", () => 
   assert.equal(shorts.cropScaleFromRowVariance(Array(64).fill(900)), 1);
   assert.equal(shorts.cropScaleFromRowVariance([]), 1);
 });
+
+test("fix4 cropFromRows: saturated blurred bands crop with origin, sky does not", () => {
+  const band = { variance: 12, gradient: 0.5, r: 190, g: 24, b: 30 }; // blurred red
+  const content = { variance: 2400, gradient: 8, r: 90, g: 150, b: 190 };
+  const rows = [...Array(18).fill(band), ...Array(60).fill(content), ...Array(18).fill(band)];
+  const crop = shorts.cropFromRows(rows);
+  assert.ok(crop.scale > 1.55 && crop.scale < 1.7, `scale ${crop.scale}`);
+  assert.ok(Math.abs(crop.originY - 50) < 3, `origin ${crop.originY}`);
+  // Asymmetric: top band only -> scale about the bottom edge
+  // (origin 100%) so the kept region maps onto the stage.
+  const asym = shorts.cropFromRows([...Array(20).fill(band), ...Array(76).fill(content)]);
+  assert.ok(asym.scale > 1.2 && asym.originY > 90, `asym ${JSON.stringify(asym)}`);
+  const asymBottom = shorts.cropFromRows([...Array(76).fill(content), ...Array(20).fill(band)]);
+  assert.ok(asymBottom.scale > 1.2 && asymBottom.originY < 10, `asymBottom ${JSON.stringify(asymBottom)}`);
+  // Smooth unsaturated sky at the edges is content, not a band.
+  const sky = { variance: 30, gradient: 0.8, r: 150, g: 175, b: 205 };
+  const skyRows = [...Array(18).fill(sky), ...Array(60).fill(content), ...Array(18).fill(sky)];
+  assert.equal(shorts.cropFromRows(skyRows).scale, 1);
+  // Black bars crop too.
+  const black = { variance: 2, gradient: 0.2, r: 4, g: 4, b: 5 };
+  const blackCrop = shorts.cropFromRows([...Array(16).fill(black), ...Array(64).fill(content), ...Array(16).fill(black)]);
+  assert.ok(blackCrop.scale > 1.45, `black scale ${blackCrop.scale}`);
+  // Normal detailed frame: no crop.
+  assert.equal(shorts.cropFromRows(Array(96).fill(content)).scale, 1);
+});
+
+test("fix4 isProxyMediaUrl only matches loopback proxy paths", () => {
+  assert.equal(shorts.isProxyMediaUrl("http://127.0.0.1:53112/media?u=https%3A%2F%2Fx"), true);
+  assert.equal(shorts.isProxyMediaUrl("http://127.0.0.1:53112/hls?u=x"), true);
+  assert.equal(shorts.isProxyMediaUrl("https://rr1---sn.googlevideo.com/videoplayback?x=1"), false);
+  assert.equal(shorts.isProxyMediaUrl("http://127.0.0.1:8945/baked.mp4"), false);
+  assert.equal(shorts.isProxyMediaUrl(""), false);
+  assert.equal(shorts.isProxyMediaUrl("not a url"), false);
+});
+
+test("fix4 skeleton slide is full player geometry, crop rides first paint", () => {
+  const skel = shorts.renderShortSlide({});
+  assert.ok(skel.includes("is-skeleton"));
+  assert.ok(skel.includes("no-poster"));
+  assert.ok(skel.includes("yt-short-rail"));
+  assert.ok(skel.includes("yt-short-bottom"));
+  assert.ok(skel.includes("yt-short-chip"));
+  assert.ok(skel.includes("chip-empty")); // chip slot reserved, pill hidden
+  const cropped = shorts.renderShortSlide({ id: "abc123XYZ_-", title: "T", cropScale: 1.61, cropOriginY: 51.4 }, { active: true });
+  assert.ok(cropped.includes("--short-crop:1.6100"));
+  assert.ok(cropped.includes("--short-crop-origin:51.4%"));
+  assert.ok(cropped.includes('decoding="sync"')); // active poster
+  const player = shorts.renderShortsPlayer([{ id: "a" }, { id: "b" }, { id: "c" }], { startIndex: 1 });
+  assert.ok(player.includes('data-short-id="b"'));
+  assert.equal((player.match(/yt-short-slide loading active/g) || []).length, 1);
+});

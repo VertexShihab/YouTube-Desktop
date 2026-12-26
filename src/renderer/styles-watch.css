@@ -854,3 +854,12 @@ body.reduce-motion .yt-upnext-sk-thumb { animation: none; }
   from { background-position: 120% 0; }
   to { background-position: -20% 0; }
 }
+
+/* Fix4 single-stage watch load: overlay crossfades out over the
+   first presented frame; chrome underneath appears in the same
+   step. Loading header reserves the action-pill row height so the
+   full header does not push description/comments down. */
+.yt-watch-load { transition: opacity 240ms var(--ease); }
+.yt-watch-load-out { opacity: 0; pointer-events: none; }
+body.reduce-motion .yt-watch-load { transition: none; }
+.yt-watch-loading .yt-watch-channel-row { min-height: 40px; }

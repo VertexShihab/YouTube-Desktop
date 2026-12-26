@@ -65,33 +65,33 @@ jobs:
         with:
           name: YouTube ${{ github.ref_name }}
           body: |
-            ## What's new in 1.3.2
-            - Home scrolling no longer stalls on a half-empty
-              screen: normal rows are released without waiting
-              for Shorts, the next page loads earlier, and a
-              skeleton row shows while it arrives.
-            - The same videos no longer repeat across home
-              pages, restores and sections, and the scroll
-              position no longer jumps when a page loads.
-            - The Shorts player shows its poster right away
-              instead of a black screen, preloads the next
-              Shorts, and crops baked-in letterbox bars.
-            - Expanding the mini player keeps your exact
-              position instead of restarting at 0:00.
-            - Watch loading is a single stage, Up next shows
-              a proper skeleton, and empty Chapters no longer
-              leaves a bare heading.
-            - Description junk is cleaned, the featured video
-              no longer duplicates into Continue watching, and
-              live videos show LIVE without a duration.
+            ## What's new in 1.3.3
+            - No more flicker: the app opens on a splash in its
+              final layout instead of a black screen, and home
+              paints once without items swapping after refresh.
+            - Watch playback keeps the poster on screen until the
+              first frame, so there is no black flash before the
+              video starts.
+            - Home scrolling is smooth, cards match YouTube web
+              density, and the feed never ends: when YouTube's
+              continuation runs out, a fresh feed continues it
+              without repeating the same videos.
+            - Shorts open fast with the poster showing right away,
+              the player no longer moves when the video loads,
+              reopening Shorts is instant from cache, and baked-in
+              letterbox bars are cropped away.
+            - A Shorts row now appears in the home rhythm even
+              when the home feed itself carries no Shorts.
+            - Fresh clicks start at 0:00; only Continue watching
+              and History resume where you left off.
 
             ## Honest notes
             - Sign-in uses YouTube's unofficial web API. It may
               break when YouTube changes it, and Google may ask
               you to sign in again.
-            - Real-feed repeat/stall behaviour, Shorts poster
-              and bar cropping, and mini-player position still
-              need testing on a real PC and network.
+            - Flicker, Shorts speed and the never-ending home feed
+              were measured in a local harness; they still need
+              testing on a real PC, account and network.
             - The installers are unsigned, so Windows SmartScreen
               may warn on first run. Choose "More info" then
               "Run anyway" if you trust this build.

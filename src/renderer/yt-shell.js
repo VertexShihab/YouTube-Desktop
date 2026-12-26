@@ -557,13 +557,18 @@ export function matchSettings(entries, query) {
 
 /* ------------------------- page enter / images ---------------------- */
 
-/** Page-enter stagger + image fade for freshly painted content. */
+/** Page-enter stagger + image fade for freshly painted content.
+ *  The enter animation runs ONCE per page element: paintPage is
+ *  called again for in-place updates (Continue Watching landing,
+ *  a feed append, a refresh merge) and restarting the 320ms
+ *  translateY(18px) there made the whole page jump/flicker on
+ *  every one of those (fix4 harness: 4 restarts on first load). */
 export function paintPage(root) {
   if (!root || typeof document === "undefined") return;
   const page = root.firstElementChild;
-  if (page && !document.body.classList.contains("reduce-motion")) {
-    page.classList.remove("page-enter");
-    void page.offsetWidth;
+  if (page && !page.dataset.pageEntered &&
+      !document.body.classList.contains("reduce-motion")) {
+    page.dataset.pageEntered = "1";
     page.classList.add("page-enter");
   }
   root.querySelectorAll("img:not(.img-fade)").forEach((img) => {
@@ -578,6 +583,50 @@ export function paintPage(root) {
       }, { once: true });
     }
   });
+}
+
+/* --------------------------- stream prewarm ------------------------ */
+
+/** The stream playback would start on: highest dash_pair at or
+ *  under 720p (the fast-first-frame start), else the lowest
+ *  rendition above it, else any progressive. Pure. */
+export function pickStartStream(streams) {
+  const list = (Array.isArray(streams) ? streams : []).filter((s) => s && s.url);
+  const pairs = list.filter((s) => s.kind === "dash_pair");
+  const pool = pairs.length ? pairs : list.filter((s) => s.kind !== "hls");
+  if (!pool.length) return list[0] || null;
+  const under = pool.filter((s) => (s.height || 0) <= 720);
+  if (under.length) return under.reduce((a, b) => ((b.height || 0) > (a.height || 0) ? b : a));
+  return pool.reduce((a, b) => ((b.height || 0) < (a.height || 0) ? b : a));
+}
+
+const prewarmed = new Set();
+/** Warm the loopback proxy + upstream connection for a video's
+ *  start stream before the click/attach needs it: register the
+ *  stream, then pull a bounded first slice through the proxy and
+ *  abort. Once per stream URL; every failure is silent (the real
+ *  attach retries the same path). Returns true when it ran. */
+export async function prewarmStream(api, streams, fetchFn) {
+  const stream = pickStartStream(streams);
+  if (!stream || !api?.streamProxy || prewarmed.has(stream.url)) return false;
+  prewarmed.add(stream.url);
+  if (prewarmed.size > 40) prewarmed.clear();
+  try {
+    const pr = await api.streamProxy(stream);
+    const url = pr?.videoUrl || pr?.hlsUrl || "";
+    const doFetch = fetchFn || (typeof fetch !== "undefined" ? fetch : null);
+    if (!url || !doFetch) return true;
+    const ctl = typeof AbortController !== "undefined" ? new AbortController() : null;
+    const res = await doFetch(url, {
+      headers: { Range: "bytes=0-262143" },
+      signal: ctl?.signal,
+    });
+    try { await res?.body?.cancel?.(); } catch { /* ignore */ }
+    ctl?.abort();
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /* ------------------------------ updater --------------------------- */

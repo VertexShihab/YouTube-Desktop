@@ -7,6 +7,7 @@
       content="default-src 'self' tauri: asset:; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: asset: http://asset.localhost https://*.ytimg.com https://img.youtube.com https://*.ggpht.com https://*.googleusercontent.com https://dearrow-thumb.ajay.app; media-src 'self' blob: asset: http://asset.localhost http://127.0.0.1:* https://*.googlevideo.com; connect-src 'self' ipc: http://ipc.localhost asset: http://asset.localhost http://127.0.0.1:* blob: https://www.youtube.com https://*.googlevideo.com https://github.com https://api.github.com https://release-assets.githubusercontent.com https://sponsor.ajay.app; font-src 'self' data:; worker-src 'self' blob:; frame-src 'none'; object-src 'none'; base-uri 'self'; form-action 'self'"
     />
     <title>YouTube</title>
+    <script src="boot.js"></script>
     <link rel="icon" type="image/png" href="logo-dark.png" />
     <link rel="preload" href="assets/fonts/inter-Regular.woff2" as="font" type="font/woff2" crossorigin />
     <link rel="preload" href="assets/fonts/dm-sans.woff2" as="font" type="font/woff2" crossorigin />
@@ -92,7 +93,7 @@
           <span id="net" class="net" hidden>Offline</span>
           <button id="theme-btn" class="icon-btn" type="button" title="Switch theme" aria-label="Switch theme"></button>
           <div class="top-right-cluster" role="group" aria-label="Account and window controls">
-            <button id="account" class="account" title="Account"></button>
+            <button id="account" class="account" title="Account"><span class="ac-mini guest" aria-hidden="true"></span></button>
             <span class="cluster-sep" aria-hidden="true"></span>
             <div class="win-controls" role="group" aria-label="Window controls">
               <button id="win-min" class="win-btn" type="button" title="Minimise" aria-label="Minimise"></button>
@@ -106,7 +107,32 @@
           <span>You're offline. Saved videos and downloads still work.</span>
           <a class="btn small" href="#/downloads">Downloads</a>
         </div>
-        <main id="view"><div class="loader">Loading…</div></main>
+        <main id="view">
+          <!-- Boot splash: home-shaped skeleton at the final geometry
+               (hero / chips / Continue / feed rows), painted by HTML+CSS
+               before any module loads; mountHome replaces it in place.
+               Non-home routes keep the plain loader (boot.js stamps
+               data-boot-route on <html> pre-paint). -->
+          <div class="yt-boot-splash" aria-hidden="true">
+            <div class="hero sk"><div class="hero-info"><div class="sk-line wide"></div><div class="sk-line"></div><div class="sk-line short"></div></div></div>
+            <div class="yt-chips-wrap"><div class="yt-chips"><span class="sk-chip"></span><span class="sk-chip"></span><span class="sk-chip"></span><span class="sk-chip"></span><span class="sk-chip"></span><span class="sk-chip"></span></div></div>
+            <section class="section yt-shelf"><div class="yt-shelf-head"><div class="sk-line title"></div></div>
+              <div class="yt-feed-grid">
+                <div class="yt-card sk"><div class="sk-thumb yt-sk-card-thumb"></div><div class="sk-line"></div><div class="sk-line short"></div></div>
+                <div class="yt-card sk"><div class="sk-thumb yt-sk-card-thumb"></div><div class="sk-line"></div><div class="sk-line short"></div></div>
+                <div class="yt-card sk"><div class="sk-thumb yt-sk-card-thumb"></div><div class="sk-line"></div><div class="sk-line short"></div></div>
+                <div class="yt-card sk"><div class="sk-thumb yt-sk-card-thumb"></div><div class="sk-line"></div><div class="sk-line short"></div></div>
+              </div></section>
+            <section class="section yt-shelf">
+              <div class="yt-feed-grid">
+                <div class="yt-card sk"><div class="sk-thumb yt-sk-card-thumb"></div><div class="sk-line"></div><div class="sk-line short"></div></div>
+                <div class="yt-card sk"><div class="sk-thumb yt-sk-card-thumb"></div><div class="sk-line"></div><div class="sk-line short"></div></div>
+                <div class="yt-card sk"><div class="sk-thumb yt-sk-card-thumb"></div><div class="sk-line"></div><div class="sk-line short"></div></div>
+                <div class="yt-card sk"><div class="sk-thumb yt-sk-card-thumb"></div><div class="sk-line"></div><div class="sk-line short"></div></div>
+              </div></section>
+          </div>
+          <div class="loader">Loading…</div>
+        </main>
       </div>
     </div>
 

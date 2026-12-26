@@ -402,3 +402,25 @@ test("fix3 related live: LIVE only; chapters empty renders nothing", () => {
   assert.equal(watch.renderChapterList([]), "");
   assert.equal(watch.renderChapterList(null), "");
 });
+
+test("fix4 watch overlay: fades only on first frame, timeout as backstop", async () => {
+  const classes = new Set();
+  let removed = false;
+  const overlay = {
+    classList: { add: (c) => classes.add(c) },
+    remove: () => { removed = true; },
+  };
+  const listeners = {};
+  const video = {
+    readyState: 0, paused: true,
+    addEventListener: (ev, fn) => { listeners[ev] = fn; },
+    removeEventListener: (ev) => { delete listeners[ev]; },
+  };
+  watch.fadeWatchOverlayOnFirstFrame(overlay, video, { timeoutMs: 60000 });
+  assert.equal(classes.has("yt-watch-load-out"), false, "poster holds before first frame");
+  video.readyState = 3; video.paused = false;
+  listeners.playing();
+  assert.equal(classes.has("yt-watch-load-out"), true, "crossfade on playing");
+  await new Promise((r) => setTimeout(r, 320));
+  assert.equal(removed, true);
+});

@@ -488,7 +488,7 @@ body.reduce-motion .yt-card:hover { transform: none; }
   .yt-shorts-grid { grid-template-columns: repeat(6, minmax(0, 1fr)); }
   .yt-shorts-shelf .yt-short-card:nth-child(n+7) { display: none; }
 }
-@container (max-width: 1280px) {
+@container (max-width: 1100px) {
   .yt-feed-grid, .yt-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .yt-continue .yt-card:nth-child(n+4) { display: none; }
 }
@@ -665,9 +665,9 @@ body.reduce-motion .yt-preview-video { transition: none; }
    spacers hold the exact height of dematerialised cards. */
 .yt-card, .yt-short-card {
   content-visibility: auto;
-  contain-intrinsic-size: auto 320px;
+  contain-intrinsic-size: auto 282px;
 }
-.yt-short-card { contain-intrinsic-size: auto 470px; }
+.yt-short-card { contain-intrinsic-size: auto 448px; }
 
 /* Card thumbs must never stay invisible: paintPage's img-fade leaves
    opacity 0 until load, and restored model HTML can carry img-fade
@@ -681,7 +681,8 @@ body.reduce-motion .yt-preview-video { transition: none; }
 .yt-short-thumb img.img-fade,
 .yt-chan-ava.img-fade {
   opacity: 1;
-  animation: yt-thumb-in 320ms var(--ease) both;
+  animation: none;
+  transition: none;
 }
 body.reduce-motion .yt-card-thumb img.img-fade,
 body.reduce-motion .yt-short-thumb img.img-fade,
@@ -978,4 +979,51 @@ body.reduce-motion .yt-profile-stat:hover { transform: none; }
 @keyframes yt-sk-shimmer-bg {
   from { background-position: 120% 0; }
   to { background-position: -20% 0; }
+}
+
+/* ---------- fix4: first-load single paint, density, hero guard ---------- */
+/* Window/page base colour before any module paints (boot.js stamps
+   data-theme pre-paint; this keeps the first frame on-theme). */
+html { background: #0c0a0e; }
+html[data-theme="light"] { background: #f6f4f8; }
+/* Boot splash (index.html): home-shaped skeleton at final geometry.
+   Only the home route shows it; other routes keep the loader. */
+.yt-boot-splash { display: none; }
+html[data-boot-route="home"] .yt-boot-splash { display: block; }
+html[data-boot-route="home"] #view > .loader { display: none; }
+.yt-boot-splash .yt-sk-card-thumb {
+  width: 100%; height: auto; aspect-ratio: 16 / 9; border-radius: 12px;
+  background: var(--card);
+}
+.yt-boot-splash .sk-chip { flex: 0 0 auto; }
+/* Density cap: past 1640px of content the cards stop growing
+   (1920 collapsed was 4x433px; capped it is 4x383px, youtube.com
+   density) and the column centres, hero/chips/Continue included. */
+.yt-home { max-width: 1640px; margin-inline: auto; }
+/* Card text reserves its full height: a 1-line title or a wrapped
+   channel name must not change the row height when Continue
+   Watching / a refresh swaps items in. */
+.yt-card-title { min-height: calc(1.35em * 2); }
+.yt-card-channel, .yt-card-meta {
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  line-height: 1.35; min-height: 1.35em;
+}
+/* Hero: the info block can never reach the chips row below or the
+   paging controls at the right, at any width/height. Short windows
+   step the title down instead of clipping its top. */
+.hero-info { max-width: min(720px, calc(100% - 190px)); }
+@media (max-height: 760px) {
+  .hero-info h1 { font-size: 31px; -webkit-line-clamp: 2; line-clamp: 2; }
+  .hero-info { padding-bottom: 24px; }
+  .hero-ctrl { bottom: 24px; }
+}
+@media (max-width: 1100px) {
+  .hero-info { max-width: calc(100% - 150px); }
+  .hero-info h1 { font-size: 31px; }
+}
+/* Card text block reserves title(2) + channel + meta even when a
+   local Continue card has no meta line to render. */
+.yt-card-text { min-height: 79px; }
+@container (min-width: 1101px) and (max-width: 1400px) {
+  .yt-card { contain-intrinsic-size: auto 252px; }
 }

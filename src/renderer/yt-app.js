@@ -145,6 +145,31 @@ function toggleIncognito() {
   route({ freshScroll: true });
 }
 
+/* Account disk copy: the notch paints the last known photo/name in
+   the first frame instead of guest -> photo swapping after the
+   status round trip. Refreshed/cleared by refreshStatus below. */
+const ACCOUNT_DISK_KEY = "youtube.account-disk.v1";
+function paintAccountFromDisk() {
+  try {
+    const data = JSON.parse(localStorage.getItem(ACCOUNT_DISK_KEY) || "null");
+    if (data?.photo || data?.name) {
+      state.signedIn = true;
+      state.account = data;
+      paintAccount();
+    }
+  } catch { /* best-effort */ }
+}
+function writeAccountDisk() {
+  try {
+    if (state.signedIn && state.account) {
+      const { name, handle, photo } = state.account;
+      localStorage.setItem(ACCOUNT_DISK_KEY, JSON.stringify({ name, handle, photo }));
+    } else {
+      localStorage.removeItem(ACCOUNT_DISK_KEY);
+    }
+  } catch { /* best-effort */ }
+}
+
 async function refreshAccount() {
   if (!state.signedIn || !api.account) {
     state.account = null;
@@ -173,8 +198,10 @@ async function refreshStatus() {
     state.signedIn = false;
     state.account = null;
     paintAccount();
+    writeAccountDisk();
     return { signedIn: false };
   }
+  writeAccountDisk();
 }
 
 async function doSignIn() {
@@ -943,6 +970,7 @@ paintIncognito();
 // Rust-side state; the stored preference is the source of truth).
 if (getPref(PREF_KEYS.autostart)) window.desktop?.setAutostart?.(true).catch(() => {});
 if (getPref(PREF_KEYS.closeToTray)) window.desktop?.setCloseToTray?.(true).catch(() => {});
+paintAccountFromDisk();
 wireShell();
 /* Any Short card (home shelf, channel Shorts tab, search) opens the
    Shorts snap player seeded with that Short, not the watch page.
@@ -956,6 +984,12 @@ document.addEventListener("click", (e) => {
   location.hash = `#/shorts/${encodeURIComponent(id)}`;
 });
 wireDownloadEvents();
+/* Earliest watch intent: pointerdown on any watch link parses the
+   watch module before the click navigates (idle warm may not have
+   run yet on a fast first click). */
+document.addEventListener("pointerdown", (e) => {
+  if (e.target.closest?.('a[href^="#/watch/"]')) loadWatch().catch(() => {});
+}, { passive: true });
 wireScrollBlur();
 refreshStatus();
 markStartup("shell-wired");

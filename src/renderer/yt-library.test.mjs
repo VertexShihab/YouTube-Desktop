@@ -321,3 +321,12 @@ test("renderShortsPage uses portrait short cards with views", () => {
   assert.ok(html.includes("yt-short-title"));
   assert.ok(html.includes("476K views"));
 });
+
+test("history cards resume from saved progress, fresh cards do not", () => {
+  assert.equal(library.historyResumeHref({ id: "h1", durationSecs: 600, resumeProgress: 0.25 }), "#/watch/h1?t=150");
+  assert.equal(library.historyResumeHref({ id: "h1", durationSecs: 600, resumeProgress: 0.99 }), "#/watch/h1");
+  assert.equal(library.historyResumeHref({ id: "h1", durationSecs: 600 }, 42), "#/watch/h1?t=42");
+  assert.equal(library.historyResumeHref({ id: "h1" }), "#/watch/h1");
+  const html = library.renderHistoryGroups([{ title: "Today", videos: [{ id: "h9", title: "Half", durationSecs: 200, resumeProgress: 0.5, thumbnails: [] }] }]);
+  assert.ok(html.includes('href="#/watch/h9?t=100"'));
+});

@@ -22,7 +22,7 @@ import { escapeHtml, formatDuration, formatViews, bestThumbnail, state, youtubeQ
 import { icon } from "./icons.js";
 import { qualityOptions, normalizeChapters, chapterAt } from "./yt-player.js";
 import { mountComments } from "./yt-comments.js";
-import { savePosition, toast as shellToast, initialDisc } from "./yt-shell.js";
+import { savePosition, toast as shellToast, initialDisc, prewarmStream } from "./yt-shell.js";
 import { openSession, closeSession, enterMini, hasSession, currentVideoId, bindMediaSession, playerVideo, queueStep } from "./yt-chrome.js";
 import { openDownloadModal } from "./yt-downloads.js";
 import {
@@ -103,7 +103,15 @@ export function linkifyDescription(text) {
       const trail = hit.slice(url.length);
       const watch = url.match(/(?:youtube\.com\/watch\?v=|youtu\.be\/)([\w-]{6,})/);
       const channel = url.match(/youtube\.com\/channel\/([\w-]+)/);
-      if (watch) out += `<a class="yt-desc-link" href="#/watch/${escapeHtml(watch[1])}">${escapeHtml(url)}</a>`;
+      if (watch) {
+        const tParam = (url.match(/[?&]t=([0-9hms]+)/) || [])[1] || "";
+        const tSecs = /^\d+$/.test(tParam)
+          ? Number(tParam)
+          : (Number((tParam.match(/(\d+)h/) || [])[1]) || 0) * 3600 +
+            (Number((tParam.match(/(\d+)m/) || [])[1]) || 0) * 60 +
+            (Number((tParam.match(/(\d+)s/) || [])[1]) || 0);
+        out += `<a class="yt-desc-link" href="#/watch/${escapeHtml(watch[1])}${tSecs > 0 ? `?t=${tSecs}` : ""}">${escapeHtml(url)}</a>`;
+      }
       else if (channel) out += `<a class="yt-desc-link" href="#/channel/${escapeHtml(channel[1])}">${escapeHtml(url)}</a>`;
       else out += `<a class="yt-desc-link" href="${escapeHtml(url)}" target="_blank" rel="noreferrer">${escapeHtml(url)}</a>`;
       out += escapeHtml(trail);
@@ -589,6 +597,59 @@ function wireShellAutoplay(root) {
   });
 }
 
+/**
+ * Single loading stage, end to end: the shell's poster + spinner
+ * overlay stays over the slot through the full-page paint and the
+ * player attach (chrome loads underneath it, invisible), and only
+ * crossfades out when the first video frame is actually presented
+ * (requestVideoFrameCallback, else canplay/playing). The old flow
+ * removed it when attachPlayer resolved — src set, no frame yet —
+ * which painted poster -> black + chrome spinner -> video
+ * (fix4 harness: 1.4s of black samples on a slow stream).
+ * A bounded timeout fades it anyway (autoplay blocked / paused
+ * start), so the poster can never trap the player.
+ */
+export function fadeWatchOverlayOnFirstFrame(overlay, video, { timeoutMs = 8000 } = {}) {
+  if (!overlay) return () => {};
+  let done = false;
+  const timers = [];
+  const fade = () => {
+    if (done) return;
+    done = true;
+    cleanup();
+    overlay.classList.add("yt-watch-load-out");
+    timers.push(setTimeout(() => overlay.remove(), 280));
+  };
+  const onReady = () => {
+    if (video && typeof video.requestVideoFrameCallback === "function" &&
+        video.readyState >= 2 && !video.paused) {
+      video.requestVideoFrameCallback(() => fade());
+      timers.push(setTimeout(fade, 600)); // rVFC may not fire paused
+    } else {
+      fade();
+    }
+  };
+  const cleanup = () => {
+    for (const t of timers) clearTimeout(t);
+    if (video?.removeEventListener) {
+      for (const ev of ["playing", "canplay", "loadeddata"]) {
+        video.removeEventListener(ev, onReady);
+      }
+    }
+  };
+  if (video && video.readyState >= 3 && !video.paused) {
+    onReady();
+  } else if (video?.addEventListener) {
+    for (const ev of ["playing", "canplay", "loadeddata"]) {
+      video.addEventListener(ev, onReady);
+    }
+    timers.push(setTimeout(fade, timeoutMs));
+  } else {
+    timers.push(setTimeout(fade, 0));
+  }
+  return () => { done = true; cleanup(); };
+}
+
 // Monotonic mount generation: a slow mount that finishes after a
 // newer navigation must not paint over it or close its session.
 let watchMountGeneration = 0;
@@ -718,8 +779,15 @@ export async function mountWatch(root, videoId, deps = {}) {
   }
   const chapters = normalizeChapters(
     watch.chapters || details.chapters, details.durationSecs || 0);
+  // Warm proxy + upstream for the start stream while the page
+  // paints and the chrome attaches (no-op if hover prefetch did).
+  prewarmStream(api, watch.streams);
 
   let autoplay = autoplayPref();
+  // The shell overlay node itself carries over: same poster img,
+  // same spinner, no repaint. It is re-inserted into the new slot
+  // below and fades only on the first presented frame.
+  const shellOverlay = root.querySelector("#yt-watch-loading");
   root.innerHTML =
     `<div class="wp yt-watch">` +
     `<div class="wp-main">` +
@@ -729,10 +797,9 @@ export async function mountWatch(root, videoId, deps = {}) {
     `<div class="wp-mini-copy"><strong>${escapeHtml(details.title || "")}</strong>` +
     `<span>Playing in the mini player</span>` +
     `<button type="button" class="wp-pill on" id="yt-mini-restore">Back to player</button></div></div>` +
-    // Poster only over the slot until the player session attaches:
-    // the chrome's loading title card is the one spinner + stage
-    // label from here on. Title/up-next/comments paint around it.
-    renderWatchLoadOverlay(details, videoId, null) +
+    // Fallback overlay markup; replaced by the carried-over shell
+    // node right after paint when there is one.
+    renderWatchLoadOverlay(details, videoId) +
     `</div>` +
     renderWatchHeader(details) +
     renderWatchDescription(details.description) +
@@ -748,12 +815,20 @@ export async function mountWatch(root, videoId, deps = {}) {
     `</aside></div>`;
 
   const slot = root.querySelector("#yt-player-slot");
+  if (shellOverlay && slot) {
+    root.querySelector("#yt-watch-loading")?.replaceWith(shellOverlay);
+    // Fresher poster only when it actually changed (no img swap
+    // flicker for the same thumbnail).
+    const poster = posterForMeta(details, videoId);
+    const img = shellOverlay.querySelector(".yt-watch-load-poster");
+    if (poster && img && img.getAttribute("src") !== poster) img.src = poster;
+  }
   const placeholder = root.querySelector("#yt-mini-placeholder");
   const setPlaceholder = (mini) => { if (placeholder) placeholder.hidden = !mini; };
   root.querySelector("#yt-mini-restore")?.addEventListener("click", () => {
     // Re-mounting the same watch route re-slots the live session.
     location.hash = `#/watch/${videoId}`;
-    mountWatch(root, videoId, deps);
+    mountWatch(root, videoId, { ...deps, keepPosition: true });
   });
 
   const navigate = (id, _session, opts = {}) => {
@@ -775,6 +850,7 @@ export async function mountWatch(root, videoId, deps = {}) {
     queue,
     autoplayNext: autoplay,
     startAt,
+    keepPosition: !!deps.keepPosition,
     youtube: api,
     onNavigate: navigate,
     onExpand: (id, opts = {}) => {
@@ -783,7 +859,7 @@ export async function mountWatch(root, videoId, deps = {}) {
       // Same hash would not remount (mini over its own watch
       // page): re-mount explicitly at the mini position.
       if (location.hash === target || location.hash === `#/watch/${id}`) {
-        mountWatch(root, id, { ...deps, startAt: opts.startAt || 0 });
+        mountWatch(root, id, { ...deps, startAt: opts.startAt || 0, keepPosition: true });
       } else {
         location.hash = target;
       }
@@ -854,7 +930,9 @@ export async function mountWatch(root, videoId, deps = {}) {
       });
     }
   } else if (loadOverlay) {
-    loadOverlay.remove();
+    // Poster + spinner stay until the first frame presents, then
+    // crossfade to video + chrome in one step. No black stage.
+    fadeWatchOverlayOnFirstFrame(loadOverlay, playerVideo());
   }
   setPlaceholder(false);
   bindMediaSession(details, thumb);
@@ -870,6 +948,7 @@ export async function mountWatch(root, videoId, deps = {}) {
   };
   const saveNow = () => {
     if (incognitoNow()) return; // no resume/history writes in incognito
+    if (currentVideoId() !== videoId) return; // session moved on: element time is another video's
     savePosition(positionVideo, videoEl.currentTime || 0);
   };
   const positionTimer = setInterval(saveNow, 5000);

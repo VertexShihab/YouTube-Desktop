@@ -627,7 +627,8 @@ test("nextLoadAction chains near sentinel, caps empty pages", () => {
   assert.equal(home.nextLoadAction({ painted: true, continuation: "T", emptyStreak: 0, sentinelNear: false }), "idle");
   assert.equal(home.nextLoadAction({ painted: false, continuation: "T", emptyStreak: 1, sentinelNear: false }), "chain");
   assert.equal(home.nextLoadAction({ painted: false, continuation: "T", emptyStreak: home.MAX_EMPTY_PAGES, sentinelNear: true }), "button");
-  assert.equal(home.nextLoadAction({ painted: false, continuation: null, emptyStreak: 0, sentinelNear: true }), "idle");
+  assert.equal(home.nextLoadAction({ painted: false, continuation: null, emptyStreak: 0, sentinelNear: true }), "reseed"); // token dead: fresh seed, not end
+  assert.equal(home.nextLoadAction({ painted: true, continuation: null, emptyStreak: 0, sentinelNear: false }), "idle"); // reseed on scroll
   const state = { seen: new Set(), continuation: "T" };
   const merged = home.mergeHomePage(state, { shelves: [], continuation: "T" }, "T");
   assert.equal(merged.sameToken, true);
@@ -801,4 +802,133 @@ test("fix3 live card: LIVE only, never LIVE + duration", () => {
   const watching = home.renderVideoCard({ ...video, isLive: false, publishedTime: "1.2K watching" });
   assert.ok(watching.includes(">LIVE</span>"));
   assert.equal(home.isLiveVideo({ title: "LIVE concert" }), false);
+});
+
+// --- area C: shorts supply, never-ending feed, top-set return ---
+test("shorts supply: shorts-less pages get a Shorts row from the shorts feed", () => {
+  const state = { seen: new Set(), continuation: "T0", rhythm: home.createFeedRhythm() };
+  const emitted = [];
+  // Backend shelves carry no Shorts at all, page after page.
+  for (let p = 0; p < 3; p++) {
+    const merged = home.mergeHomePage(state,
+      { shelves: [{ title: "", videos: mkVideos(`n${p}-`, 16) }], continuation: `T${p + 1}` }, `T${p}`);
+    emitted.push(...home.planFeedBlocks(merged.shelves, state.rhythm));
+    // Supply fetch lands behind the paint (never blocks it).
+    const feed = { items: mkVideos(`sup${p}-`, 10, true), continuation: `S${p + 1}` };
+    const added = home.ingestShortsSupply(state, feed);
+    assert.equal(added, 10);
+    emitted.push(...home.planFeedBlocks([], state.rhythm));
+  }
+  const shape = blockShape(emitted);
+  assert.ok(shape.filter((s) => s === "shorts:7").length >= 2, shape.join(","));
+  const ids = emitted.flatMap((b) => b.videos.map((v) => v.id));
+  assert.equal(new Set(ids).size, ids.length, "no duplicates");
+  // Supply items already shown in the feed dedupe away.
+  const dup = home.ingestShortsSupply(state, { items: mkVideos("sup0-", 10, true), continuation: "SX" });
+  assert.equal(dup, 0);
+  assert.equal(state.shortsSupply.continuation, "SX");
+});
+
+test("never ends: token exhausts, fresh seed chains 20+ pages, relax only after all-dup", () => {
+  const state = { seen: new Set(), continuation: "T0", rhythm: home.createFeedRhythm(), usedTokens: new Set() };
+  const emitted = [];
+  let token = "T0";
+  let reseeds = 0;
+  // 24 pages: every 6th page the token dies; a fresh browse seed
+  // returns the top set again plus a new token. Dedupe must eat
+  // the top set and keep chaining on the new token, not end.
+  for (let p = 0; p < 24; p++) {
+    if (p > 0 && p % 6 === 0) {
+      const fresh = {
+        shelves: [{ title: "", videos: mkVideos("top-", 16) }],
+        continuation: `F${p}`,
+      };
+      const r = home.mergeReseedPage(state, fresh);
+      reseeds++;
+      assert.equal(state.continuation, `F${p}`);
+      emitted.push(...home.planFeedBlocks(r.shelves, state.rhythm));
+      token = state.continuation;
+      continue;
+    }
+    const videos = p === 0 ? mkVideos("top-", 16) : mkVideos(`p${p}-`, 16);
+    const nextToken = (p + 1) % 6 === 0 ? null : `T${p + 1}`; // token exhausts
+    const merged = home.mergeHomePage(state, { shelves: [{ title: "", videos }], continuation: nextToken }, token);
+    emitted.push(...home.planFeedBlocks(merged.shelves, state.rhythm));
+    token = state.continuation;
+    if (!token) {
+      assert.equal(home.nextLoadAction({ painted: true, continuation: null, emptyStreak: 0, sentinelNear: true }), "reseed");
+    }
+  }
+  assert.equal(reseeds, 3);
+  const ids = emitted.flatMap((b) => b.videos.map((v) => v.id));
+  assert.equal(new Set(ids).size, ids.length, "top set never repeats");
+  assert.ok(ids.length >= 20 * 12, `painted ${ids.length}`);
+  // Exhaustion of dedupe itself: fresh seed is all duplicates and
+  // its token was already used -> relax seen for the fresh seed
+  // only, paint it once, then dedupe applies inside the new epoch.
+  const stale = { seen: new Set(mkVideos("top-", 16).map((v) => v.id)), continuation: null, rhythm: home.createFeedRhythm(), usedTokens: new Set(["F6"]) };
+  home.markSeen(stale.rhythm, stale, [...stale.seen]);
+  const relaxed = home.mergeReseedPage(stale, { shelves: [{ title: "", videos: mkVideos("top-", 16) }], continuation: "F6" });
+  assert.equal(relaxed.relaxed, true);
+  assert.equal(relaxed.added, 16);
+  const again = home.mergeHomePage(stale, { shelves: [{ title: "", videos: mkVideos("top-", 16) }], continuation: "F7" }, "F6");
+  assert.equal(again.added, 0, "new epoch still dedupes");
+  // Reseed cap: never a silent end, a manual button after the cap.
+  assert.equal(home.nextLoadAction({ painted: false, continuation: null, emptyStreak: 0, sentinelNear: true, reseedStreak: home.MAX_RESEED_STREAK }), "button");
+});
+
+test("dedupe: session restore + top-set return + chip index shift", () => {
+  home.clearHomeSeenRegistry();
+  // Seen key is stable when the All chip moves index / label pads.
+  assert.equal(home.homeSeenKey(3, "All"), home.homeSeenKey(3, " all "));
+  const seen = home.persistentSeenFor(home.homeSeenKey(3, "All"));
+  const state = { seen, continuation: "T1", rhythm: home.createFeedRhythm(), usedTokens: new Set(["T0"]) };
+  const top = mkVideos("top-", 28);
+  const first = home.mergeHomePage(state, { shelves: [{ title: "", videos: top }], continuation: "T1" }, "T0");
+  const painted = home.planFeedBlocks(first.shelves, state.rhythm).flatMap((b) => b.videos.map((v) => v.id));
+  // Session restore: same states object; fresh page = top set again.
+  const adopted = home.adoptFreshHome({ seen, continuation: null }, { shelves: [{ title: "", videos: top }], continuation: "T2" });
+  assert.equal(adopted.shelves.length, 0, "fresh top set does not re-append");
+  // Continuation returns the top set again after scroll.
+  const cont = home.mergeHomePage(state, { shelves: [{ title: "", videos: top }], continuation: "T3" }, "T1");
+  assert.equal(cont.added, 0);
+  assert.equal(new Set(painted).size, painted.length);
+  home.clearHomeSeenRegistry();
+});
+
+test("fix4 continue: stable merge keeps visible order, appends new", () => {
+  const existing = home.mergeContinue([], [
+    { id: "local1", title: "Local 1", t: 120, durationSecs: 600, progress: 0.2 },
+    { id: "local2", title: "Local 2", t: 240, durationSecs: 600, progress: 0.4 },
+  ]);
+  const history = [
+    { id: "hist1", title: "History 1", resumeProgress: 0.5, durationSecs: 600 },
+    { id: "local1", title: "Local 1", resumeProgress: 0.9, durationSecs: 600 },
+    { id: "hist2", title: "History 2", resumeProgress: 0.3, durationSecs: 600 },
+  ];
+  const merged = home.mergeContinueStable(existing, history, [
+    { id: "local1", title: "Local 1", t: 120, durationSecs: 600, progress: 0.2 },
+    { id: "local2", title: "Local 2", t: 240, durationSecs: 600, progress: 0.4 },
+  ]);
+  // Visible order holds; history newcomers append after, never swap in front.
+  assert.deepEqual(merged.map((e) => e.video.id), ["local1", "local2", "hist1", "hist2"]);
+  // Local resume point still wins for the shared video.
+  assert.equal(merged[0].t, 120);
+});
+
+test("fix4 continue disk: epoch-stamped round trip", () => {
+  const map = new Map();
+  const store = {
+    getItem: (k) => (map.has(k) ? map.get(k) : null),
+    setItem: (k, v) => map.set(k, String(v)),
+  };
+  const entries = [{ video: { id: "v1", title: "T", channelName: "C", thumbnails: [], durationSecs: 60 }, progress: 0.5, t: 30 }];
+  home.writeContinueDisk(store, 7, entries);
+  assert.deepEqual(home.readContinueDisk(store, 7).map((e) => e.video.id), ["v1"]);
+  assert.deepEqual(home.readContinueDisk(store, 8), [], "epoch mismatch reads empty");
+});
+
+test("fix4 hero: first backdrop paints inline with the title", () => {
+  const html = home.renderHero([video]);
+  assert.ok(html.includes('class="hero-bg on" style="background-image:url(&quot;https://i/2.jpg&quot;)"'));
 });

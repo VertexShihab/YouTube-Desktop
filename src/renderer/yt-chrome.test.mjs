@@ -97,3 +97,20 @@ test("related video uses AniFam wp-rec shape", () => {
   assert.ok(html.includes("wp-rec-thumb"));
   assert.ok(html.includes("1:05"));
 });
+
+test("resume: fresh click starts 0, only intent resumes", () => {
+  // Feed/search/up-next fresh click on the video playing in mini
+  // at 0:14: startAt 0 is authoritative, seek to 0 and play.
+  assert.deepEqual(chrome.resolveSessionStart({ startAt: 0 }, 14), { seek: 0, play: true });
+  // Continue Watching / history intent (?t=): resume there.
+  assert.deepEqual(chrome.resolveSessionStart({ startAt: 90 }, 14), { seek: 90, play: true });
+  // Mini expand / back-to-player: keep the live position.
+  assert.deepEqual(chrome.resolveSessionStart({ startAt: 14, keepPosition: true }, 14), { seek: null, play: null });
+  assert.deepEqual(chrome.resolveSessionStart({ startAt: 0, keepPosition: true }, 14), { seek: null, play: null });
+  // PiP return carries position + play state explicitly.
+  assert.deepEqual(chrome.resolveSessionStart({ startAt: 33, resumePlay: false }, 14), { seek: 33, play: false });
+  // Description YouTube link keeps its ?t= intent; plain stays fresh.
+  assert.ok(watch.linkifyDescription("see https://youtu.be/abc123XYZ?t=90").includes('href="#/watch/abc123XYZ?t=90"'));
+  assert.ok(watch.linkifyDescription("see https://www.youtube.com/watch?v=abc123XYZ&t=1m30s").includes('href="#/watch/abc123XYZ?t=90"'));
+  assert.ok(!chrome.resolveSessionStart({ startAt: Number.NaN }, 14).seek);
+});

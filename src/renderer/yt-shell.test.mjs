@@ -156,3 +156,27 @@ test("updater: version compare, GitHub release parse, error kinds", () => {
   assert.match(shell.updateErrorMessage({ error_kind: "not_found" }), /No YouTube release/);
   assert.ok(shell.errorState({ offline: true }).includes("#/downloads"));
 });
+
+test("fix4 prewarm: start stream is the highest dash_pair at/under 720p", () => {
+  const streams = [
+    { kind: "dash_pair", height: 1080, url: "u1080" },
+    { kind: "dash_pair", height: 720, url: "u720" },
+    { kind: "dash_pair", height: 360, url: "u360" },
+    { kind: "progressive", height: 720, url: "p720" },
+  ];
+  assert.equal(shell.pickStartStream(streams).url, "u720");
+  assert.equal(shell.pickStartStream([{ kind: "dash_pair", height: 1080, url: "a" },
+    { kind: "dash_pair", height: 1440, url: "b" }]).url, "a", "lowest above the cap");
+  assert.equal(shell.pickStartStream([]), null);
+});
+
+test("fix4 prewarm: registers once and pulls a bounded first slice", async () => {
+  let registered = 0; const ranges = [];
+  const api = { streamProxy: async () => { registered++; return { videoUrl: "http://127.0.0.1/media/x" }; } };
+  const fetchFn = async (url, opts) => { ranges.push(opts.headers.Range); return { body: { cancel: async () => {} } }; };
+  const streams = [{ kind: "dash_pair", height: 720, url: "warm-once-url" }];
+  assert.equal(await shell.prewarmStream(api, streams, fetchFn), true);
+  assert.equal(await shell.prewarmStream(api, streams, fetchFn), false, "once per stream");
+  assert.equal(registered, 1);
+  assert.deepEqual(ranges, ["bytes=0-262143"]);
+});

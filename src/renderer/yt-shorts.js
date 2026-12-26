@@ -1,4 +1,4 @@
-// Shorts player (round 2): the youtube.com vertical snap feed.
+// Shorts player: the youtube.com vertical snap feed.
 //
 // Sidebar Shorts and any Short card open this directly — portrait
 // stage centred, right rail (like / dislike / comments / save /
@@ -8,6 +8,31 @@
 // more without limit (backend `yt_shorts_feed`, reel sequence).
 // The current Short loops, the next is prefetched and attached
 // muted, offscreen Shorts pause.
+//
+// Open path (fix4): the first paint is the real player geometry —
+// stage, rail, bottom overlay and nav at their final boxes — with
+// the clicked card's own thumbnail as poster (captured on
+// pointerdown/click, already in the browser cache), or the cached
+// feed's first poster. Feed, watch payload and overlay detail then
+// resolve in parallel and merge into that same DOM in place: no
+// skeleton-to-loaded move, no poster swap, no black stage. At idle
+// (module warm) and on sidebar hover/press the seedless reel feed,
+// its first posters and the first stream are prefetched, so a
+// sidebar open usually paints a poster and plays from cache. The
+// feed, resolved streams, crop results and like/save state live in
+// a session cache: reopening Shorts resumes the same Short with no
+// feed/watch reload while the cache is fresh.
+//
+// Baked letterbox bands (blurred red/black bars inside a 9:16
+// frame) are detected from the poster, not the video: i.ytimg.com
+// serves Access-Control-Allow-Origin:*, so a crossOrigin poster
+// canvas is readable where a direct googlevideo frame taints. The
+// crop is a CSS transform scale (with origin for asymmetric
+// bands) applied to poster and video alike, so the crossfade
+// keeps one box. Loopback-proxy video URLs also get
+// crossOrigin="anonymous" (the proxy sends ACAO:*), which makes
+// the video-frame check a working second path; direct URLs never
+// get it, since googlevideo has no CORS and would refuse to load.
 //
 // Playback is this module's own lightweight path (the watch player
 // is a separate module): watch payload for streams/details, the
@@ -20,9 +45,7 @@
 // Audio is single-source app-wide (yt-chrome's claimAudio): opening
 // Shorts pauses the watch/mini/PiP session, a Short starting pauses
 // it again, and the mini resuming pauses the Short. Hover previews
-// are muted and never claim. Every slide paints its poster above
-// the (black until first frame) video with a spinner until the
-// `playing` event, so open/scroll is never a black stage.
+// are muted and never claim. Prefetch never claims audio.
 
 import { escapeHtml, bestThumbnail, formatViews } from "./yt-state.js";
 import { icon } from "./icons.js";
@@ -49,6 +72,8 @@ export function normalizeShort(raw) {
     subscribed: typeof r.subscribed === "boolean" ? r.subscribed : null,
     searchQuery: r.searchQuery || "",
     commentsContinuation: r.commentsContinuation || null,
+    cropScale: Number(r.cropScale) > 1 ? Number(r.cropScale) : 1,
+    cropOriginY: Number.isFinite(Number(r.cropOriginY)) && r.cropOriginY != null ? Number(r.cropOriginY) : 50,
   };
 }
 
@@ -65,6 +90,7 @@ export function mergeShortDetail(item, detail, watch) {
     if (d.channelThumbnails.length) out.channelThumbnails = d.channelThumbnails;
     if (d.viewCount != null) out.viewCount = d.viewCount;
     if (d.subscribed !== null) out.subscribed = d.subscribed;
+    if (d.cropScale > 1) { out.cropScale = d.cropScale; out.cropOriginY = d.cropOriginY; }
   }
   const details = watch?.details;
   if (details) {
@@ -138,7 +164,7 @@ export function pickShortStream(streams, targetHeight = 1280) {
     if (!best) return s;
     const h = s.height || 0;
     const bh = best.height || 0;
-    if (under.length ? h !== bh : h !== bh) return under.length ? (h > bh ? s : best) : h < bh ? s : best;
+    if (h !== bh) return under.length ? (h > bh ? s : best) : h < bh ? s : best;
     return rank(s) < rank(best) ? s : best;
   }, null);
 }
@@ -165,6 +191,19 @@ export function indexForKey(key, current, count) {
   if (key === "Home") return 0;
   if (key === "End") return count - 1;
   return null;
+}
+
+/** True for loopback media-proxy URLs (127.0.0.1:<port>/media|/hls).
+ *  Only these may carry crossOrigin="anonymous": the proxy sends
+ *  ACAO:*, direct googlevideo does not and would refuse to load. */
+export function isProxyMediaUrl(url) {
+  try {
+    const u = new URL(String(url || ""));
+    return (u.hostname === "127.0.0.1" || u.hostname === "[::1]" || u.hostname === "::1")
+      && (u.pathname.startsWith("/media") || u.pathname.startsWith("/hls"));
+  } catch {
+    return false;
+  }
 }
 
 /* ----------------------------- render ----------------------------- */
@@ -197,44 +236,70 @@ export function posterUrl(item) {
   return posterCandidates(item)[0] || "";
 }
 
-/** Advance a poster img through its candidate chain on error or
- *  on ytimg's 120x90 missing-variant placeholder load. */
-function wirePosterFallback(img, id) {
-  if (!img || !id) return;
-  const advance = () => {
-    const chain = (img.dataset.posterChain || "").split("|").filter(Boolean);
-    const next = chain.shift();
-    if (!next) { img.style.visibility = "hidden"; return; }
-    img.dataset.posterChain = chain.join("|");
-    img.src = next;
-  };
-  img.addEventListener("error", advance);
-  img.addEventListener("load", () => {
-    if (img.naturalWidth > 0 && img.naturalWidth <= 160 && img.naturalHeight <= 120) advance();
+/** Baked letterbox bands (blurred red/black bars inside a 9:16
+ *  frame): given per-row stats top-to-bottom, find the low-detail
+ *  band at each edge. Rows are {variance, gradient, r, g, b} mean
+ *  colour, or plain variance numbers. A band row has low detail
+ *  (blur kills horizontal gradient first) and is saturated, dark,
+ *  or near-flat — a smooth sky row alone does not qualify.
+ *  Returns {scale, originY, topFrac, bottomFrac}: the CSS
+ *  transform that crops both bands, originY (%) shifted for
+ *  asymmetric bands so the kept region maps onto the stage.
+ *  scale is 1 when there are no bands. Pure. */
+export function cropFromRows(rowsInput) {
+  const rows = (Array.isArray(rowsInput) ? rowsInput : []).map((row) => {
+    if (row && typeof row === "object") {
+      const variance = Number(row.variance) || 0;
+      const gradient = Number(row.gradient) || 0;
+      const r = Number(row.r) || 0, g = Number(row.g) || 0, b = Number(row.b) || 0;
+      return { detail: gradient + Math.sqrt(variance) * 0.15, r, g, b, hasColour: row.r != null };
+    }
+    return { detail: Math.sqrt(Number(row) || 0) * 0.15, r: 0, g: 0, b: 0, hasColour: false };
   });
+  const none = { scale: 1, originY: 50, topFrac: 0, bottomFrac: 0 };
+  if (rows.length < 16) return none;
+  const mid = rows.slice(Math.floor(rows.length * 0.35), Math.ceil(rows.length * 0.65))
+    .map((r) => r.detail).sort((a, b) => a - b);
+  const midDetail = mid[Math.floor(mid.length / 2)] || 0;
+  if (!(midDetail > 0)) return none;
+  const isBand = (row) => {
+    // 0.30 of mid detail: blur transition rows at the band edge
+    // carry some detail but far less than real content rows.
+    if (row.detail >= midDetail * 0.30) return false;
+    if (!row.hasColour) return true;
+    const max = Math.max(row.r, row.g, row.b);
+    const min = Math.min(row.r, row.g, row.b);
+    const mean = (row.r + row.g + row.b) / 3;
+    // Strongly saturated (red/blurred-scene bars), dark (black
+    // bars) or near-flat. A blue sky row is none of these.
+    return (max - min > 64 && max > min * 1.7) || mean < 44 || row.detail < midDetail * 0.085;
+  };
+  let top = 0;
+  while (top < rows.length * 0.34 && isBand(rows[top])) top++;
+  let bottom = 0;
+  while (bottom < rows.length * 0.34 && isBand(rows[rows.length - 1 - bottom])) bottom++;
+  let topFrac = top / rows.length;
+  let bottomFrac = bottom / rows.length;
+  if (topFrac < 0.055 && bottomFrac < 0.055) return none;
+  if (topFrac + bottomFrac < 0.085) return none;
+  // Safety margin: the transition row at each band edge is mixed
+  // content/bar; crop a touch past it so no red line survives.
+  if (topFrac >= 0.055) topFrac += 0.008;
+  if (bottomFrac >= 0.055) bottomFrac += 0.008;
+  const keep = 1 - topFrac - bottomFrac;
+  if (keep < 0.5) return none;
+  const scale = Math.min(1.85, 1 / keep);
+  // Transform about origin o maps kept [topFrac, 1-bottomFrac] to
+  // [0, 1] when o = topFrac*scale/(scale-1); symmetric bands -> 50%.
+  const originY = scale > 1.001
+    ? Math.max(0, Math.min(100, (topFrac * scale) / (scale - 1) * 100))
+    : 50;
+  return { scale, originY, topFrac, bottomFrac };
 }
 
-/** Baked letterbox bands (blurred red/black bars inside a 9:16
- *  frame): given per-row luminance variance top-to-bottom, find
- *  the low-detail band at each edge. Returns the transform scale
- *  that crops both bands, or 1 when there are none. Pure. */
+/** Scale-only wrapper kept for older callers/tests. */
 export function cropScaleFromRowVariance(variances) {
-  const rows = Array.isArray(variances) ? variances : [];
-  if (rows.length < 16) return 1;
-  const mid = rows.slice(Math.floor(rows.length * 0.35), Math.ceil(rows.length * 0.65));
-  const midVar = mid.reduce((a, b) => a + b, 0) / Math.max(1, mid.length);
-  if (!(midVar > 0)) return 1;
-  const low = (v) => v < midVar * 0.18;
-  let top = 0;
-  while (top < rows.length * 0.3 && low(rows[top])) top++;
-  let bottom = 0;
-  while (bottom < rows.length * 0.3 && low(rows[rows.length - 1 - bottom])) bottom++;
-  const topFrac = top / rows.length;
-  const bottomFrac = bottom / rows.length;
-  if (topFrac < 0.06 && bottomFrac < 0.06) return 1;
-  const keep = 1 - topFrac - bottomFrac;
-  if (keep < 0.55) return 1;
-  return Math.min(1.65, 1 / keep);
+  return cropFromRows(variances).scale;
 }
 
 export function avatarHtml(item, cls = "yt-short-ava") {
@@ -253,27 +318,34 @@ function railButton(action, iconName, label, count = "") {
 }
 
 /** One snap slide. Metadata nodes carry data hooks so the mount can
- *  fill title/channel/counts in place without touching the video. */
+ *  fill title/channel/counts in place without touching the video.
+ *  An id-less item is the seedless skeleton: same geometry, shimmer
+ *  stage and placeholder bars, replaced in place when the feed
+ *  lands. A known crop rides as inline CSS vars from first paint. */
 export function renderShortSlide(item, { active = false, eager = active } = {}) {
   const it = normalizeShort(item);
   const chip = searchChipFor(it);
   const handle = it.channelHandle || it.channelName || "";
+  const poster = posterUrl(it);
+  const cropStyle = it.cropScale > 1.02
+    ? ` style="--short-crop:${it.cropScale.toFixed(4)};--short-crop-origin:${it.cropOriginY.toFixed(1)}%"`
+    : "";
   return (
-    `<section class="yt-short-slide loading${active ? " active" : ""}" data-short-id="${escapeHtml(it.id)}" aria-label="${escapeHtml(it.title || "Short")}">` +
+    `<section class="yt-short-slide loading${active ? " active" : ""}${it.id ? "" : " is-skeleton"}${poster ? "" : " no-poster"}" data-short-id="${escapeHtml(it.id)}" aria-label="${escapeHtml(it.title || "Short")}"${cropStyle}>` +
     `<div class="yt-short-stage">` +
-    (posterUrl(it)
-      ? `<img class="yt-short-poster" src="${escapeHtml(posterUrl(it))}" data-poster-chain="${escapeHtml(posterCandidates(it).slice(1).join("|"))}" alt="" referrerpolicy="no-referrer" decoding="async" loading="${eager ? "eager" : "lazy"}"${eager ? ' fetchpriority="high"' : ""} />`
+    (poster
+      ? `<img class="yt-short-poster" src="${escapeHtml(poster)}" data-poster-chain="${escapeHtml(posterCandidates(it).slice(1).join("|"))}" alt="" referrerpolicy="no-referrer" decoding="${active ? "sync" : "async"}" loading="${eager ? "eager" : "lazy"}"${eager ? ' fetchpriority="high"' : ""} />`
       : "") +
-    `<video class="yt-short-video" playsinline loop preload="none" ${posterUrl(it) ? `poster="${escapeHtml(posterUrl(it))}"` : ""}></video>` +
+    `<video class="yt-short-video" playsinline loop preload="none" ${poster ? `poster="${escapeHtml(poster)}"` : ""}></video>` +
     `<div class="yt-short-spinner" role="status" aria-label="Loading Short"></div>` +
     `<audio class="yt-short-audio" loop preload="none"></audio>` +
     `<button type="button" class="yt-short-mute" data-short-action="mute" aria-label="Mute or unmute" title="Mute (M)">${icon("volume", 20)}</button>` +
     `<div class="yt-short-flash" aria-hidden="true"></div>` +
     `<div class="yt-short-status" hidden></div>` +
     `<div class="yt-short-bottom">` +
-    (chip
-      ? `<button type="button" class="yt-short-chip" data-short-action="search" data-query="${escapeHtml(chip.query)}">${icon("search", 15)}<span>${escapeHtml(chip.label)}</span></button>`
-      : `<button type="button" class="yt-short-chip" data-short-action="search" data-query="" hidden>${icon("search", 15)}<span></span></button>`) +
+    // Chip slot is always in the layout (global [hidden] is
+    // display:none !important, so an empty chip uses a class).
+    `<button type="button" class="yt-short-chip${chip ? "" : " chip-empty"}" data-short-action="search" data-query="${escapeHtml(chip?.query || "")}"${chip ? "" : ' aria-hidden="true" tabindex="-1"'}>${icon("search", 15)}<span>${escapeHtml(chip?.label || "")}</span></button>` +
     `<div class="yt-short-channel">` +
     `<a class="yt-short-channel-link" data-short-channel href="${it.channelId ? `#/channel/${escapeHtml(it.channelId)}` : "#/shorts"}">` +
     `<span data-short-avatar>${avatarHtml(it)}</span>` +
@@ -295,14 +367,16 @@ export function renderShortSlide(item, { active = false, eager = active } = {}) 
   );
 }
 
-/** The player shell: snap feed + up/down + comments panel. */
-export function renderShortsPlayer(items) {
-  const list = (items || []).map(normalizeShort).filter((x) => x.id);
+/** The player shell: snap feed + up/down + comments panel. The
+ *  skeleton paint uses this same shell, so geometry never moves. */
+export function renderShortsPlayer(items, { startIndex = 0 } = {}) {
+  const list = (items || []).map(normalizeShort);
+  const start = Math.max(0, Math.min(startIndex, Math.max(0, list.length - 1)));
   return (
     `<div class="yt-shorts-player">` +
     `<div class="yt-shorts-main">` +
     `<div class="yt-shorts-feed" tabindex="0" aria-label="Shorts feed">` +
-    list.map((item, i) => renderShortSlide(item, { active: i === 0, eager: i <= 1 })).join("") +
+    list.map((item, i) => renderShortSlide(item, { active: i === start, eager: Math.abs(i - start) <= 1 })).join("") +
     `<div class="yt-shorts-end" hidden></div>` +
     `</div>` +
     `<div class="yt-shorts-nav">` +
@@ -317,6 +391,490 @@ export function renderShortsPlayer(items) {
   );
 }
 
+/* ------------------------- session cache ------------------------- */
+/* Feed, streams, crops and rail state survive leaving Shorts, so
+ * reopening resumes the same Short instantly. Fresh feed (5 min):
+ * no reload at all. Stale feed: paint cache, refresh append-only
+ * in the background — the active Short never reloads. Resolved
+ * streams keep 45 min (proxy URLs are session-scoped, googlevideo
+ * URLs outlive that); a stream error invalidates and re-resolves. */
+
+const FEED_FRESH_MS = 5 * 60 * 1000;
+const STREAM_FRESH_MS = 45 * 60 * 1000;
+const SEED_FRESH_MS = 60 * 1000;
+
+const session = {
+  feed: null, // { key, items, continuation, activeId, at }
+  feedPromises: new Map(), // seedKey -> Promise<{items, continuation}>
+  streams: new Map(), // id -> {watch, detail, kind, videoUrl, audioUrl, directSrc, directAudioSrc, at}
+  streamPromises: new Map(),
+  watchPromises: new Map(),
+  detailPromises: new Map(),
+  crops: new Map(), // id -> {scale, originY, conclusive, at}
+  cropPromises: new Map(),
+  posters: new Map(), // url -> Promise<boolean loaded>
+  liked: new Map(),
+  saved: new Set(),
+  seed: null, // {id, poster, title, at} from the clicked card
+  warmed: new Map(), // id -> detached <video> buffered at frame 0 (or stashed on leave)
+  prefetch: { status: "idle", at: 0, promise: null },
+};
+
+const nowMs = () => Date.now();
+const fresh = (at, ttl) => at && nowMs() - at < ttl;
+
+function storeFeed(key, items, continuation, activeId) {
+  session.feed = {
+    key: key || "",
+    items: (items || []).slice(),
+    continuation: continuation || null,
+    activeId: activeId || session.feed?.activeId || items?.[0]?.id || "",
+    at: nowMs(),
+  };
+}
+
+/** Cached feed for this open, or null. A seeded open reuses any
+ *  cached feed containing the seed (starting at the seed); a
+ *  seedless open resumes the last active Short. */
+function lookupFeed(seedId) {
+  const feed = session.feed;
+  if (!feed || !feed.items.length) return null;
+  let startIndex = -1;
+  if (seedId) startIndex = feed.items.findIndex((x) => x.id === seedId);
+  else startIndex = feed.items.findIndex((x) => x.id === feed.activeId);
+  if (seedId && startIndex < 0) return null;
+  if (startIndex < 0) startIndex = 0;
+  return {
+    items: feed.items.slice(),
+    continuation: feed.continuation,
+    startIndex,
+    fresh: fresh(feed.at, FEED_FRESH_MS),
+  };
+}
+
+/** Remember the clicked Short card (poster + title) so the player
+ *  first paint is that exact thumbnail, already browser-cached. */
+export function rememberShortSeed(seed) {
+  if (!seed?.id) return;
+  session.seed = {
+    id: String(seed.id),
+    poster: seed.poster || "",
+    title: seed.title || "",
+    at: nowMs(),
+  };
+}
+
+function seedItemFor(seedId, deps = {}) {
+  if (deps.seedItem?.id === seedId) return normalizeShort(deps.seedItem);
+  if (deps.seedPoster) {
+    return normalizeShort({
+      id: seedId,
+      title: deps.seedTitle || "",
+      thumbnails: [{ url: deps.seedPoster, width: 405, height: 720 }],
+    });
+  }
+  const seed = session.seed;
+  if (seed && seed.id === seedId && fresh(seed.at, SEED_FRESH_MS)) {
+    return normalizeShort({
+      id: seedId,
+      title: seed.title,
+      thumbnails: seed.poster ? [{ url: seed.poster, width: 405, height: 720 }] : [],
+    });
+  }
+  return normalizeShort({ id: seedId });
+}
+
+/* --------------------------- poster warm -------------------------- */
+
+function warmPoster(url, priority = "low") {
+  if (!url || typeof Image === "undefined") return Promise.resolve(false);
+  if (!session.posters.has(url)) {
+    const p = new Promise((resolve) => {
+      const img = new Image();
+      img.decoding = "async";
+      try { img.fetchPriority = priority; } catch { /* older webview */ }
+      img.onload = () => resolve(img.naturalWidth > 160);
+      img.onerror = () => resolve(false);
+      img.src = url;
+    });
+    session.posters.set(url, p);
+    if (session.posters.size > 80) {
+      const oldest = session.posters.keys().next().value;
+      session.posters.delete(oldest);
+    }
+  }
+  return session.posters.get(url);
+}
+
+/* ------------------------- band detection ------------------------- */
+
+const ANALYSIS_W = 54;
+const ANALYSIS_H = 96;
+
+function rowStats(ctx) {
+  const data = ctx.getImageData(0, 0, ANALYSIS_W, ANALYSIS_H).data;
+  const rows = [];
+  for (let y = 0; y < ANALYSIS_H; y++) {
+    let sum = 0, sq = 0, grad = 0, prev = null, sr = 0, sg = 0, sb = 0;
+    for (let x = 0; x < ANALYSIS_W; x++) {
+      const i = (y * ANALYSIS_W + x) * 4;
+      const r = data[i], g = data[i + 1], b = data[i + 2];
+      const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+      sum += lum; sq += lum * lum;
+      if (prev !== null) grad += Math.abs(lum - prev);
+      prev = lum;
+      sr += r; sg += g; sb += b;
+    }
+    const mean = sum / ANALYSIS_W;
+    rows.push({
+      variance: sq / ANALYSIS_W - mean * mean,
+      gradient: grad / (ANALYSIS_W - 1),
+      r: sr / ANALYSIS_W, g: sg / ANALYSIS_W, b: sb / ANALYSIS_W,
+    });
+  }
+  return rows;
+}
+
+/** Draw a source into the analysis canvas with object-fit:cover
+ *  geometry, so row fractions match what the stage shows. */
+function coverDraw(ctx, source, sw, sh) {
+  const scale = Math.max(ANALYSIS_W / sw, ANALYSIS_H / sh);
+  const w = sw * scale, h = sh * scale;
+  ctx.drawImage(source, (ANALYSIS_W - w) / 2, (ANALYSIS_H - h) / 2, w, h);
+}
+
+function analyzeCanvas(source, sw, sh) {
+  const canvas = document.createElement("canvas");
+  canvas.width = ANALYSIS_W;
+  canvas.height = ANALYSIS_H;
+  const ctx = canvas.getContext("2d", { willReadFrequently: true });
+  coverDraw(ctx, source, sw, sh);
+  return cropFromRows(rowStats(ctx)); // throws when tainted
+}
+
+function loadAnalysisImage(url) {
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.crossOrigin = "anonymous"; // ytimg sends ACAO:*
+    img.referrerPolicy = "no-referrer";
+    const timer = setTimeout(() => resolve(null), 3500);
+    img.onload = () => {
+      clearTimeout(timer);
+      // ytimg missing-variant placeholder is 120x90: not conclusive.
+      resolve(img.naturalWidth > 160 && img.naturalHeight > 120 ? img : null);
+    };
+    img.onerror = () => { clearTimeout(timer); resolve(null); };
+    img.src = url;
+  });
+}
+
+/** Detect baked bands for one Short from its poster (CORS-readable
+ *  on ytimg). Cached per id; conclusive results (band or clean)
+ *  are kept, failures stay retryable via the video-frame path. */
+export function analyzeShortCrop(item) {
+  const it = normalizeShort(item);
+  if (!it.id) return Promise.resolve(null);
+  const cached = session.crops.get(it.id);
+  if (cached?.conclusive) return Promise.resolve(cached);
+  if (session.cropPromises.has(it.id)) return session.cropPromises.get(it.id);
+  const p = (async () => {
+    for (const url of posterCandidates(it).slice(0, 4)) {
+      const img = await loadAnalysisImage(url);
+      if (!img) continue;
+      try {
+        const crop = analyzeCanvas(img, img.naturalWidth, img.naturalHeight);
+        const entry = { ...crop, conclusive: true, at: nowMs(), source: "poster" };
+        session.crops.set(it.id, entry);
+        return entry;
+      } catch { /* tainted host: try the next candidate */ }
+    }
+    return null;
+  })();
+  session.cropPromises.set(it.id, p);
+  p.finally(() => session.cropPromises.delete(it.id));
+  return p;
+}
+
+/** Second path: the video frame itself. Readable only through the
+ *  loopback proxy with crossOrigin set; direct streams taint and
+ *  this quietly does nothing (poster path already ran). */
+function analyzeVideoCrop(item, video) {
+  const it = normalizeShort(item);
+  if (!it.id || !video?.videoWidth) return null;
+  if (session.crops.get(it.id)?.conclusive) return session.crops.get(it.id);
+  try {
+    const crop = analyzeCanvas(video, video.videoWidth, video.videoHeight);
+    const entry = { ...crop, conclusive: true, at: nowMs(), source: "video" };
+    session.crops.set(it.id, entry);
+    return entry;
+  } catch {
+    return null; // tainted: keep whatever the poster said
+  }
+}
+
+function applyCrop(slide, item, crop) {
+  if (!slide || !crop) return;
+  if (item) { item.cropScale = crop.scale; item.cropOriginY = crop.originY; }
+  if (crop.scale > 1.02) {
+    slide.style.setProperty("--short-crop", crop.scale.toFixed(4));
+    slide.style.setProperty("--short-crop-origin", `${crop.originY.toFixed(1)}%`);
+  } else {
+    slide.style.removeProperty("--short-crop");
+    slide.style.removeProperty("--short-crop-origin");
+  }
+  slide.dataset.cropScale = crop.scale.toFixed(3);
+}
+
+/* ------------------------ stream resolution ----------------------- */
+
+function ensureWatch(api, item, { prefetch = false } = {}) {
+  if (!session.watchPromises.has(item.id)) {
+    const p = (async () => {
+      if (prefetch && typeof api.prefetchWatch === "function") {
+        try { return await api.prefetchWatch(item.id, 1280, false); } catch { /* watch below */ }
+      }
+      return api.watch(item.id, 1280, false);
+    })();
+    session.watchPromises.set(item.id, p);
+    p.catch(() => session.watchPromises.delete(item.id));
+  }
+  return session.watchPromises.get(item.id);
+}
+
+function ensureDetail(api, item) {
+  if (typeof api.shortsItem !== "function") return Promise.resolve(null);
+  if (!session.detailPromises.has(item.id)) {
+    const p = api.shortsItem(item.id).catch(() => null);
+    session.detailPromises.set(item.id, p);
+  }
+  return session.detailPromises.get(item.id);
+}
+
+/** Watch + detail + proxy resolved once per Short and cached, so
+ *  prefetch, attach and reopen all share one resolution and a
+ *  reopen sets the stream URL with no network round trip. */
+function resolveStream(api, item, { prefetch = false } = {}) {
+  const cached = session.streams.get(item.id);
+  if (cached && fresh(cached.at, STREAM_FRESH_MS)) return Promise.resolve(cached);
+  if (session.streamPromises.has(item.id)) return session.streamPromises.get(item.id);
+  const p = (async () => {
+    const [watch, detail] = await Promise.all([
+      ensureWatch(api, item, { prefetch }),
+      ensureDetail(api, item),
+    ]);
+    const stream = pickShortStream(watch?.streams);
+    if (!stream) throw new Error("No playable stream for this Short");
+    let videoUrl = stream.url;
+    let audioUrl = stream.audioUrl || null;
+    if (typeof api.streamProxy === "function") {
+      try {
+        const proxy = await api.streamProxy(stream);
+        videoUrl = (stream.kind === "hls" ? proxy.hlsUrl || proxy.videoUrl : proxy.videoUrl) || videoUrl;
+        audioUrl = proxy.audioUrl || audioUrl;
+      } catch { /* direct URLs below */ }
+    }
+    const entry = {
+      watch, detail, kind: stream.kind,
+      videoUrl, audioUrl,
+      directSrc: stream.url, directAudioSrc: stream.audioUrl || "",
+      at: nowMs(),
+    };
+    session.streams.set(item.id, entry);
+    return entry;
+  })();
+  session.streamPromises.set(item.id, p);
+  p.then(
+    () => session.streamPromises.delete(item.id),
+    () => session.streamPromises.delete(item.id)
+  );
+  return p;
+}
+
+function invalidateStream(api, id) {
+  session.streams.delete(id);
+  session.streamPromises.delete(id);
+  session.watchPromises.delete(id);
+  session.detailPromises.delete(id);
+  try { api?.invalidateWatch?.(id); } catch { /* ignore */ }
+}
+
+/* ----------------------------- prefetch --------------------------- */
+
+async function fetchFeedShared(api, seedId) {
+  const key = seedId || "";
+  if (!session.feedPromises.has(key)) {
+    const p = (async () => {
+      const feed = await api.shortsFeed(seedId || null, null);
+      return {
+        items: dedupeAppend([], feed?.items || []),
+        continuation: feed?.continuation || null,
+      };
+    })();
+    session.feedPromises.set(key, p);
+    p.then(
+      () => session.feedPromises.delete(key),
+      () => session.feedPromises.delete(key)
+    );
+  }
+  return session.feedPromises.get(key);
+}
+
+function stashWarmed(id, video) {
+  if (!id || !video) return;
+  session.warmed.delete(id);
+  session.warmed.set(id, video);
+  while (session.warmed.size > 3) {
+    const [oldId, oldVideo] = session.warmed.entries().next().value;
+    session.warmed.delete(oldId);
+    try { oldVideo.pause(); oldVideo.removeAttribute("src"); oldVideo.load?.(); } catch { /* ignore */ }
+  }
+}
+
+function warmStreamBytes(entry, itemId) {
+  // Buffer the Short's opening in a detached muted element and
+  // KEEP it: attach() adopts the element itself, so first frame
+  // does not wait on a fresh element's metadata/decode pass.
+  if (!entry?.videoUrl || !itemId || typeof document === "undefined") return;
+  if (session.warmed.get(itemId)?.getAttribute("src") === entry.videoUrl) return;
+  try {
+    const video = document.createElement("video");
+    video.muted = true;
+    video.loop = true;
+    video.preload = "auto";
+    video.playsInline = true;
+    if (isProxyMediaUrl(entry.videoUrl)) video.crossOrigin = "anonymous";
+    const fail = () => {
+      if (session.warmed.get(itemId) === video) session.warmed.delete(itemId);
+      video.removeAttribute("src");
+      video.load?.();
+    };
+    video.addEventListener("canplay", () => { video.pause(); stashWarmed(itemId, video); }, { once: true });
+    video.addEventListener("error", fail, { once: true });
+    setTimeout(() => { if (video.readyState < 3) fail(); }, 10000);
+    video.src = entry.videoUrl;
+  } catch { /* warming is best-effort */ }
+}
+
+/** Idle/hover prefetch: seedless reel feed + first posters + first
+ *  stream (resolved and byte-warmed) + first crop. Never claims
+ *  audio, never runs on the Shorts page itself, respects data
+ *  saver. A click during prefetch joins the same feed promise. */
+export function prefetchShortsIdle(api) {
+  const backend = api || (typeof window !== "undefined" ? window.youtube : null);
+  if (!backend || typeof backend.shortsFeed !== "function") return Promise.resolve(false);
+  if (session.feed && fresh(session.feed.at, FEED_FRESH_MS)) return Promise.resolve(true);
+  if (session.prefetch.status === "running") return session.prefetch.promise;
+  if (session.prefetch.status === "failed" && nowMs() - session.prefetch.at < 30000) {
+    return Promise.resolve(false);
+  }
+  if (typeof document !== "undefined" && document.hidden) return Promise.resolve(false);
+  const conn = typeof navigator !== "undefined" ? navigator.connection : null;
+  if (conn?.saveData || /(^|-)2g$/.test(conn?.effectiveType || "")) return Promise.resolve(false);
+  session.prefetch.status = "running";
+  const p = (async () => {
+    try {
+      const { items, continuation } = await fetchFeedShared(backend, "");
+      if (!items.length) throw new Error("empty shorts feed");
+      if (!session.feed || !fresh(session.feed.at, FEED_FRESH_MS)) {
+        storeFeed("", items, continuation, items[0].id);
+      }
+      for (const [i, item] of items.slice(0, 4).entries()) {
+        warmPoster(posterUrl(item), i === 0 ? "high" : "low");
+      }
+      analyzeShortCrop(items[0]).then((crop) => {
+        if (crop) { items[0].cropScale = crop.scale; items[0].cropOriginY = crop.originY; }
+      });
+      const entry = await resolveStream(backend, items[0], { prefetch: true });
+      warmStreamBytes(entry, items[0].id);
+      if (items[1]) {
+        resolveStream(backend, items[1], { prefetch: true })
+          .then((next) => warmStreamBytes(next, items[1].id))
+          .catch(() => {});
+      }
+      session.prefetch.status = "done";
+      session.prefetch.at = nowMs();
+      return true;
+    } catch {
+      session.prefetch.status = "failed";
+      session.prefetch.at = nowMs();
+      return false;
+    }
+  })();
+  session.prefetch.promise = p;
+  return p;
+}
+
+/** Seed intent (card press / sidebar press): start feed + stream
+ *  resolution before the route even mounts. */
+function prefetchSeed(seedId) {
+  const backend = typeof window !== "undefined" ? window.youtube : null;
+  if (!backend || !seedId) return;
+  if (typeof backend.shortsFeed === "function" && !lookupFeed(seedId)?.fresh) {
+    fetchFeedShared(backend, seedId).catch(() => {});
+  }
+  const item = seedItemFor(seedId);
+  warmPoster(posterUrl(item), "high");
+  analyzeShortCrop(item);
+  resolveStream(backend, item, { prefetch: true })
+    .then((entry) => warmStreamBytes(entry, seedId))
+    .catch(() => {});
+}
+
+let intentInstalled = false;
+function installShortsIntent() {
+  if (intentInstalled) return;
+  if (typeof document === "undefined" || typeof document.addEventListener !== "function") return;
+  intentInstalled = true;
+  const onIntent = (e) => {
+    const card = e.target?.closest?.("a.yt-short-card");
+    if (card?.dataset?.videoId) {
+      const img = card.querySelector("img");
+      rememberShortSeed({
+        id: card.dataset.videoId,
+        poster: img?.currentSrc || img?.src || "",
+        title: card.querySelector(".yt-short-title")?.textContent?.trim() || "",
+      });
+      prefetchSeed(card.dataset.videoId);
+      return;
+    }
+    const nav = e.target?.closest?.('a[data-nav="#/shorts"], a[href="#/shorts"]');
+    if (nav) prefetchShortsIdle();
+  };
+  // Capture: seed is remembered before yt-app's click routing runs.
+  document.addEventListener("pointerdown", onIntent, true);
+  document.addEventListener("click", onIntent, true);
+  document.addEventListener("pointerover", (e) => {
+    if (e.target?.closest?.('a[data-nav="#/shorts"], a[href="#/shorts"]')) prefetchShortsIdle();
+  }, true);
+  document.addEventListener("focusin", (e) => {
+    if (e.target?.closest?.('a[data-nav="#/shorts"], a[href="#/shorts"]')) prefetchShortsIdle();
+  }, true);
+  // Module is warmed at idle by yt-app; prefetch the reel feed in
+  // the same idle window so the first sidebar open is instant.
+  const schedule = () => {
+    if (typeof location !== "undefined" && location.hash.startsWith("#/shorts")) return;
+    prefetchShortsIdle();
+  };
+  if (typeof window !== "undefined" && typeof window.requestIdleCallback === "function") {
+    window.requestIdleCallback(schedule, { timeout: 4000 });
+  } else if (typeof setTimeout === "function") {
+    setTimeout(schedule, 1800);
+  }
+}
+installShortsIntent();
+
+/** Cache snapshot for diagnostics/harness. */
+export function shortsCacheStats() {
+  return {
+    feedItems: session.feed?.items.length || 0,
+    feedAgeMs: session.feed ? nowMs() - session.feed.at : null,
+    feedActiveId: session.feed?.activeId || null,
+    streams: session.streams.size,
+    crops: session.crops.size,
+    prefetch: session.prefetch.status,
+  };
+}
+
 /* ------------------------------ mount ----------------------------- */
 
 const MUTE_KEY = "yt.shorts-muted";
@@ -324,95 +882,70 @@ const MUTE_KEY = "yt.shorts-muted";
 export async function mountShortsPlayer(root, deps = {}) {
   const api = deps.youtube || window.youtube;
   const seedId = deps.seedId || "";
-  let items = [];
   let continuation = null;
   let homeToken = null;
   let homeTried = false;
   let activeIndex = 0;
   let destroyed = false;
+  let tornDown = false;
   let loadingMore = false;
   let commentsOpen = false;
   let muted = false;
   try { muted = localStorage.getItem(MUTE_KEY) === "1"; } catch { /* default sound on */ }
 
-  const liked = new Map(); // id -> "like" | "dislike" | null
-  const saved = new Set();
-  const watchPromises = new Map();
-  const detailPromises = new Map();
+  const liked = session.liked;
+  const saved = session.saved;
   const attached = new Set();
 
   // Single audio source: the mini/watch/PiP session pauses the
-  // moment Shorts opens, before the feed even resolves.
+  // moment Shorts opens, before anything resolves.
   pauseSessionAudio();
   claimAudio("shorts");
 
-  const seedPoster = seedId ? posterUrl(normalizeShort({ id: seedId })) : "";
-  root.innerHTML =
-    `<div class="yt-shorts-player yt-shorts-loading"><div class="yt-short-stage">` +
-    (seedPoster
-      ? `<img class="yt-short-poster" src="${escapeHtml(seedPoster)}" data-poster-chain="${escapeHtml(posterCandidates({ id: seedId }).slice(1).join("|"))}" alt="" referrerpolicy="no-referrer" fetchpriority="high" />`
-      : "") +
-    `<div class="yt-short-spinner" role="status" aria-label="Loading Shorts"></div></div></div>`;
-  wirePosterFallback(root.querySelector(".yt-short-poster"), seedId);
-
-  async function homeShorts() {
-    // Fallback only (reel sequence unavailable): Shorts shelves from
-    // the home feed + its continuation, the old grid's source.
-    const page = homeTried && homeToken ? await api.homeContinue(homeToken) : await api.home();
-    homeTried = true;
-    homeToken = page?.continuation || null;
-    const out = [];
-    for (const shelf of page?.shelves || []) {
-      for (const v of shelf.videos || []) {
-        if (v.isShort || shelf.kind === "shorts") out.push(v);
+  /* First paint, synchronously: cached feed if we have one, else
+   * the seed Short (clicked card poster/title), else an id-less
+   * skeleton slide — all in the real player geometry. Feed, watch
+   * and detail resolve in parallel afterwards and merge in place. */
+  const cached = lookupFeed(seedId);
+  let items;
+  let feedPending = true;
+  if (cached) {
+    items = cached.items;
+    continuation = cached.continuation;
+    activeIndex = cached.startIndex;
+    feedPending = !cached.fresh;
+    if (seedId) {
+      // The clicked card poster wins for the seed slide: it is the
+      // image the user just saw, already decoded in cache.
+      const seed = seedItemFor(seedId, deps);
+      const at = items.findIndex((x) => x.id === seedId);
+      if (at >= 0 && seed.thumbnails.length) {
+        items[at] = { ...items[at], thumbnails: seed.thumbnails };
       }
     }
-    return out;
+  } else if (seedId) {
+    items = [seedItemFor(seedId, deps)];
+  } else {
+    items = [normalizeShort({})]; // skeleton placeholder
+  }
+  // Known crops ride into first paint.
+  for (const item of items) {
+    const crop = session.crops.get(item.id);
+    if (crop?.conclusive) { item.cropScale = crop.scale; item.cropOriginY = crop.originY; }
   }
 
-  try {
-    let feed = null;
-    if (typeof api.shortsFeed === "function") {
-      try {
-        feed = await api.shortsFeed(seedId || null, null);
-      } catch (e) {
-        if (!seedId) throw e;
-        feed = { items: [{ id: seedId }], continuation: null };
-      }
-    }
-    if (feed?.items?.length) {
-      items = dedupeAppend([], feed.items);
-      continuation = feed.continuation || null;
-    }
-    if (seedId && !items.some((x) => x.id === seedId)) {
-      items = [{ ...normalizeShort({ id: seedId }) }, ...items];
-    }
-    if (!items.length) {
-      items = dedupeAppend([], await homeShorts());
-      if (seedId && !items.some((x) => x.id === seedId)) {
-        items = [normalizeShort({ id: seedId }), ...items];
-      }
-    }
-  } catch (e) {
-    if (destroyed) return () => {};
-    root.innerHTML = `<div class="yt-page">${errorState({ message: e?.message || "Shorts could not load" })}</div>`;
-    wireStateActions(root, { onRetry: () => mountShortsPlayer(root, deps) });
-    return () => { destroyed = true; };
-  }
-  if (destroyed) return () => {};
-  if (!items.length) {
-    root.innerHTML = `<div class="yt-page">${emptyState({ iconName: "bolt", title: "No Shorts right now", sub: "Shorts from your feed will show up here." })}</div>`;
-    return () => { destroyed = true; };
-  }
-
-  root.innerHTML = renderShortsPlayer(items);
+  root.innerHTML = renderShortsPlayer(items, { startIndex: activeIndex });
   const playerEl = root.querySelector(".yt-shorts-player");
   const feedEl = root.querySelector(".yt-shorts-feed");
   const commentsEl = root.querySelector(".yt-shorts-comments");
   const commentsBody = root.querySelector(".yt-shorts-comments-body");
   const endEl = root.querySelector(".yt-shorts-end");
-  playerEl.dataset.activeIndex = "0";
-  playerEl.dataset.activeId = items[0].id;
+  playerEl.dataset.activeIndex = String(activeIndex);
+  playerEl.dataset.activeId = items[activeIndex]?.id || "";
+  if (feedPending) playerEl.classList.add("yt-shorts-feed-pending");
+  if (activeIndex > 0 && feedEl.clientHeight) {
+    feedEl.scrollTop = activeIndex * feedEl.clientHeight;
+  }
 
   const slides = () => [...feedEl.querySelectorAll(".yt-short-slide")];
   const slideAt = (i) => slides()[i] || null;
@@ -441,6 +974,8 @@ export async function mountShortsPlayer(root, deps = {}) {
     const slide = slideAt(i);
     const item = items[i];
     if (!slide || !item) return;
+    slide.dataset.shortId = item.id;
+    slide.classList.toggle("is-skeleton", !item.id);
     slide.setAttribute("aria-label", item.title || "Short");
     const title = slide.querySelector("[data-short-title]");
     if (title) title.textContent = item.title || "";
@@ -453,10 +988,15 @@ export async function mountShortsPlayer(root, deps = {}) {
     const chip = slide.querySelector(".yt-short-chip");
     const chipData = searchChipFor(item);
     if (chip) {
-      chip.hidden = !chipData;
+      chip.classList.toggle("chip-empty", !chipData);
       if (chipData) {
+        chip.removeAttribute("aria-hidden");
+        chip.removeAttribute("tabindex");
         chip.dataset.query = chipData.query;
         chip.querySelector("span").textContent = chipData.label;
+      } else {
+        chip.setAttribute("aria-hidden", "true");
+        chip.tabIndex = -1;
       }
     }
     const likeCount = slide.querySelector('[data-count="like"]');
@@ -468,84 +1008,121 @@ export async function mountShortsPlayer(root, deps = {}) {
       sub.textContent = item.subscribed ? "Subscribed" : "Subscribe";
       sub.classList.toggle("subscribed", !!item.subscribed);
     }
-    const poster = slide.querySelector(".yt-short-poster");
+    paintRailState(slide, item);
+    // Poster: create when the skeleton gains an item; swap only
+    // when the current one is missing/placeholder — a loaded poster
+    // (clicked card, cached feed) never flickers to another URL.
     const url = posterUrl(item);
-    if (poster && url && poster.getAttribute("src") !== url) {
-      poster.style.visibility = "";
+    let poster = slide.querySelector(".yt-short-poster");
+    if (!poster && url) {
+      poster = document.createElement("img");
+      poster.className = "yt-short-poster";
+      poster.alt = "";
+      poster.referrerPolicy = "no-referrer";
+      poster.decoding = "async";
+      poster.loading = "eager";
+      try { poster.fetchPriority = "high"; } catch { /* ignore */ }
       poster.dataset.posterChain = posterCandidates(item).slice(1).join("|");
       poster.src = url;
+      const stage = slide.querySelector(".yt-short-stage");
+      stage.insertBefore(poster, stage.firstChild);
       const vid = slide.querySelector(".yt-short-video");
-      if (vid) vid.poster = url;
+      if (vid && !vid.poster) vid.poster = url;
+    } else if (poster && url && poster.getAttribute("src") !== url) {
+      const loaded = poster.complete && poster.naturalWidth > 160;
+      if (!loaded) {
+        poster.style.visibility = "";
+        poster.dataset.posterChain = posterCandidates(item).slice(1).join("|");
+        poster.src = url;
+        const vid = slide.querySelector(".yt-short-video");
+        if (vid) vid.poster = url;
+      }
     }
+    slide.classList.toggle("no-poster", !slide.querySelector(".yt-short-poster"));
+    const crop = session.crops.get(item.id);
+    if (crop?.conclusive) applyCrop(slide, item, crop);
   }
 
-  function ensureWatch(item) {
-    if (!watchPromises.has(item.id)) {
-      const p = (async () => {
-        if (typeof api.prefetchWatch === "function" && item.id !== items[activeIndex]?.id) {
-          // Next-Short preload rides the consume-once prefetch cache.
-          try { return await api.prefetchWatch(item.id, 1280, false); } catch { /* watch below */ }
-        }
-        return api.watch(item.id, 1280, false);
-      })();
-      watchPromises.set(item.id, p);
-      p.catch(() => watchPromises.delete(item.id));
-    }
-    return watchPromises.get(item.id);
+  // Stamp the cache only when new feed data merged in; a plain
+  // reopen/scroll must not extend the fresh TTL forever.
+  function syncFeedCache() {
+    storeFeed(seedId, items, continuation, items[activeIndex]?.id || "");
   }
 
-  function ensureDetail(item) {
-    if (typeof api.shortsItem !== "function") return Promise.resolve(null);
-    if (!detailPromises.has(item.id)) {
-      const p = api.shortsItem(item.id).catch(() => null);
-      detailPromises.set(item.id, p);
-    }
-    return detailPromises.get(item.id);
+  function appendSlides(newItems, firstIndex) {
+    if (!newItems.length) return;
+    endEl.insertAdjacentHTML(
+      "beforebegin",
+      newItems.map((item, k) => renderShortSlide(item, { eager: Math.abs(firstIndex + k - activeIndex) <= 1 })).join("")
+    );
+    paintMute();
+    for (let i = firstIndex; i < firstIndex + newItems.length; i++) paintSlideMeta(i);
   }
 
   async function attach(i, { preloadOnly = false } = {}) {
     const item = items[i];
     const slide = slideAt(i);
-    if (!item || !slide || attached.has(item.id)) return;
+    if (!item?.id || !slide || attached.has(item.id)) return;
     attached.add(item.id);
     const video = slide.querySelector(".yt-short-video");
     const audio = slide.querySelector(".yt-short-audio");
     const status = slide.querySelector(".yt-short-status");
     try {
-      const [watch, detail] = await Promise.all([ensureWatch(item), ensureDetail(item)]);
+      const entry = await resolveStream(api, item, { prefetch: preloadOnly });
       if (destroyed) return;
-      items[i] = mergeShortDetail(item, detail, watch);
-      paintSlideMeta(i);
-      const stream = pickShortStream(watch?.streams);
-      if (!stream) throw new Error("No playable stream for this Short");
-      let videoUrl = stream.url;
-      let audioUrl = stream.audioUrl || null;
-      if (typeof api.streamProxy === "function") {
-        try {
-          const proxy = await api.streamProxy(stream);
-          videoUrl = (stream.kind === "hls" ? proxy.hlsUrl || proxy.videoUrl : proxy.videoUrl) || videoUrl;
-          audioUrl = proxy.audioUrl || audioUrl;
-        } catch { /* direct URLs below */ }
+      // Item may have been replaced by a feed merge meanwhile.
+      const at = items.findIndex((x) => x.id === item.id);
+      if (at < 0) return;
+      const seedThumbs = items[at].thumbnails;
+      items[at] = mergeShortDetail(items[at], entry.detail, entry.watch);
+      // Keep the clicked-card poster first when we have one.
+      if (seedThumbs?.length && items[at].id === seedId) items[at].thumbnails = seedThumbs;
+      paintSlideMeta(at);
+      const targetSlide = slideAt(at);
+      let targetVideo = targetSlide.querySelector(".yt-short-video");
+      const targetAudio = targetSlide.querySelector(".yt-short-audio");
+      // Adopt the prefetched/stashed element when it already holds
+      // this stream buffered: first frame is already decoded.
+      const warmed = session.warmed.get(item.id);
+      if (warmed && warmed !== targetVideo
+          && warmed.getAttribute("src") === entry.videoUrl
+          && warmed.readyState >= 2) {
+        warmed.className = "yt-short-video";
+        warmed.loop = true;
+        warmed.playsInline = true;
+        const poster = posterUrl(items[at]);
+        if (poster) warmed.poster = poster;
+        targetVideo.replaceWith(warmed);
+        session.warmed.delete(item.id);
+        targetVideo = warmed;
+        targetSlide.classList.add("has-frame");
+        targetSlide.classList.remove("loading");
       }
-      if (destroyed) return;
-      video.dataset.directSrc = stream.url;
-      video.src = videoUrl;
-      video.muted = muted;
-      video.preload = "auto";
-      if (audioUrl && stream.kind === "dash_pair") {
-        audio.dataset.directSrc = stream.audioUrl || "";
-        audio.src = audioUrl;
-        audio.muted = muted;
-        audio.preload = "auto";
+      targetVideo.dataset.directSrc = entry.directSrc;
+      // crossOrigin only for the loopback proxy (ACAO:*): makes
+      // the frame readable for band detection. Direct googlevideo
+      // must not carry it — no CORS there, load would be refused.
+      if (isProxyMediaUrl(entry.videoUrl)) targetVideo.crossOrigin = "anonymous";
+      else targetVideo.removeAttribute("crossorigin");
+      targetVideo.preload = "auto";
+      if (targetVideo.getAttribute("src") !== entry.videoUrl) targetVideo.src = entry.videoUrl;
+      targetVideo.muted = muted;
+      if (entry.audioUrl && entry.kind === "dash_pair") {
+        targetAudio.dataset.directSrc = entry.directAudioSrc;
+        if (targetAudio.getAttribute("src") !== entry.audioUrl) targetAudio.src = entry.audioUrl;
+        targetAudio.muted = muted;
+        targetAudio.preload = "auto";
       } else {
-        audio.removeAttribute("src");
+        targetAudio.removeAttribute("src");
       }
-      if (status) status.hidden = true;
+      const targetStatus = targetSlide.querySelector(".yt-short-status");
+      if (targetStatus) targetStatus.hidden = true;
+      watchFirstFrame(targetSlide, targetVideo, item.id);
       // Became active while the payload resolved (fast scroll onto
       // a preloading slide): play now — the preloadOnly flag from
       // the first call must not leave it paused on its poster.
-      if (i === activeIndex) playSlide(i);
-      else { video.pause(); audio.pause(); }
+      if (at === activeIndex) playSlide(at);
+      else { targetVideo.pause(); targetAudio.pause(); }
     } catch (e) {
       attached.delete(item.id);
       slide.classList.remove("loading");
@@ -557,6 +1134,21 @@ export async function mountShortsPlayer(root, deps = {}) {
           `<button type="button" class="yt-short-retry" data-short-action="retry">Retry</button>`;
       }
     }
+  }
+
+  /** Crossfade poster -> video on the first presented frame, same
+   *  box, same crop transform. rVFC where available, else the
+   *  `playing` handler below. */
+  function watchFirstFrame(slide, video, id) {
+    if (typeof video.requestVideoFrameCallback !== "function") return;
+    video.requestVideoFrameCallback(() => {
+      if (destroyed || slide.dataset.shortId !== id) return;
+      slide.classList.add("has-frame");
+      slide.classList.remove("loading");
+      const item = items.find((x) => x.id === id);
+      const crop = analyzeVideoCrop(item, video);
+      if (crop) applyCrop(slide, item, crop);
+    });
   }
 
   function pauseSlide(slide) {
@@ -599,8 +1191,53 @@ export async function mountShortsPlayer(root, deps = {}) {
     }
   }
 
+  function analyzeAround(i) {
+    for (const k of [i, i + 1]) {
+      const item = items[k];
+      if (!item?.id) continue;
+      const known = session.crops.get(item.id);
+      if (known?.conclusive) {
+        const slide = slideAt(k);
+        if (slide) applyCrop(slide, item, known);
+        continue;
+      }
+      analyzeShortCrop(item).then((crop) => {
+        if (destroyed || !crop) return;
+        const at = items.findIndex((x) => x.id === item.id);
+        const slide = at >= 0 ? slideAt(at) : null;
+        if (slide && slide.dataset.shortId === item.id) applyCrop(slide, items[at], crop);
+      });
+    }
+  }
+
+  function preloadAround(i) {
+    for (const k of [i + 1, i + 2]) {
+      if (!items[k]?.id) continue;
+      const nextPoster = slideAt(k)?.querySelector(".yt-short-poster");
+      if (nextPoster) { nextPoster.loading = "eager"; nextPoster.fetchPriority = "high"; }
+      warmPoster(posterUrl(items[k]), "high");
+      attach(k, { preloadOnly: true });
+    }
+    analyzeAround(i);
+  }
+
+  async function homeShorts() {
+    // Fallback only (reel sequence unavailable): Shorts shelves from
+    // the home feed + its continuation, the old grid's source.
+    const page = homeTried && homeToken ? await api.homeContinue(homeToken) : await api.home();
+    homeTried = true;
+    homeToken = page?.continuation || null;
+    const out = [];
+    for (const shelf of page?.shelves || []) {
+      for (const v of shelf.videos || []) {
+        if (v.isShort || shelf.kind === "shorts") out.push(v);
+      }
+    }
+    return out;
+  }
+
   async function loadMore() {
-    if (loadingMore || destroyed) return;
+    if (loadingMore || destroyed || feedPending) return;
     if (!continuation && !homeToken && homeTried) {
       if (endEl) {
         endEl.hidden = false;
@@ -624,17 +1261,17 @@ export async function mountShortsPlayer(root, deps = {}) {
       if (added.length) {
         const firstNew = items.length;
         items = [...items, ...added];
-        endEl.insertAdjacentHTML("beforebegin", added.map((item, k) => renderShortSlide(item, { eager: firstNew + k <= activeIndex + 1 })).join(""));
-        paintMute();
-        for (let i = firstNew; i < items.length; i++) paintSlideMeta(i);
+        appendSlides(added, firstNew);
+        syncFeedCache();
       } else if (!continuation) {
         // Sequence exhausted: one home-feed sweep, then the end.
         if (!homeTried || homeToken) {
           const more = dedupeAppend(items, await homeShorts());
           if (more.length) {
+            const firstNew = items.length;
             items = [...items, ...more];
-            endEl.insertAdjacentHTML("beforebegin", more.map((item) => renderShortSlide(item, { eager: true })).join(""));
-            paintMute();
+            appendSlides(more, firstNew);
+            syncFeedCache();
           }
         }
       }
@@ -656,14 +1293,17 @@ export async function mountShortsPlayer(root, deps = {}) {
       if (idx !== next) pauseSlide(slide);
     });
     playerEl.dataset.activeIndex = String(next);
-    playerEl.dataset.activeId = items[next].id;
+    playerEl.dataset.activeId = items[next]?.id || "";
+    if (session.feed && items[next]?.id) session.feed.activeId = items[next].id;
     if (scroll) {
       const reduce = window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches;
       feedEl.scrollTo({ top: next * feedEl.clientHeight, behavior: reduce ? "auto" : "smooth" });
     }
-    try {
-      history.replaceState(null, "", `#/shorts/${items[next].id}`);
-    } catch { /* harness without history */ }
+    if (items[next]?.id) {
+      try {
+        history.replaceState(null, "", `#/shorts/${items[next].id}`);
+      } catch { /* harness without history */ }
+    }
     paintNav();
     const incoming = slideAt(next)?.querySelector(".yt-short-video");
     slideAt(next)?.classList.toggle(
@@ -672,36 +1312,130 @@ export async function mountShortsPlayer(root, deps = {}) {
     );
     attach(next);
     playSlide(next);
-    // Preload the next Short: payload + stream buffered (preload=
-    // auto in attach) + poster eager, so scroll-to-next paints a
-    // poster/spinner instantly and usually plays from buffer.
-    for (const k of [next + 1, next + 2]) {
-      if (!items[k]) continue;
-      const nextPoster = slideAt(k)?.querySelector(".yt-short-poster");
-      if (nextPoster) { nextPoster.loading = "eager"; nextPoster.fetchPriority = "high"; }
-      attach(k, { preloadOnly: true });
-    }
-    if (next >= items.length - 3) loadMore();
+    preloadAround(next);
+    if (!feedPending && next >= items.length - 3) loadMore();
     if (commentsOpen && changed) openComments();
   }
 
   const goTo = (i) => setActive(i, { scroll: true });
 
+  /* ------------------------- feed resolution ----------------------- */
+  /* Runs beside attach(), never before first paint. Merges into
+   * the painted DOM: skeleton slide becomes the first Short in
+   * place, seed slide stays put, cached slides only gain appends. */
+  async function resolveFeed() {
+    let feedItems = [];
+    let feedContinuation = null;
+    let feedError = null;
+    if (typeof api.shortsFeed === "function") {
+      try {
+        // A seedless prefetch already in flight may contain the
+        // seed: join it instead of starting a second seeded fetch.
+        if (seedId && session.feedPromises.has("") && !session.feedPromises.has(seedId)) {
+          const prefetched = await session.feedPromises.get("").catch(() => null);
+          if (prefetched?.items?.some((x) => x.id === seedId)) {
+            feedItems = prefetched.items;
+            feedContinuation = prefetched.continuation;
+          }
+        }
+        if (!feedItems.length) {
+          const feed = await fetchFeedShared(api, seedId);
+          feedItems = feed.items;
+          feedContinuation = feed.continuation;
+        }
+      } catch (e) {
+        feedError = e;
+      }
+    }
+    if (destroyed) return;
+    if (!feedItems.length && !cached) {
+      // Reel sequence empty/unavailable: home shelves fallback,
+      // unless a seed is already playing on its own.
+      try {
+        feedItems = dedupeAppend([], await homeShorts());
+      } catch (e) {
+        feedError = feedError || e;
+      }
+      if (destroyed) return;
+    }
+    feedPending = false;
+    playerEl.classList.remove("yt-shorts-feed-pending");
+
+    if (!feedItems.length) {
+      if (items.some((x) => x.id)) {
+        // Seed/cache keeps playing; sequence just has no tail.
+        // Cache the seed-only feed, but do not restamp a stale
+        // cache whose refresh came back empty.
+        continuation = continuation || null;
+        if (!cached) syncFeedCache();
+        paintNav();
+        preloadAround(activeIndex);
+        return;
+      }
+      teardown();
+      if (feedError) {
+        root.innerHTML = `<div class="yt-page">${errorState({ message: feedError?.message || "Shorts could not load" })}</div>`;
+        wireStateActions(root, { onRetry: () => mountShortsPlayer(root, deps) });
+      } else {
+        root.innerHTML = `<div class="yt-page">${emptyState({ iconName: "bolt", title: "No Shorts right now", sub: "Shorts from your feed will show up here." })}</div>`;
+      }
+      return;
+    }
+
+    continuation = feedContinuation || continuation;
+    if (!items[0]?.id) {
+      // Skeleton placeholder becomes the first Short in place:
+      // same stage/rail/bottom boxes, poster inserted, stream
+      // attach starts now (prefetch may already have resolved it).
+      items[0] = feedItems[0];
+      paintSlideMeta(0);
+      const added = dedupeAppend(items, feedItems.slice(1));
+      if (added.length) {
+        items = [...items, ...added];
+        appendSlides(added, 1);
+      }
+      syncFeedCache();
+      setActive(0);
+      return;
+    }
+    // Seed or cached paint: refresh the seed's metadata from the
+    // feed copy, append only what is new, never touch the active
+    // slide's poster/stream.
+    const seedAt = seedId ? items.findIndex((x) => x.id === seedId) : -1;
+    const feedSeed = seedId ? feedItems.find((x) => x.id === seedId) : null;
+    if (seedAt >= 0 && feedSeed) {
+      const thumbs = items[seedAt].thumbnails;
+      items[seedAt] = mergeShortDetail(items[seedAt], feedSeed, null);
+      if (thumbs?.length) items[seedAt].thumbnails = thumbs;
+      paintSlideMeta(seedAt);
+    }
+    const added = dedupeAppend(items, feedItems);
+    if (added.length) {
+      const firstNew = items.length;
+      items = [...items, ...added];
+      appendSlides(added, firstNew);
+    }
+    syncFeedCache();
+    paintNav();
+    preloadAround(activeIndex);
+    if (activeIndex >= items.length - 3) loadMore();
+  }
+
   /* ---------------------------- comments --------------------------- */
   async function openComments() {
+    const item = items[activeIndex];
+    if (!item?.id) return;
     commentsOpen = true;
     commentsEl.hidden = false;
     playerEl.classList.add("comments-open");
-    const item = items[activeIndex];
     commentsBody.innerHTML = `<div class="cmt-loading"><span class="spinner"></span>Loading comments…</div>`;
     // Detail/watch may still be landing; wait for the token.
-    const [watch, detail] = await Promise.all([
-      ensureWatch(item).catch(() => null),
-      ensureDetail(item),
-    ]);
+    const entry = await resolveStream(api, item).catch(() => null);
     if (destroyed || !commentsOpen || items[activeIndex]?.id !== item.id) return;
-    items[activeIndex] = mergeShortDetail(item, detail, watch);
-    paintSlideMeta(activeIndex);
+    if (entry) {
+      items[activeIndex] = mergeShortDetail(item, entry.detail, entry.watch);
+      paintSlideMeta(activeIndex);
+    }
     const token = items[activeIndex].commentsContinuation;
     if (!token) {
       commentsBody.innerHTML = `<div class="cmt"><div class="cmt-empty">Comments are turned off or unavailable for this Short.</div></div>`;
@@ -736,6 +1470,7 @@ export async function mountShortsPlayer(root, deps = {}) {
   }
 
   function paintRailState(slide, item) {
+    if (!slide || !item) return;
     const stateFor = liked.get(item.id) || null;
     slide.querySelector('[data-short-action="like"]')?.classList.toggle("on", stateFor === "like");
     slide.querySelector('[data-short-action="dislike"]')?.classList.toggle("on", stateFor === "dislike");
@@ -755,10 +1490,14 @@ export async function mountShortsPlayer(root, deps = {}) {
       paintMute();
       return;
     }
+    if (!item.id) return; // skeleton: nothing to act on yet
     if (action === "retry") {
       slide.classList.add("loading");
-      api.invalidateWatch?.(item.id);
-      watchPromises.delete(item.id);
+      const status = slide.querySelector(".yt-short-status");
+      if (status) status.hidden = true;
+      delete slide.dataset.streamRetried;
+      invalidateStream(api, item.id);
+      attached.delete(item.id);
       attach(i);
       return;
     }
@@ -871,39 +1610,10 @@ export async function mountShortsPlayer(root, deps = {}) {
     }
   });
 
-  // Baked letterbox bands: sample one frame's row variance and
-  // scale the stage media to crop low-detail top/bottom bands.
-  // Tainted canvas (direct googlevideo) just keeps scale 1.
-  const bandChecked = new Set();
-  function applyBandCrop(slide, video) {
-    const id = slide?.dataset.shortId || "";
-    if (!id || bandChecked.has(id) || !video.videoWidth) return;
-    bandChecked.add(id);
-    try {
-      const c = document.createElement("canvas");
-      c.width = 36; c.height = 64;
-      const ctx = c.getContext("2d", { willReadFrequently: true });
-      ctx.drawImage(video, 0, 0, 36, 64);
-      const data = ctx.getImageData(0, 0, 36, 64).data;
-      const variances = [];
-      for (let y = 0; y < 64; y++) {
-        let sum = 0, sq = 0;
-        for (let x = 0; x < 36; x++) {
-          const i = (y * 36 + x) * 4;
-          const lum = 0.2126 * data[i] + 0.7152 * data[i + 1] + 0.0722 * data[i + 2];
-          sum += lum; sq += lum * lum;
-        }
-        const mean = sum / 36;
-        variances.push(sq / 36 - mean * mean);
-      }
-      const scale = cropScaleFromRowVariance(variances);
-      if (scale > 1.02) slide.style.setProperty("--short-crop", String(scale));
-    } catch { /* keep uncropped */ }
-  }
-
-  // Poster/spinner state: poster covers the black video element
-  // until the first `playing`, spinner shows while loading or
-  // stalled (waiting), never over a deliberate pause.
+  // Poster/spinner state: poster covers the video element until
+  // the first presented frame crossfades over it in the same box;
+  // spinner shows while loading or stalled (delayed in CSS so a
+  // cached open never flashes it), never over a deliberate pause.
   const onMediaState = (e) => {
     const video = e.target;
     if (!video.classList?.contains("yt-short-video")) return;
@@ -912,7 +1622,9 @@ export async function mountShortsPlayer(root, deps = {}) {
     if (e.type === "playing") {
       slide.classList.add("has-frame");
       slide.classList.remove("loading");
-      applyBandCrop(slide, video);
+      const item = items[slides().indexOf(slide)];
+      const crop = analyzeVideoCrop(item, video);
+      if (crop) applyCrop(slide, item, crop);
     } else if (e.type === "waiting" || e.type === "stalled") {
       if (slide.classList.contains("active") && !video.paused) slide.classList.add("loading");
     } else if (e.type === "pause") {
@@ -923,7 +1635,7 @@ export async function mountShortsPlayer(root, deps = {}) {
     feedEl.addEventListener(type, onMediaState, true);
   }
 
-  // Progress + audio drift + direct-URL fallback, delegated.
+  // Progress + audio drift, delegated.
   feedEl.addEventListener(
     "timeupdate",
     (e) => {
@@ -945,22 +1657,25 @@ export async function mountShortsPlayer(root, deps = {}) {
     },
     true
   );
+  const advancePoster = (el) => {
+    const chain = (el.dataset.posterChain || "").split("|").filter(Boolean);
+    const next = chain.shift();
+    if (next) {
+      el.dataset.posterChain = chain.join("|");
+      el.src = next;
+      const video = el.closest(".yt-short-slide")?.querySelector(".yt-short-video");
+      if (video) video.poster = next;
+    } else {
+      el.style.visibility = "hidden";
+      el.closest(".yt-short-slide")?.classList.add("no-poster");
+    }
+  };
   feedEl.addEventListener(
     "load",
     (e) => {
       const el = e.target;
       if (!el.classList?.contains("yt-short-poster")) return;
-      if (!(el.naturalWidth > 0 && el.naturalWidth <= 160 && el.naturalHeight <= 120)) return;
-      const chain = (el.dataset.posterChain || "").split("|").filter(Boolean);
-      const next = chain.shift();
-      if (next) {
-        el.dataset.posterChain = chain.join("|");
-        el.src = next;
-        const video = el.closest(".yt-short-slide")?.querySelector(".yt-short-video");
-        if (video) video.poster = next;
-      } else {
-        el.style.visibility = "hidden";
-      }
+      if (el.naturalWidth > 0 && el.naturalWidth <= 160 && el.naturalHeight <= 120) advancePoster(el);
     },
     true
   );
@@ -969,16 +1684,7 @@ export async function mountShortsPlayer(root, deps = {}) {
     (e) => {
       const el = e.target;
       if (el.classList?.contains("yt-short-poster")) {
-        const chain = (el.dataset.posterChain || "").split("|").filter(Boolean);
-        const next = chain.shift();
-        if (next) {
-          el.dataset.posterChain = chain.join("|");
-          el.src = next;
-          const video = el.closest(".yt-short-slide")?.querySelector(".yt-short-video");
-          if (video) video.poster = next;
-        } else {
-          el.style.visibility = "hidden";
-        }
+        advancePoster(el);
         return;
       }
       if (el.classList?.contains("yt-short-ava")) {
@@ -989,11 +1695,25 @@ export async function mountShortsPlayer(root, deps = {}) {
         return;
       }
       if (!el.classList?.contains("yt-short-video") && !el.classList?.contains("yt-short-audio")) return;
+      const slide = el.closest(".yt-short-slide");
+      const item = items[slides().indexOf(slide)];
       const direct = el.dataset.directSrc;
       if (direct && el.getAttribute("src") !== direct) {
+        // Proxy URL failed: direct URL, and direct must not carry
+        // crossOrigin (googlevideo has no CORS).
+        el.removeAttribute("crossorigin");
         el.src = direct;
-        const slide = el.closest(".yt-short-slide");
         if (slide?.classList.contains("active")) playSlide(slides().indexOf(slide));
+        return;
+      }
+      // Direct (or cached) URL failed too: drop the cached
+      // resolution and re-resolve once — an expired stream URL
+      // must not wedge the Short until manual retry.
+      if (item?.id && slide && !slide.dataset.streamRetried) {
+        slide.dataset.streamRetried = "1";
+        invalidateStream(api, item.id);
+        attached.delete(item.id);
+        attach(slides().indexOf(slide));
       }
     },
     true
@@ -1073,24 +1793,48 @@ export async function mountShortsPlayer(root, deps = {}) {
   };
   window.addEventListener(AUDIO_OWNER_EVENT, onAudioOwner);
 
-  paintMute();
-  items.forEach((_, i) => paintSlideMeta(i));
-  setActive(0);
-  feedEl.focus?.({ preventScroll: true });
-
-  return () => {
+  function teardown() {
+    if (tornDown) return;
+    tornDown = true;
     destroyed = true;
     window.removeEventListener("keydown", onKey);
     window.removeEventListener(AUDIO_OWNER_EVENT, onAudioOwner);
     observer?.disconnect();
     mutation?.disconnect();
     clearTimeout(scrollTimer);
-    slides().forEach((slide) => {
+    // Keep the session cache (feed/streams/crops) for reopen; only
+    // this mount's media elements stop. Remember where we were.
+    if (session.feed && items[activeIndex]?.id) {
+      session.feed.activeId = items[activeIndex].id;
+      session.feed.items = items.slice();
+      session.feed.continuation = continuation;
+    }
+    slides().forEach((slide, idx) => {
       pauseSlide(slide);
-      slide.querySelectorAll("video, audio").forEach((el) => {
-        el.removeAttribute("src");
-        el.load?.();
-      });
+      const video = slide.querySelector(".yt-short-video");
+      const item = items[idx];
+      // Stash the active (and next) element with its buffer and
+      // position: reopening resumes the same Short with no reload.
+      if (item?.id && video?.getAttribute("src") && video.readyState >= 2
+          && Math.abs(idx - activeIndex) <= 1) {
+        stashWarmed(item.id, video);
+      } else if (video) {
+        video.removeAttribute("src");
+        video.load?.();
+      }
+      const audio = slide.querySelector(".yt-short-audio");
+      if (audio) {
+        audio.removeAttribute("src");
+        audio.load?.();
+      }
     });
-  };
+  }
+
+  paintMute();
+  items.forEach((_, i) => paintSlideMeta(i));
+  setActive(activeIndex);
+  feedEl.focus?.({ preventScroll: true });
+  if (feedPending) resolveFeed();
+
+  return teardown;
 }

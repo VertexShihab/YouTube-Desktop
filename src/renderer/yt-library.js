@@ -23,6 +23,7 @@ import {
   emptyState,
   errorState,
   wireStateActions,
+  getPosition,
   isOfflineError,
   paintPage,
   toast,
@@ -131,7 +132,7 @@ export function renderLibraryTab(library, tab) {
   }
   const videos = Array.isArray(lib[active]) ? lib[active] : [];
   return videos.length
-    ? `<div class="yt-grid" id="yt-section-grid">${videos.map((v, i) => renderVideoCard(v, { eager: i < 4 })).join("")}</div>`
+    ? `<div class="yt-grid" id="yt-section-grid">${videos.map((v, i) => renderVideoCard(v, { eager: i < 4, href: active === "history" ? historyResumeHref(v) : undefined })).join("")}</div>`
     : emptyState({ iconName: sectionMeta(active).iconName, title: TAB_EMPTY[active][0], sub: TAB_EMPTY[active][1] });
 }
 
@@ -208,12 +209,24 @@ export function filterHistoryGroups(groups, query) {
     .filter((g) => g.videos.length);
 }
 
+/** History intent resumes: local saved position wins, else the
+ *  account resumeProgress. Near-finished/unknown starts at 0.
+ *  Feed/search/up-next cards never carry ?t= (fresh click). */
+export function historyResumeHref(video, localT) {
+  const v = video || {};
+  const local = Number(localT ?? getPosition(v.id)?.t) || 0;
+  const p = typeof v.resumeProgress === "number" ? v.resumeProgress : 0;
+  const t = local > 0 ? Math.floor(local)
+    : p > 0.02 && p < 0.95 && v.durationSecs ? Math.floor(p * v.durationSecs) : 0;
+  return `#/watch/${escapeHtml(v.id || "")}${t > 0 ? `?t=${t}` : ""}`;
+}
+
 function renderHistoryItem(video, removeTokens, eager) {
   const token = removeTokens?.[video.id];
   const search = `${video.title || ""} ${video.channelName || ""}`.toLowerCase();
   return (
     `<div class="yt-history-item" data-history-id="${escapeHtml(video.id)}" data-search="${escapeHtml(search)}">` +
-    renderVideoCard(video, { eager }) +
+    renderVideoCard(video, { eager, href: historyResumeHref(video) }) +
     (token
       ? `<button type="button" class="yt-history-remove" data-remove-history="${escapeHtml(video.id)}" data-feedback-token="${escapeHtml(token)}" aria-label="Remove from watch history" title="Remove from watch history">${icon("close", 15)}</button>`
       : "") +
@@ -483,7 +496,7 @@ function sectionBody(tab, page) {
   }
   const videos = page.videos || [];
   return videos.length
-    ? `<div class="yt-grid" id="yt-section-grid">${videos.map((v, i) => renderVideoCard(v, { eager: i < 4 })).join("")}</div>`
+    ? `<div class="yt-grid" id="yt-section-grid">${videos.map((v, i) => renderVideoCard(v, { eager: i < 4, href: tab === "history" ? historyResumeHref(v) : undefined })).join("")}</div>`
     : emptyState({ iconName: sectionMeta(tab).iconName, title: TAB_EMPTY[tab][0], sub: TAB_EMPTY[tab][1] });
 }
 

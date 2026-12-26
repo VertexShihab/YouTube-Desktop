@@ -1499,7 +1499,9 @@ async function recoverPlayback(session, slot, api, manual, cause) {
     return;
   }
   session._recoverTries = tries + 1;
-  const at = p.video.currentTime || session.startAt || 0;
+  // Before first frame the element may still hold the previous
+  // video's position; recovery must not seek the new video there.
+  const at = p.hasPlayed ? p.video.currentTime || 0 : session.startAt || 0;
   const wasPlaying = !p.video.paused || !p.hasPlayed;
   loadStageShow("Stream refused, reloading…");
   try {
@@ -1528,20 +1530,40 @@ async function recoverPlayback(session, slot, api, manual, cause) {
   }
 }
 
+/**
+ * Where a (re)opened session starts. startAt is authoritative:
+ * Continue/history/crash/PiP intent carries ?t=, a fresh
+ * feed/search/up-next click carries 0 and starts at 0 — even
+ * when the same video is live in the mini player at 0:14.
+ * Only keepPosition (mini expand / back-to-player) keeps the
+ * live position. Pure; tested per entry point.
+ */
+export function resolveSessionStart(session, currentTime = 0) {
+  const s = session || {};
+  const startAt = Math.max(0, Number(s.startAt) || 0);
+  if (s.keepPosition) {
+    return {
+      seek: startAt > 0 && Math.abs((Number(currentTime) || 0) - startAt) > 2 ? startAt : null,
+      play: typeof s.resumePlay === "boolean" ? s.resumePlay : null,
+    };
+  }
+  return { seek: startAt, play: typeof s.resumePlay === "boolean" ? s.resumePlay : true };
+}
+
 export async function openSession(session, slot) {
   const p = build();
   if (p.session && p.session.videoId === session.videoId && p.engine && !p.pipOut && !p.playbackFailed) {
-    // Same video (mini expand / back to watch) and the stream is
-    // healthy: keep it. A failed stream never survives a reopen —
-    // the caller just fetched fresh streams, use those.
+    // Same video and the stream is healthy: keep it. A failed
+    // stream never survives a reopen — the caller just fetched
+    // fresh streams, use those. Position follows intent
+    // (resolveSessionStart): fresh click restarts at 0.
     p.session = { ...p.session, ...session };
     if (p.mini) leaveMiniToSlot(slot);
     else { slot.append(p.root); p.root.classList.add("watch-page"); p.root.hidden = false; }
-    if (session.startAt > 0 && Math.abs((p.video.currentTime || 0) - session.startAt) > 2) {
-      seekTo(session.startAt);
-    }
-    if (session.resumePlay === true && p.video.paused) p.video.play().catch(() => {});
-    if (session.resumePlay === false && !p.video.paused) p.video.pause();
+    const start = resolveSessionStart(session, p.video.currentTime || 0);
+    if (start.seek != null) seekTo(start.seek);
+    if (start.play === true && p.video.paused) p.video.play().catch(() => {});
+    if (start.play === false && !p.video.paused) p.video.pause();
     paintTitles();
     paintPlay();
     wake();
@@ -1581,6 +1603,7 @@ export async function openSession(session, slot) {
   const api = session.youtube || window.youtube;
   p.engine = await attachPlayer(p.video, null, session.streams, {
     youtube: api,
+    startAt: session.startAt || 0,
     audioTracks: session.audioTracks || [],
     selectedAudioTrackId: session.selectedAudioTrackId || null,
     storyboard: session.storyboard || null,

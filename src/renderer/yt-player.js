@@ -1043,7 +1043,7 @@ export async function attachPlayer(videoEl, audioEl, streams, opts) {
     if (stopped) return;
     mseFailed = true;
     destroyMse();
-    const t = videoEl.currentTime || 0;
+    const t = firstFrameSeen ? videoEl.currentTime || 0 : Number(opts.startAt) || 0;
     const wasPlaying = !videoEl.paused && !videoEl.ended;
     try {
       if (attemptId != null) {
@@ -1401,7 +1401,7 @@ export async function attachPlayer(videoEl, audioEl, streams, opts) {
     }
     destroyMse();
     videoEl.addEventListener("loadedmetadata", () => {
-      if (resumeAt > 0) seekBoth(resumeAt);
+      seekBoth(resumeAt); // explicit, incl. 0: reused element must not keep the last video's position
       if (resumePlay) tryPlay();
     }, { once: true });
     if (stream.kind === "hls") {
@@ -2075,7 +2075,7 @@ export async function attachPlayer(videoEl, audioEl, streams, opts) {
     ? setInterval(() => { checkStall().catch(() => {}); }, 1000)
     : null;
 
-  await load(currentStream);
+  await load(currentStream, { resumeAt: Number(opts.startAt) || 0 });
   mountExtras();
 
   return {
