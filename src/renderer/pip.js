@@ -12,6 +12,16 @@ import { attachPlayer, qualityOptions } from "./yt-player.js";
 import { escapeHtml, formatDuration } from "./yt-state.js";
 import { liftCues, cueStyleCss, sponsorCategories, segmentEnabled, queueStep, SPEEDS } from "./yt-chrome.js";
 
+// PiP is its own window (boot.js does not load here): same native
+// context-menu suppression as the main window, text fields exempt.
+document.addEventListener("contextmenu", (e) => {
+  const t = e.target;
+  const textField = t?.closest?.(
+    'textarea, [contenteditable="true"], input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="color"]):not([type="file"]):not([type="button"]):not([type="submit"]):not([type="reset"])'
+  );
+  if (!t?.isContentEditable && !textField) e.preventDefault();
+});
+
 const $ = (id) => document.getElementById(id);
 const video = $("pip-video");
 

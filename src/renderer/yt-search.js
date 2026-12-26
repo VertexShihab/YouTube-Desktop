@@ -4,11 +4,11 @@
 // narrow what is already loaded instead of pretending to re-query.
 
 import { escapeHtml, formatDuration, formatViews, bestThumbnail } from "./yt-state.js";
-import { registerCardVideo, wireCardMenus, applyDeArrow, thumbImg, isLiveVideo } from "./yt-home.js";
+import { registerCardVideo, wireCardMenus, applyDeArrow, thumbImg, isLiveVideo, channelAvatar } from "./yt-home.js";
 import { icon } from "./icons.js";
 import {
   initialDisc,
-  skeletonRowsPage,
+  avatarSizedVariant,
   emptyState,
   errorState,
   wireStateActions,
@@ -17,12 +17,13 @@ import {
 } from "./yt-shell.js";
 
 /** A channel result row. */
-export function renderChannelCard(channel) {
+export function renderChannelCard(channel, opts = {}) {
   const c = channel || {};
   const thumb = bestThumbnail(c.thumbnails, 200);
+  const retry = thumb ? avatarSizedVariant(thumb, 176) : "";
   return (
     `<a class="yt-channel-card" href="#/channel/${escapeHtml(c.id)}" data-channel-id="${escapeHtml(c.id)}" data-result-kind="channels">` +
-    `<div class="yt-avatar">` + (thumb ? `<img src="${escapeHtml(thumb)}" alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer" />` : initialDisc(c.title, "yt-initial yt-initial-lg")) + `</div>` +
+    `<div class="yt-avatar">` + (thumb ? `<img class="yt-chan-ava yt-avatar-img" src="${escapeHtml(thumb)}"${retry && retry !== thumb ? ` data-avatar-retry="${escapeHtml(retry)}"` : ""} data-avatar-name="${escapeHtml(c.title || "")}" alt="" loading="${opts.eager ? "eager" : "lazy"}" decoding="async" referrerpolicy="no-referrer" />` : initialDisc(c.title, "yt-initial yt-initial-lg")) + `</div>` +
     `<div class="yt-channel-info">` +
     `<div class="yt-card-title">${escapeHtml(c.title || "")}</div>` +
     `<div class="yt-card-meta">${escapeHtml(c.handle || "")}${c.subscribers ? ` · ${escapeHtml(c.subscribers)}` : ""}</div>` +
@@ -32,13 +33,13 @@ export function renderChannelCard(channel) {
 }
 
 /** A playlist result card. */
-export function renderPlaylistCard(playlist) {
+export function renderPlaylistCard(playlist, opts = {}) {
   const p = playlist || {};
   const thumb = bestThumbnail(p.thumbnails, 480);
   return (
     `<a class="yt-playlist-card" href="#/playlist/${escapeHtml(p.id)}" data-playlist-id="${escapeHtml(p.id)}" data-result-kind="playlists">` +
     `<div class="yt-card-thumb">` +
-    (thumb ? `<img src="${escapeHtml(thumb)}" alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer" />` : `<div class="yt-card-thumb-empty"></div>`) +
+    (thumb ? `<img src="${escapeHtml(thumb)}" alt="" loading="${opts.eager ? "eager" : "lazy"}"${opts.eager ? ` fetchpriority="high"` : ""} decoding="async" referrerpolicy="no-referrer" />` : `<div class="yt-card-thumb-empty"></div>`) +
     `<span class="yt-card-dur">${escapeHtml(String(p.videoCount || 0))} videos</span>` +
     `</div>` +
     `<div class="yt-card-body">${initialDisc(p.author)}<div class="yt-card-text">` +
@@ -60,14 +61,14 @@ export function renderVideoRow(video, opts = {}) {
   return (
     `<a class="yt-row-item" href="#/watch/${escapeHtml(v.id)}" data-video-id="${escapeHtml(v.id)}" data-result-kind="videos">` +
     `<div class="yt-card-thumb">` +
-    (thumbImg(v, thumb, { portrait: !!v.isShort, eager: !!opts.eager }) || `<div class="yt-card-thumb-empty"></div>`) +
+    (thumbImg(v, thumb, { portrait: !!v.isShort, eager: !!opts.eager, priority: !!opts.priority }) || `<div class="yt-card-thumb-empty"></div>`) +
     (dur ? `<span class="yt-card-dur${live ? " live" : ""}">${escapeHtml(dur)}</span>` : "") +
     `</div>` +
     `<div class="yt-row-info">` +
     `<div class="yt-card-title">${escapeHtml(v.title || "")}</div>` +
     (meta ? `<div class="yt-card-meta">${escapeHtml(meta)}</div>` : "") +
     (v.channelName
-      ? `<div class="yt-row-channel">${initialDisc(v.channelName, "yt-initial yt-initial-sm")}<span>${escapeHtml(v.channelName)}</span></div>`
+      ? `<div class="yt-row-channel">${channelAvatar(v, "yt-row-ava", { eager: !!opts.eager })}<span>${escapeHtml(v.channelName)}</span></div>`
       : "") +
     (v.description ? `<div class="yt-card-meta yt-clamp-2">${escapeHtml(v.description)}</div>` : "") +
     `</div><button type="button" class="yt-card-menu yt-row-menu" data-card-menu="${escapeHtml(v.id)}" aria-label="More actions" aria-haspopup="menu">${icon("more", 18)}</button></a>`
@@ -242,9 +243,9 @@ export function renderSearchPage(page, query, filters = {}) {
     ? `<div class="yt-correction">Showing results for: <strong>${escapeHtml(corrections[0])}</strong></div>`
     : "";
   const results = []
-    .concat(channels.map(renderChannelCard))
-    .concat(videos.map((v, i) => renderVideoRow(v, { eager: i < 3 })))
-    .concat(playlists.map((pl) => renderPlaylistCard(pl)))
+    .concat(channels.map((c, i) => renderChannelCard(c, { eager: i < 2 })))
+    .concat(videos.map((v, i) => renderVideoRow(v, { eager: i < 8, priority: i < 3 })))
+    .concat(playlists.map((pl, i) => renderPlaylistCard(pl, { eager: i < 2 })))
     .join("");
   const counts = { all: videos.length + channels.length + playlists.length, videos: videos.length, channels: channels.length, playlists: playlists.length };
   const quick = `<div class="yt-chips" role="tablist">${SEARCH_FILTERS.filter((x) => x.key === "all" || counts[x.key] > 0)
@@ -273,6 +274,78 @@ export function renderSearchPage(page, query, filters = {}) {
   );
 }
 
+
+/** Search preload skeleton at the exact results geometry: title,
+    Filters bar, quick chips, then rows with a 246px 16:9 thumb and
+    title/meta/channel/description lines. The old generic rows page
+    had an 82px-tall thumb (AniFam poster height leaking through
+    .sk-thumb) and no filter/chip reserve, so results landing
+    shoved everything down and the preload read as blank white
+    boxes in light theme. */
+export function skeletonSearchPage(query = "") {
+  const row =
+    `<div class="yt-row-item sk yt-search-sk-row" aria-hidden="true">` +
+    `<div class="sk-thumb sk-row-thumb"></div>` +
+    `<div class="yt-row-info yt-search-sk-info">` +
+    `<div class="sk-line yt-sk-title"></div><div class="sk-line yt-sk-title2"></div>` +
+    `<div class="sk-line yt-sk-meta"></div>` +
+    `<div class="yt-search-sk-channel"><span class="sk-avatar"></span><span class="sk-line yt-sk-channel"></span></div>` +
+    `<div class="sk-line yt-sk-desc"></div><div class="sk-line yt-sk-desc2"></div>` +
+    `</div></div>`;
+  return (
+    `<div class="yt-page yt-search-page" aria-busy="true">` +
+    `<h1 class="yt-page-title">Results for “${escapeHtml(query || "")}”</h1>` +
+    `<div class="yt-filter-bar" aria-hidden="true"><span class="sk-chip yt-sk-filter"></span></div>` +
+    `<div class="yt-chips" aria-hidden="true"><span class="sk-chip yt-sk-quick"></span><span class="sk-chip yt-sk-quick"></span></div>` +
+    `<div class="yt-search-results">${row.repeat(6)}</div></div>`
+  );
+}
+
+/* ------------------------- search result cache -------------------- */
+// Repeat searches and suggestion-hover prefetches paint instantly
+// from here instead of skeleton -> blank thumbs. A cached page
+// paints at once; the fresh page replaces it only when the result
+// set actually changed, and thumbnail <img> nodes transplant by
+// video id so already-loaded art never flashes blank again.
+export const SEARCH_CACHE_MAX = 20;
+export const SEARCH_CACHE_TTL_MS = 5 * 60 * 1000;
+const searchCache = new Map(); // key -> {page, at, promise}
+export const searchCacheKey = (query, filters) =>
+  `${String(query || "").trim().toLowerCase()}|${JSON.stringify(normalizeSearchFilters(filters))}`;
+
+export function cachedSearchPage(query, filters, now = Date.now()) {
+  const hit = searchCache.get(searchCacheKey(query, filters));
+  if (!hit?.page || now - hit.at > SEARCH_CACHE_TTL_MS) return null;
+  return hit.page;
+}
+export function rememberSearchPage(query, filters, page, now = Date.now()) {
+  const key = searchCacheKey(query, filters);
+  searchCache.delete(key);
+  searchCache.set(key, { page, at: now, promise: null });
+  while (searchCache.size > SEARCH_CACHE_MAX) searchCache.delete(searchCache.keys().next().value);
+}
+/** Warm the cache for a likely search (suggestion hover/focus).
+    Deduped; failures are silent and never cached. */
+export function prefetchSearch(api, query, filters = {}) {
+  const q = String(query || "").trim();
+  if (!api?.search || !q || cachedSearchPage(q, filters)) return null;
+  const key = searchCacheKey(q, filters);
+  const hit = searchCache.get(key);
+  if (hit?.promise) return hit.promise;
+  const promise = Promise.resolve()
+    .then(() => api.search(q, null, { filters: normalizeSearchFilters(filters) }))
+    .then((page) => { rememberSearchPage(q, filters, page); return page; })
+    .catch(() => { if (searchCache.get(key)?.promise === promise) searchCache.delete(key); return null; });
+  searchCache.set(key, { page: null, at: 0, promise });
+  return promise;
+}
+/** Identity of a result set: ids in order. Same signature = the
+    painted DOM stays, no swap, no thumbnail flash. */
+export function searchPageSignature(page) {
+  const ids = (list) => (Array.isArray(list) ? list.map((x) => x?.id || "").join(",") : "");
+  return `${ids(page?.channels)}#${ids(page?.videos)}#${ids(page?.playlists)}#${page?.continuation ? 1 : 0}`;
+}
+
 /** Mounts search results for `query` into `root`. */
 export async function mountSearch(root, query, deps = {}) {
   const api = deps.youtube || window.youtube;
@@ -284,17 +357,26 @@ export async function mountSearch(root, query, deps = {}) {
     return api.search(query, continuation, { filters });
   }
 
-  async function render() {
-    root.innerHTML = skeletonRowsPage(query ? `Results for “${query}”` : "Search");
-    let page;
-    try {
-      page = await load();
-    } catch (e) {
-      root.innerHTML = `<div class="yt-page">${errorState({ message: e?.message || "", offline: isOfflineError(e) })}</div>`;
-      wireStateActions(root, { onRetry: () => render() });
-      return;
+  function paint(page, { transplant = false } = {}) {
+    // Keep already-loaded thumbnail nodes across a refresh swap,
+    // keyed by video id, so art never blanks and reloads.
+    const oldImgs = new Map();
+    if (transplant) {
+      root.querySelectorAll("[data-video-id]").forEach((el) => {
+        const img = el.querySelector(".yt-card-thumb img");
+        if (img?.complete && img.naturalWidth > 0) oldImgs.set(el.dataset.videoId, img);
+      });
     }
+    const scrollEl = root.closest?.("#view") || root.parentElement;
+    const keepScroll = transplant ? scrollEl?.scrollTop : null;
     root.innerHTML = renderSearchPage(page, query, filters);
+    if (oldImgs.size) {
+      root.querySelectorAll("[data-video-id]").forEach((el) => {
+        const old = oldImgs.get(el.dataset.videoId);
+        const img = el.querySelector(".yt-card-thumb img");
+        if (old && img) img.replaceWith(old);
+      });
+    }
     if (sheetOpen) {
       const sheet = root.querySelector("#yt-search-filter-sheet");
       if (sheet) sheet.hidden = false;
@@ -303,6 +385,28 @@ export async function mountSearch(root, query, deps = {}) {
     wireCardMenus(root, { api, onSave: deps.onSave });
     applyDeArrow(root);
     wire(page);
+    if (keepScroll != null && scrollEl) scrollEl.scrollTop = keepScroll;
+  }
+
+  async function render() {
+    const cached = cachedSearchPage(query, filters);
+    if (cached) paint(cached); // instant, no skeleton, no blank swap
+    else root.innerHTML = skeletonSearchPage(query);
+    let page;
+    try {
+      // A suggestion-hover prefetch may already be in flight.
+      const pending = searchCache.get(searchCacheKey(query, filters))?.promise;
+      page = pending ? await pending : await load();
+      if (!page) page = await load();
+    } catch (e) {
+      if (cached) return; // stale results beat an error page
+      root.innerHTML = `<div class="yt-page">${errorState({ message: e?.message || "", offline: isOfflineError(e) })}</div>`;
+      wireStateActions(root, { onRetry: () => render() });
+      return;
+    }
+    rememberSearchPage(query, filters, page);
+    if (cached && searchPageSignature(cached) === searchPageSignature(page)) return;
+    paint(page, { transplant: !!cached });
   }
 
   function wire(page) {

@@ -97,3 +97,24 @@ test("normalizeChannel rejects unknown bell levels", () => {
   assert.equal(subs.bellLabel("all"), "All");
   assert.equal(subs.bellLabel(null), "");
 });
+
+test("skeletons carry exact card geometry, not the 82px poster thumb", () => {
+  const page = subs.skeletonSubscriptionsPage();
+  assert.ok(page.includes("Subscriptions"));
+  assert.ok(page.includes("yt-sub-channels"), "channel row reserved");
+  assert.ok(page.includes("width:64px;height:64px"), "chip avatar disc");
+  assert.ok(page.includes("aspect-ratio:16/9"), "16:9 skeleton thumb");
+  assert.ok(page.includes("min-height:85px"), "card body reserved");
+  const all = subs.skeletonAllChannelsPage("list");
+  assert.ok(all.includes("yt-sub-cards list"));
+  assert.ok(all.includes("width:52px;height:52px"), "channel card avatar disc");
+});
+
+test("channel avatars carry the fallback name for broken URLs", () => {
+  const chip = subs.renderChannelChip(channel());
+  assert.ok(chip.includes('data-ava-name="Afnan The Horror World"'));
+  const card = subs.renderChannelCard(channel());
+  assert.ok(card.includes('data-ava-name="Afnan The Horror World"'));
+  const noThumb = subs.renderChannelChip(channel({ thumbnails: [] }));
+  assert.ok(noThumb.includes("yt-initial"), "no URL still renders the initial disc");
+});

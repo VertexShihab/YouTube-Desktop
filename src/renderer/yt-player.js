@@ -52,6 +52,65 @@ export function incognitoNow() {
   return isIncognito();
 }
 
+/** Declared bitrate in kbps (backend sends bits/s; tolerate kbps). */
+export function streamBitrateKbps(stream) {
+  const b = Number(stream?.bitrateKbps ?? stream?.bitrate) || 0;
+  if (!b) return 0;
+  return Math.round(b > 10000 ? b / 1000 : b);
+}
+
+/** Whether a stream can take the MSE segment path (codec + ranges;
+ *  duration is checked by mseEligible at load time). */
+export function streamMseReady(stream) {
+  return !!stream && stream.kind === "dash_pair" &&
+    (String(stream.mime || "").includes("avc1") || String(stream.mime || "").includes("av01")) &&
+    !!stream.initRange && !!stream.indexRange &&
+    (Number(stream.contentLength) || 0) > (stream.indexRange?.end || 0);
+}
+
+/** Codec preference at one height, mirroring the backend ladder:
+ *  VP9 (what youtube.com plays, sharper per bit) → H.264 → AV1
+ *  (decode cost unknown) → anything else. */
+export function streamCodecRank(stream) {
+  const mime = String(stream?.mime || "");
+  if (mime.includes("vp9") || mime.includes("vp09")) return 0;
+  if (mime.includes("avc1")) return 1;
+  if (mime.includes("av01")) return 2;
+  return 3;
+}
+
+/**
+ * Same-height tie-break: codec first (VP9 over H.264 — the soft
+ * "720p looks like 480p" picture was the low-bitrate avc1 encode
+ * youtube.com never serves), then MSE-ready, then the higher
+ * declared bitrate, then the wider frame. Tradeoff: a VP9 pick
+ * plays via src, so its quality switches are src swaps, not MSE
+ * segment switches; the H.264 entry stays in the list as fallback.
+ */
+export function betterSameHeight(a, b) {
+  if (!a) return b;
+  if (!b) return a;
+  const codec = streamCodecRank(a) - streamCodecRank(b);
+  if (codec) return codec < 0 ? a : b;
+  const mse = Number(streamMseReady(b)) - Number(streamMseReady(a));
+  if (mse) return mse > 0 ? b : a;
+  const kind = Number(b.kind === "dash_pair") - Number(a.kind === "dash_pair");
+  if (kind) return kind > 0 ? b : a;
+  const br = streamBitrateKbps(b) - streamBitrateKbps(a);
+  if (br) return br > 0 ? b : a;
+  return (Number(b.width) || 0) > (Number(a.width) || 0) ? b : a;
+}
+
+/** Highest stream in `pool`, same-height ties via betterSameHeight. */
+function bestOf(pool) {
+  return pool.reduce((best, s) => {
+    if ((s.height || 0) !== (best.height || 0)) {
+      return (s.height || 0) > (best.height || 0) ? s : best;
+    }
+    return betterSameHeight(best, s);
+  }, pool[0]);
+}
+
 /** Picks the dash_pair stream closest to `wantHeight` (not above it when possible).
  *  Falls back to the lowest available, else to the first non-HLS stream. */
 export function pickQuality(streams, wantHeight) {
@@ -60,14 +119,11 @@ export function pickQuality(streams, wantHeight) {
   const pool = pairs.length ? pairs : list.filter((s) => s.kind === "progressive" && s.url);
   if (!pool.length) return list.find((s) => s.kind === "hls") || null;
   const want = Number(wantHeight) || 0;
-  if (want <= 0) {
-    return pool.reduce((best, s) => ((s.height || 0) > (best.height || 0) ? s : best), pool[0]);
-  }
+  if (want <= 0) return bestOf(pool);
   const under = pool.filter((s) => (s.height || 0) <= want);
-  if (under.length) {
-    return under.reduce((best, s) => ((s.height || 0) > (best.height || 0) ? s : best), under[0]);
-  }
-  return pool.reduce((lowest, s) => ((s.height || 0) < (lowest.height || 0) ? s : lowest), pool[0]);
+  if (under.length) return bestOf(under);
+  const lowestHeight = Math.min(...pool.map((s) => s.height || 0));
+  return bestOf(pool.filter((s) => (s.height || 0) === lowestHeight));
 }
 
 /** Highest height a fast-first-frame start may use. */
@@ -109,10 +165,7 @@ export function pickStartQuality(streams, maxHeight, startOpts = {}) {
   }
   const atPrefer = candidates.filter((s) => s.height === prefer);
   const pool = atPrefer.length ? atPrefer : candidates;
-  const start = pool.reduce((best, s) => {
-    if (s.height !== best.height) return s.height > best.height ? s : best;
-    return s.kind === "dash_pair" && best.kind !== "dash_pair" ? s : best;
-  }, pool[0]);
+  const start = bestOf(pool);
   return { start, target, ramp: start !== target };
 }
 
@@ -127,7 +180,7 @@ export function pickDownshift(streams, current) {
   if (!list.length) return null;
   const sameKind = current?.kind ? list.filter((s) => s.kind === current.kind) : [];
   const pool = sameKind.length ? sameKind : list;
-  return pool.reduce((best, s) => (s.height > best.height ? s : best), pool[0]);
+  return bestOf(pool);
 }
 
 /**
@@ -145,6 +198,9 @@ export function stallAction({ mode = "direct", explicit = false, currentHeight =
   lowerHeight = 0, stallMs = 0, firstFrameSeen = false, bufferedAhead = 0 } = {}) {
   const threshold = firstFrameSeen ? 4000 : 5000;
   if (!(stallMs >= threshold)) return null;
+  // readyState can sit under 3 while seconds of buffer play fine;
+  // that is not a stall and must never downshift quality silently.
+  if (firstFrameSeen && bufferedAhead >= 2) return null;
   const canDownshift = !explicit && lowerHeight > 0 && lowerHeight < currentHeight;
   if (!firstFrameSeen && bufferedAhead > 0.5 && canDownshift) return "downshift";
   if (mode === "direct") return "proxy";
@@ -366,7 +422,7 @@ export function clampSubtitleDelay(ms) {
   return Math.max(-SUBTITLE_DELAY_MAX_MS, Math.min(SUBTITLE_DELAY_MAX_MS, v));
 }
 
-/** "+250 ms" / "-100 ms" / "0 ms" for the popup row and toast. */
+/** "+250 ms" / "-100 ms" / "0 ms" for the G/H toast. */
 export function formatSubtitleDelay(ms) {
   const v = clampSubtitleDelay(ms);
   return v > 0 ? `+${v} ms` : `${v} ms`;
@@ -638,6 +694,81 @@ export function approxBitrateKbps(height, stream) {
   return 1400;
 }
 
+/* ---------------- playback truth (quality label honesty) ---------------- */
+
+/**
+ * What is actually playing vs what the stream claims: declared
+ * height/width/bitrate/mime next to the decoded frame size
+ * (video.videoWidth/Height) and dropped frames
+ * (getVideoPlaybackQuality). `mismatch` is true when the decoded
+ * short side disagrees with the declared height by >10% — the
+ * label is then lying (or the backend height is), and the menu /
+ * diagnostics must say so instead of repeating the claim.
+ */
+export function playbackTruth({ stream = null, videoWidth = 0, videoHeight = 0,
+  droppedFrames = null, totalFrames = null, mode = "" } = {}) {
+  const streamHeight = Number(stream?.height) || 0;
+  const actualWidth = Number(videoWidth) || 0;
+  const actualHeight = Number(videoHeight) || 0;
+  const shortSide = actualWidth && actualHeight ? Math.min(actualWidth, actualHeight) : 0;
+  const mime = String(stream?.mime || "");
+  const codec = (mime.match(/codecs="?([^";]+)/) || [])[1] || mime.split(";")[0] || "";
+  return {
+    mode: mode || "",
+    streamHeight,
+    streamWidth: Number(stream?.width) || 0,
+    streamBitrateKbps: streamBitrateKbps(stream),
+    mime,
+    codec,
+    actualWidth,
+    actualHeight,
+    actualShortSide: shortSide,
+    mismatch: !!(streamHeight && shortSide &&
+      Math.abs(shortSide - streamHeight) / streamHeight > 0.1),
+    droppedFrames: droppedFrames == null ? null : Number(droppedFrames) || 0,
+    totalFrames: totalFrames == null ? null : Number(totalFrames) || 0,
+  };
+}
+
+/** One small line for the settings popup: "1280×720 · 2.4 Mbps ·
+ *  avc1.64001F · dropped 3/1200", or the mismatch spelled out. */
+export function formatTruthLine(truth) {
+  if (!truth || (!truth.actualWidth && !truth.streamHeight)) return "";
+  const parts = [];
+  if (truth.actualWidth && truth.actualHeight) {
+    parts.push(`${truth.actualWidth}×${truth.actualHeight}`);
+  } else if (truth.streamHeight) {
+    parts.push(`${truth.streamHeight}p stream`);
+  }
+  if (truth.mismatch) {
+    parts.push(`stream claims ${truth.streamHeight}p, picture is ${truth.actualShortSide}p`);
+  }
+  if (truth.streamBitrateKbps) {
+    parts.push(truth.streamBitrateKbps >= 1000
+      ? `${(truth.streamBitrateKbps / 1000).toFixed(1)} Mbps`
+      : `${truth.streamBitrateKbps} kbps`);
+  }
+  if (truth.codec) parts.push(truth.codec);
+  if (truth.droppedFrames != null && truth.totalFrames) {
+    parts.push(`dropped ${truth.droppedFrames}/${truth.totalFrames}`);
+  }
+  return parts.join(" · ");
+}
+
+/**
+ * How to correct separate-audio drift (signed seconds, audio minus
+ * video): a seek is an audible glitch, so small drift is nudged
+ * away with a ±3% rate change and only a large drift earns a seek.
+ */
+export function audioDriftAction(driftSecs) {
+  const d = Number(driftSecs) || 0;
+  if (Math.abs(d) > 0.8) return { action: "seek", rateFactor: 1 };
+  if (Math.abs(d) > 0.12) {
+    return { action: "nudge", rateFactor: d > 0 ? 0.97 : 1.03 };
+  }
+  return { action: "none", rateFactor: 1 };
+}
+
 /**
  * Folds one throughput sample (kbps) into the remembered memory:
  * EMA over samples, plus the last start height that played clean.
@@ -722,6 +853,15 @@ export function createQoeSession(fields = {}) {
     rebufferMs: 0,
     qualitySwitches: [],
     audioSwitches: 0,
+    audioSeeks: 0,
+    actualWidth: 0,
+    actualHeight: 0,
+    streamWidth: 0,
+    streamBitrateKbps: 0,
+    codec: "",
+    mismatch: false,
+    droppedFrames: null,
+    totalFrames: null,
     endedAt: null,
   };
 }
@@ -749,6 +889,16 @@ export function readQoeRing(store) {
  * `opts`: { onExpired(), onSponsorSkip(segment), onError(e), youtube,
  * sponsorSegments, sponsorBlock: bool, maxHeight }
  */
+/** Where the held <audio> must sit when the first video frame is
+ *  presented: the video's own timestamp, or null when it is already
+ *  there. The audio was paused/silent until this moment, so this
+ *  one alignment is never heard as a restart. */
+export function firstFrameAudioSync(videoTime, audioTime) {
+  const v = Number(videoTime) || 0;
+  const a = Number(audioTime) || 0;
+  return Math.abs(a - v) > 0.05 ? v : null;
+}
+
 export async function attachPlayer(videoEl, audioEl, streams, opts) {
   const api = opts.youtube || window.youtube;
   let stopped = false;
@@ -788,7 +938,16 @@ export async function attachPlayer(videoEl, audioEl, streams, opts) {
   // Separate-audio-over-progressive/HLS: the video element's own
   // audio is muted and the picked track plays on the audio element.
   let separateAudio = false;
-  let userMuted = !!videoEl.muted;
+  // The user's mute, from prefs — never from the reused element:
+  // a previous separate-audio (dub) session force-mutes the video
+  // element, and reading that back made the next video silent.
+  let userMuted = (() => {
+    try {
+      const prefs = JSON.parse(localStorage.getItem("youtube.player.prefs")) || {};
+      if (typeof prefs.muted === "boolean") return prefs.muted;
+    } catch { /* ignore */ }
+    return !!videoEl.muted;
+  })();
   const bandwidthMemory = readBandwidthMemory();
   const startPlanOpts = opts.startCap
     ? { cap: opts.startCap, preferHeight: opts.startPreferHeight }
@@ -833,6 +992,9 @@ export async function attachPlayer(videoEl, audioEl, streams, opts) {
       source: "youtube",
       kind: currentStream ? currentStream.kind : null,
       startHeight: currentStream ? currentStream.height || 0 : 0,
+      startWidth: currentStream ? currentStream.width || 0 : 0,
+      startBitrateKbps: streamBitrateKbps(currentStream),
+      startMime: currentStream ? currentStream.mime || "" : "",
       targetHeight: plan.target ? plan.target.height || 0 : 0,
       ramp: !!rampTarget,
     });
@@ -858,6 +1020,61 @@ export async function attachPlayer(videoEl, audioEl, streams, opts) {
   let switchSeq = 0;
   const proxyCache = new Map(); // stream.url -> Promise<proxy result>
 
+  /* ---- playback truth: declared stream vs decoded picture ---- */
+  let lastTruthSig = "";
+  const currentTruth = () => {
+    let dropped = null, total = null;
+    try {
+      const q = typeof videoEl.getVideoPlaybackQuality === "function"
+        ? videoEl.getVideoPlaybackQuality() : null;
+      if (q) { dropped = q.droppedVideoFrames; total = q.totalVideoFrames; }
+    } catch { /* not in this engine */ }
+    return playbackTruth({
+      stream: currentStream, mode,
+      videoWidth: videoEl.videoWidth, videoHeight: videoEl.videoHeight,
+      droppedFrames: dropped, totalFrames: total,
+    });
+  };
+  const sampleTruth = (reason) => {
+    const truth = currentTruth();
+    qoe.actualWidth = truth.actualWidth;
+    qoe.actualHeight = truth.actualHeight;
+    qoe.streamWidth = truth.streamWidth;
+    qoe.streamBitrateKbps = truth.streamBitrateKbps;
+    qoe.codec = truth.codec;
+    qoe.mismatch = truth.mismatch;
+    qoe.droppedFrames = truth.droppedFrames;
+    qoe.totalFrames = truth.totalFrames;
+    // Note only changes (a switch landing, a mismatch appearing):
+    // the attempt log is capped and must keep the events that
+    // explain a glitch, not a 5s heartbeat.
+    const sig = [truth.streamHeight, truth.actualWidth, truth.actualHeight,
+      truth.mismatch, truth.mode].join("|");
+    if (sig !== lastTruthSig && (truth.actualWidth || truth.streamHeight)) {
+      lastTruthSig = sig;
+      try {
+        if (attemptId != null) {
+          const { mime: _mime, ...rest } = truth;
+          notePlayback(attemptId, "truth", { reason, ...rest });
+        }
+      } catch { /* diagnostics never breaks playback */ }
+    }
+    return truth;
+  };
+  /** A quality change landed (ramp/downshift/manual/MSE resize):
+   *  refresh truth and let chrome repaint an open settings menu so
+   *  the Quality row never shows the previous rendition. */
+  const notifyQuality = (reason) => {
+    const truth = sampleTruth(reason);
+    try { opts.onQualityChange && opts.onQualityChange(truth); } catch { /* ignore */ }
+    return truth;
+  };
+  // Decoded size changes exactly when a new rendition's frames
+  // start presenting (MSE switch point included): the truthful
+  // moment to update the label.
+  const onVideoResize = () => notifyQuality("resize");
+  videoEl.addEventListener("resize", onVideoResize);
+
   const status = document.createElement("div");
   status.className = "yt-player-status";
   if (!opts.onStatus) videoEl.parentElement && videoEl.parentElement.appendChild(status);
@@ -879,37 +1096,139 @@ export async function attachPlayer(videoEl, audioEl, streams, opts) {
   // (its currentTime sits at 0 while the video advances) restarts
   // its range request each time, so the audio never buffers.
   let lastAudioSeekAt = 0;
+  // First-frame audio gate: the separate <audio> (small, fast) used
+  // to start on the video's `play` event while the video was still
+  // buffering behind the poster, then the drift correction / the
+  // loadedmetadata seekBoth dragged it back to the video position
+  // — heard as audio first, then the same audio restarting when
+  // the picture arrived. Until the first frame is presented the
+  // audio element stays paused at the start timestamp and the
+  // video's own audio (progressive/HLS) stays muted; the gate
+  // opens on the presented frame (rVFC after `playing`, bounded
+  // fallback) and both start together at the same timestamp.
+  let audioGateOpen = false;
+  let gateMutedVideo = false;
+  let suppressVolumeSync = false;
+  let audioHeldForStall = false;
+  let gateFallbackTimer = null;
+  const setVideoMuted = (m) => {
+    suppressVolumeSync = true;
+    try { videoEl.muted = m; } finally { suppressVolumeSync = false; }
+  };
+  const holdAudioUntilFrame = () => {
+    if (audioGateOpen) return;
+    if (currentAudioEl && !currentAudioEl.paused) currentAudioEl.pause();
+    if (!separateAudio && !videoEl.muted) {
+      gateMutedVideo = true;
+      setVideoMuted(true);
+    }
+  };
+  const openAudioGate = () => {
+    if (audioGateOpen || stopped) return;
+    audioGateOpen = true;
+    if (gateFallbackTimer) { clearTimeout(gateFallbackTimer); gateFallbackTimer = null; }
+    if (gateMutedVideo) {
+      gateMutedVideo = false;
+      if (!separateAudio) setVideoMuted(userMuted);
+    }
+    if (currentAudioEl && currentAudioEl.getAttribute("src")) {
+      const at = firstFrameAudioSync(videoEl.currentTime, currentAudioEl.currentTime);
+      if (at != null) {
+        lastAudioSeekAt = Date.now();
+        try { currentAudioEl.currentTime = at; } catch { /* ignore */ }
+      }
+      syncVolume();
+      if (!videoEl.paused && !videoEl.ended) currentAudioEl.play().catch(() => {});
+    }
+  };
+  let audioNudged = false;
   const seekAudioToVideo = (force = false) => {
     if (!currentAudioEl || !currentAudioEl.getAttribute("src")) return;
-    const drift = Math.abs((currentAudioEl.currentTime || 0) - (videoEl.currentTime || 0));
-    if (!force && drift <= 0.35) return;
-    if (!force && (currentAudioEl.readyState || 0) < 2) return;
+    const signed = (currentAudioEl.currentTime || 0) - (videoEl.currentTime || 0);
+    if (!force) {
+      // Small drift: nudge the rate instead of seeking. A seek
+      // every couple of seconds (two clocks drifting apart) was
+      // an audible glitch on its own; ±3% is inaudible and closes
+      // 0.12-0.8s of drift in a few seconds.
+      const { action, rateFactor } = audioDriftAction(signed);
+      if (action === "none") {
+        if (audioNudged) {
+          audioNudged = false;
+          currentAudioEl.playbackRate = videoEl.playbackRate || 1;
+        }
+        return;
+      }
+      if (action === "nudge") {
+        if ((currentAudioEl.readyState || 0) >= 2) {
+          audioNudged = true;
+          currentAudioEl.playbackRate = (videoEl.playbackRate || 1) * rateFactor;
+        }
+        return;
+      }
+      if ((currentAudioEl.readyState || 0) < 2) return;
+    }
     const now = Date.now();
     if (!force && now - lastAudioSeekAt < 2000) return;
     lastAudioSeekAt = now;
+    audioNudged = false;
+    currentAudioEl.playbackRate = videoEl.playbackRate || 1;
+    qoe.audioSeeks++;
     try { currentAudioEl.currentTime = videoEl.currentTime || 0; } catch { /* ignore */ }
   };
   const syncAudio = () => {
     if (!currentAudioEl) return;
+    if (!audioGateOpen) { holdAudioUntilFrame(); return; }
+    if (audioHeldForStall) return; // resume on `playing`, never seek back
     seekAudioToVideo();
     if (videoEl.paused && !currentAudioEl.paused) currentAudioEl.pause();
     if (!videoEl.paused && currentAudioEl.paused) currentAudioEl.play().catch(() => {});
   };
 
-  const onPlay = () => { if (currentAudioEl) { seekAudioToVideo(); currentAudioEl.play().catch(() => {}); } };
+  const onPlay = () => {
+    if (!audioGateOpen) { holdAudioUntilFrame(); return; }
+    if (currentAudioEl) { seekAudioToVideo(); currentAudioEl.play().catch(() => {}); }
+  };
   const onPause = () => { if (currentAudioEl) currentAudioEl.pause(); };
   const onEnded = () => { if (currentAudioEl) currentAudioEl.pause(); opts.onEnded && opts.onEnded(); };
-  const onSeeked = () => { if (currentAudioEl) { seekAudioToVideo(true); if (!videoEl.paused) currentAudioEl.play().catch(() => {}); } };
+  const onSeeked = () => {
+    if (!currentAudioEl) return;
+    // Before the first frame a seek only repositions the held
+    // audio (still silent); it must not start it early.
+    seekAudioToVideo(true);
+    if (audioGateOpen && !videoEl.paused) currentAudioEl.play().catch(() => {});
+  };
+  // A mid-play stall freezes the video clock while the audio would
+  // run ahead; the old drift correction then seeked the audio back
+  // to the frozen position — the same restart, mid-video. Hold the
+  // audio for the stall and resume it on `playing` instead.
+  const onWaiting = () => {
+    if (!audioGateOpen || videoEl.paused || videoEl.ended) return;
+    if (currentAudioEl && !currentAudioEl.paused) {
+      audioHeldForStall = true;
+      currentAudioEl.pause();
+    }
+  };
   const onRate = () => { if (currentAudioEl) currentAudioEl.playbackRate = videoEl.playbackRate; };
   // The <audio> element has its own volume and mute state: follow the <video>
   // controls' volume slider and mute button.
   const syncVolume = () => {
-    if (!currentAudioEl) return;
+    if (suppressVolumeSync) return;
+    if (!currentAudioEl) {
+      // No audio element yet: still track the user's mute so the
+      // gate restores the right state, unless the mute is ours.
+      if (!gateMutedVideo) userMuted = !!videoEl.muted;
+      return;
+    }
     currentAudioEl.volume = videoEl.volume;
     if (separateAudio) {
       currentAudioEl.muted = userMuted;
-      if (!videoEl.muted) videoEl.muted = true; // its own audio stays off
+      if (!videoEl.muted) setVideoMuted(true); // its own audio stays off
+    } else if (gateMutedVideo && videoEl.muted) {
+      // Our gate mute: the user's real mute state is unchanged.
+      currentAudioEl.muted = userMuted;
     } else {
+      // A user unmute during the gate wins: sound from here on.
+      gateMutedVideo = false;
       currentAudioEl.muted = videoEl.muted;
       userMuted = !!videoEl.muted;
     }
@@ -940,16 +1259,35 @@ export async function attachPlayer(videoEl, audioEl, streams, opts) {
     }
   };
 
+  /** Position a re-sourced video should resume at. When the audio
+   *  kept playing through a quality/proxy switch it is ahead of
+   *  the frozen video position: catch the VIDEO up to the audio
+   *  instead of seeking the audio back over seconds already heard
+   *  (the restart Shihab reported). Before the first frame the
+   *  audio is held silent, so the plain resume point stands. */
+  const resumeTarget = (at) => {
+    if (audioGateOpen && currentAudioEl && currentAudioEl.getAttribute("src") &&
+        !currentAudioEl.paused && (currentAudioEl.currentTime || 0) > at + 0.35) {
+      return currentAudioEl.currentTime;
+    }
+    return at;
+  };
+
   /** Sets the audio element's source (only when it changes). */
   const ensureAudio = (audioSrc, separate = false) => {
     separateAudio = !!separate && !!audioSrc;
-    if (separateAudio) videoEl.muted = true;
-    else if (videoEl.muted && !userMuted) videoEl.muted = false;
+    if (separateAudio) setVideoMuted(true);
+    else if (videoEl.muted && !userMuted && audioGateOpen) setVideoMuted(false);
     if (audioSrc) {
       if (!currentAudioEl) {
-        currentAudioEl = audioEl || document.createElement("audio");
+        // Reuse the singleton #yt-audio: creating a fresh element
+        // per attach stacked duplicates in the player root (the
+        // ended video's paused element stayed first in the DOM).
+        currentAudioEl = audioEl || document.getElementById("yt-audio") || document.createElement("audio");
         currentAudioEl.id = "yt-audio";
-        videoEl.parentElement && videoEl.parentElement.appendChild(currentAudioEl);
+        if (!currentAudioEl.parentElement) {
+          videoEl.parentElement && videoEl.parentElement.appendChild(currentAudioEl);
+        }
         // A failed audio track also switches the pair to the proxy.
         currentAudioEl.addEventListener("error", onAudioError);
       }
@@ -963,6 +1301,7 @@ export async function attachPlayer(videoEl, audioEl, streams, opts) {
       }
       currentAudioEl.playbackRate = videoEl.playbackRate || 1;
       syncVolume();
+      holdAudioUntilFrame();
     } else if (currentAudioEl) {
       currentAudioEl.pause();
       currentAudioEl.removeAttribute("src");
@@ -1050,7 +1389,7 @@ export async function attachPlayer(videoEl, audioEl, streams, opts) {
 
   /** MSE gave up (not expiry): fall back to a src swap in place. */
   const mseFallback = (err) => {
-    if (stopped) return;
+    if (stopped || mseFailed) return; // sb error + video error can both fire
     mseFailed = true;
     destroyMse();
     const t = firstFrameSeen ? videoEl.currentTime || 0 : Number(opts.startAt) || 0;
@@ -1140,6 +1479,7 @@ export async function attachPlayer(videoEl, audioEl, streams, opts) {
             if (!stopped && seq === switchSeq) ensureAudio(streamAudioUrl(pr, next), false);
           } catch { /* keep the playing audio */ }
         }
+        notifyQuality("switch-seamless");
         return;
       }
       if (mse && mse.expired) return; // re-resolve already running
@@ -1147,6 +1487,7 @@ export async function attachPlayer(videoEl, audioEl, streams, opts) {
       destroyMse();
     }
     await load(next, { resumeAt: t, resumePlay: wasPlaying, forceSrcSwap: !!mseFailed });
+    notifyQuality("switch");
   };
 
   /**
@@ -1174,7 +1515,7 @@ export async function attachPlayer(videoEl, audioEl, streams, opts) {
       currentAudioEl.load();
     }
     videoEl.addEventListener("loadedmetadata", () => {
-      seekBoth(at, true);
+      seekBoth(resumeTarget(at));
       if (wasPlaying || !firstFrameSeen) tryPlay();
     }, { once: true });
     videoEl.preload = "auto";
@@ -1199,7 +1540,7 @@ export async function attachPlayer(videoEl, audioEl, streams, opts) {
     const override = audioOverrideUrl();
     const aUrl = override || (stream.kind === "dash_pair" && stream.audioUrl ? stream.audioUrl : null);
     videoEl.addEventListener("loadedmetadata", () => {
-      seekBoth(at, true);
+      seekBoth(resumeTarget(at));
       if (wasPlaying || !firstFrameSeen) tryPlay();
     }, { once: true });
     applySources(stream.url, aUrl, !!override && stream.kind !== "dash_pair");
@@ -1266,6 +1607,7 @@ export async function attachPlayer(videoEl, audioEl, streams, opts) {
   videoEl.addEventListener("volumechange", syncVolume);
   videoEl.addEventListener("error", onVideoError);
   videoEl.addEventListener("timeupdate", syncAudio);
+  videoEl.addEventListener("waiting", onWaiting);
 
   const onTimeUpdate = () => {
     if (!sponsorOn) return;
@@ -1282,6 +1624,27 @@ export async function attachPlayer(videoEl, audioEl, streams, opts) {
   // First frame: measure attach -> first "playing" into diagnostics
   // (and opts.onFirstFrame when the caller wants it live).
   const onPlaying = () => {
+    // Stall recovery: resume the held audio where it stopped. The
+    // video clock froze during the stall, so positions still line
+    // up; only a real drift earns one alignment seek.
+    if (audioHeldForStall) {
+      audioHeldForStall = false;
+      if (currentAudioEl && currentAudioEl.getAttribute("src") && !videoEl.ended) {
+        seekAudioToVideo();
+        currentAudioEl.play().catch(() => {});
+      }
+    }
+    if (!audioGateOpen) {
+      // `playing` alone can precede the presented frame (poster
+      // still covering): open on rVFC, with a bounded fallback so
+      // sound can never stay trapped if rVFC does not fire.
+      if (typeof videoEl.requestVideoFrameCallback === "function") {
+        videoEl.requestVideoFrameCallback(() => openAudioGate());
+        if (!gateFallbackTimer) gateFallbackTimer = setTimeout(openAudioGate, 350);
+      } else {
+        openAudioGate();
+      }
+    }
     if (firstFrameSeen) return;
     firstFrameSeen = true;
     const now = typeof performance !== "undefined" && performance.now ? performance.now() : Date.now();
@@ -1289,9 +1652,13 @@ export async function attachPlayer(videoEl, audioEl, streams, opts) {
     try {
       if (attemptId != null) {
         markPlaybackPlaying(attemptId);
+        const truth = sampleTruth("first-frame");
         notePlayback(attemptId, "first-frame", {
           msToFirstFrame: ms,
           startHeight: currentStream ? currentStream.height || 0 : 0,
+          actualWidth: truth.actualWidth, actualHeight: truth.actualHeight,
+          streamBitrateKbps: truth.streamBitrateKbps, codec: truth.codec,
+          mismatch: truth.mismatch,
         });
       }
     } catch { /* diagnostics never breaks playback */ }
@@ -1389,7 +1756,7 @@ export async function attachPlayer(videoEl, audioEl, streams, opts) {
                 const at = videoEl.currentTime || 0;
                 const seekAudio = () => {
                   try { currentAudioEl.currentTime = videoEl.currentTime || at; } catch { /* ignore */ }
-                  if (!videoEl.paused && !videoEl.ended) currentAudioEl.play().catch(() => {});
+                  if (audioGateOpen && !videoEl.paused && !videoEl.ended) currentAudioEl.play().catch(() => {});
                 };
                 if (currentAudioEl.readyState >= 1) seekAudio();
                 else currentAudioEl.addEventListener("loadedmetadata", seekAudio, { once: true });
@@ -1412,7 +1779,10 @@ export async function attachPlayer(videoEl, audioEl, streams, opts) {
     }
     destroyMse();
     videoEl.addEventListener("loadedmetadata", () => {
-      seekBoth(resumeAt); // explicit, incl. 0: reused element must not keep the last video's position
+      // Explicit, incl. 0: a reused element must not keep the last
+      // video's position. resumeTarget only moves this forward to
+      // audio that kept playing through a switch (never back).
+      seekBoth(resumePlay ? resumeTarget(resumeAt) : resumeAt);
       if (resumePlay) tryPlay();
     }, { once: true });
     if (stream.kind === "hls") {
@@ -1527,13 +1897,15 @@ export async function attachPlayer(videoEl, audioEl, streams, opts) {
   /** Plays `url` on the audio element over a muted video element. */
   function applySeparateAudio(url) {
     if (!currentAudioEl) {
-      currentAudioEl = audioEl || document.createElement("audio");
+      currentAudioEl = audioEl || document.getElementById("yt-audio") || document.createElement("audio");
       currentAudioEl.id = "yt-audio";
-      videoEl.parentElement && videoEl.parentElement.appendChild(currentAudioEl);
+      if (!currentAudioEl.parentElement) {
+        videoEl.parentElement && videoEl.parentElement.appendChild(currentAudioEl);
+      }
       currentAudioEl.addEventListener("error", onAudioError);
     }
     separateAudio = true;
-    videoEl.muted = true;
+    setVideoMuted(true);
     if (currentAudioEl.getAttribute("src") !== url) {
       currentAudioEl.src = url;
       currentAudioEl.preload = "auto";
@@ -1542,7 +1914,8 @@ export async function attachPlayer(videoEl, audioEl, streams, opts) {
     currentAudioEl.playbackRate = videoEl.playbackRate || 1;
     syncVolume();
     seekBoth(videoEl.currentTime || 0);
-    if (!videoEl.paused && !videoEl.ended) currentAudioEl.play().catch(() => {});
+    if (audioGateOpen && !videoEl.paused && !videoEl.ended) currentAudioEl.play().catch(() => {});
+    else holdAudioUntilFrame();
   }
 
   /**
@@ -1580,11 +1953,12 @@ export async function attachPlayer(videoEl, audioEl, streams, opts) {
       audioTracks = audioTracks.map((x) => (x.id === track.id ? selectedAudio : x));
       if (currentStream && currentStream.kind === "dash_pair") {
         separateAudio = false;
-        if (videoEl.muted && !userMuted) videoEl.muted = false;
+        if (videoEl.muted && !userMuted && audioGateOpen) setVideoMuted(false);
         if (!currentAudioEl) {
           applySeparateAudio(resolvedUrl);
           separateAudio = false;
-          videoEl.muted = userMuted;
+          gateMutedVideo = !audioGateOpen && !userMuted;
+          setVideoMuted(userMuted || !audioGateOpen);
           syncVolume();
         }
         else {
@@ -1596,7 +1970,7 @@ export async function attachPlayer(videoEl, audioEl, streams, opts) {
           currentAudioEl.playbackRate = videoEl.playbackRate || 1;
           syncVolume();
           seekBoth(t);
-          if (wasPlaying) currentAudioEl.play().catch(() => {});
+          if (wasPlaying && audioGateOpen) currentAudioEl.play().catch(() => {});
         }
       } else {
         applySeparateAudio(resolvedUrl);
@@ -1655,7 +2029,8 @@ export async function attachPlayer(videoEl, audioEl, streams, opts) {
       onExtra(videoEl.textTracks, "addtrack", () => setTimeout(applySubtitleDelay, 300));
     }
   } catch { /* ignore */ }
-  // G/H subtitle delay (G earlier, H later, Shift = 5 steps).
+  // G/H subtitle delay, VLC style (G -, H +, Shift = 5 steps).
+  // No popup row: the toast shows the delay in ms.
   onExtra(typeof document !== "undefined" ? document : null, "keydown", (e) => {
     if (stopped || e.ctrlKey || e.metaKey || e.altKey) return;
     if (e.code !== "KeyG" && e.code !== "KeyH") return;
@@ -1672,6 +2047,10 @@ export async function attachPlayer(videoEl, audioEl, streams, opts) {
   // button / M key must toggle the dub, not unmute the original.
   const toggleSeparateMute = () => {
     userMuted = !userMuted;
+    try {
+      const prefs = JSON.parse(localStorage.getItem("youtube.player.prefs")) || {};
+      localStorage.setItem("youtube.player.prefs", JSON.stringify({ ...prefs, muted: userMuted }));
+    } catch { /* ignore */ }
     syncVolume();
     const btn = document.getElementById("p-mute");
     if (btn) btn.innerHTML = icon(userMuted || videoEl.volume === 0 ? "volumeOff" : "volume", 18);
@@ -1740,6 +2119,7 @@ export async function attachPlayer(videoEl, audioEl, streams, opts) {
     // unless the buffer is deep and Chromium stopped downloading
     // ahead, in which case the sample proves nothing (see
     // bandwidthSampleKbps) and must not drag the memory down.
+    sampleTruth("tick");
     const kbps = bandwidthSampleKbps({
       gainedSecs, wallSecs,
       bufferedAhead: Math.max(0, end - (videoEl.currentTime || 0)),
@@ -1847,27 +2227,6 @@ export async function attachPlayer(videoEl, audioEl, streams, opts) {
         () => { chaptersSelectOpen = !chaptersSelectOpen; audioSelectOpen = false; repaintExtras(); }
       ));
     }
-    // Subtitle delay row (AniFam pm-field-delay geometry).
-    const delayRow = elx("div", { class: "pm-field pm-field-delay", "data-yt-extra": "subtitle-delay" },
-      elx("span", { class: "pm-field-label" }, "Subtitle delay"),
-      elx("div", { class: "pm-chips" },
-        elx("button", {
-          class: "pm-chip", type: "button", title: "Subtitles earlier (G)",
-          onclick: () => setSubtitleDelay(subtitleDelayMs - SUBTITLE_DELAY_STEP_MS),
-        }, "-100"),
-        elx("span", { class: "pm-chip pm-delay-value", "aria-live": "polite" },
-          formatSubtitleDelay(subtitleDelayMs)),
-        elx("button", {
-          class: "pm-chip", type: "button", title: "Subtitles later (H)",
-          onclick: () => setSubtitleDelay(subtitleDelayMs + SUBTITLE_DELAY_STEP_MS),
-        }, "+100"),
-        elx("button", {
-          class: "pm-chip" + (subtitleDelayMs === 0 ? " on" : ""), type: "button",
-          onclick: () => setSubtitleDelay(0),
-        }, "Reset")));
-    const subsRow = fieldByLabel("Subtitles");
-    if (subsRow && subsRow.parentElement === groupEl) subsRow.after(delayRow);
-    else insertAfter(delayRow);
     // Flip an open dropdown upward when the sheet bottom would clip it.
     requestAnimationFrame(() => {
       const open = menu.querySelector("[data-yt-extra] .pm-select-menu:not([hidden])");
@@ -2015,11 +2374,17 @@ export async function attachPlayer(videoEl, audioEl, streams, opts) {
         } catch { /* ignore */ }
       }
       if (bwMemory) writeBandwidthMemory(bwMemory);
+      sampleTruth("summary");
       noteQoe("qoe-summary", {
         firstFrameMs: qoe.firstFrameMs,
         rebufferCount: qoe.rebufferCount,
         rebufferMs: qoe.rebufferMs,
         qualitySwitches: qoe.qualitySwitches.length,
+        actualWidth: qoe.actualWidth, actualHeight: qoe.actualHeight,
+        streamBitrateKbps: qoe.streamBitrateKbps, codec: qoe.codec,
+        mismatch: qoe.mismatch,
+        droppedFrames: qoe.droppedFrames, totalFrames: qoe.totalFrames,
+        audioSeeks: qoe.audioSeeks,
       });
     }
   };
@@ -2086,6 +2451,7 @@ export async function attachPlayer(videoEl, audioEl, streams, opts) {
     ? setInterval(() => { checkStall().catch(() => {}); }, 1000)
     : null;
 
+  holdAudioUntilFrame();
   await load(currentStream, { resumeAt: Number(opts.startAt) || 0 });
   mountExtras();
 
@@ -2114,6 +2480,10 @@ export async function attachPlayer(videoEl, audioEl, streams, opts) {
     },
     stop() {
       stopped = true;
+      // Hand the element back with the USER's mute state, not our
+      // forced separate-audio/gate mute (silent-next-video bug).
+      if (separateAudio || gateMutedVideo) setVideoMuted(userMuted);
+      gateMutedVideo = false;
       if (stallTimer != null) clearInterval(stallTimer);
       cleanupExtras();
       destroyMse();
@@ -2126,12 +2496,18 @@ export async function attachPlayer(videoEl, audioEl, streams, opts) {
       videoEl.removeEventListener("volumechange", syncVolume);
       videoEl.removeEventListener("error", onVideoError);
       videoEl.removeEventListener("timeupdate", syncAudio);
+      videoEl.removeEventListener("waiting", onWaiting);
+      if (gateFallbackTimer) { clearTimeout(gateFallbackTimer); gateFallbackTimer = null; }
       videoEl.removeEventListener("timeupdate", onTimeUpdate);
       videoEl.removeEventListener("timeupdate", onRampCheck);
       videoEl.removeEventListener("playing", onPlaying);
+      videoEl.removeEventListener("resize", onVideoResize);
       if (currentAudioEl) currentAudioEl.removeEventListener("error", onAudioError);
       try { videoEl.pause(); } catch { /* ignore */ }
-      if (currentAudioEl) { try { currentAudioEl.pause(); } catch { /* ignore */ } }
+      if (currentAudioEl) {
+        try { currentAudioEl.pause(); } catch { /* ignore */ }
+        try { currentAudioEl.removeAttribute("src"); currentAudioEl.load(); } catch { /* ignore */ }
+      }
       try { videoEl.removeAttribute("src"); videoEl.load(); } catch { /* ignore */ }
       if (status.parentElement) status.remove();
     },
@@ -2198,6 +2574,8 @@ export async function attachPlayer(videoEl, audioEl, streams, opts) {
     },
     get audioEl() { return currentAudioEl; },
     get height() { return currentStream ? currentStream.height || 0 : 0; },
+    truth() { return sampleTruth("menu"); },
+    truthLine() { return formatTruthLine(sampleTruth("menu")); },
     get duration() { return videoEl.duration || 0; },
     get stream() { return currentStream; },
     get mode() { return mode; },
@@ -2207,24 +2585,29 @@ export async function attachPlayer(videoEl, audioEl, streams, opts) {
   };
 }
 
-/** The quality picker options for the available streams (heights, best first). */
+/** The quality picker options for the available streams (heights, best first).
+ *  The label is derived from the height, never trusted blindly: a
+ *  backend label whose number disagrees with its own height field
+ *  ("720p" on a 480 stream) is replaced, while a matching label
+ *  keeps its suffix ("720p60", "1080p Premium"). */
 export function qualityOptions(streams) {
-  const seen = new Set();
-  const opts = [];
-  for (const s of streams || []) {
-    if (s.kind === "dash_pair" && s.height && !seen.has(s.height)) {
-      seen.add(s.height);
-      opts.push({ value: s.height, label: s.label || `${s.height}p` });
-    }
+  const byHeight = new Map();
+  const consider = (s) => {
+    if (!s.height) return;
+    byHeight.set(s.height, betterSameHeight(byHeight.get(s.height), s));
+  };
+  for (const s of streams || []) if (s.kind === "dash_pair") consider(s);
+  if (!byHeight.size) {
+    for (const s of streams || []) if (s.kind !== "hls") consider(s);
   }
-  if (!opts.length) {
-    for (const s of streams || []) {
-      if (s.kind !== "hls" && s.height && !seen.has(s.height)) {
-        seen.add(s.height);
-        opts.push({ value: s.height, label: s.label || `${s.height}p` });
-      }
-    }
-  }
+  const opts = [...byHeight.values()].map((s) => {
+    const label = String(s.label || "");
+    const claimed = Number((label.match(/^(\d+)\s*p/i) || [])[1]) || 0;
+    return {
+      value: s.height,
+      label: claimed === s.height ? label : `${s.height}p`,
+    };
+  });
   opts.sort((a, b) => b.value - a.value);
   return opts;
 }

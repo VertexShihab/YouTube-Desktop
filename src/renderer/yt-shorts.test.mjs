@@ -414,3 +414,311 @@ test("launch rotation: idle prefetch warms the rotated opener, not the feed head
     else globalThis.Image = prevImage;
   }
 });
+
+/* ---- ambient colour: AniFam backdrop/tint from the thumbnail ---- */
+
+const tick = () => new Promise((r) => setTimeout(r, 0));
+function ambientRig() {
+  const paints = [];
+  const sampled = [];
+  const ambient = shorts.createShortsAmbient({
+    cache: new Map(),
+    resolvePoster: async (item) => `https://i.ytimg.com/vi/${item.id}/oardefault.jpg`,
+    sample: async (poster, item) => {
+      sampled.push(item.id);
+      return { accent: `#${item.id.repeat(6).slice(0, 6)}`, brightness: 0.4, colour: 0.8 };
+    },
+    paint: (item, poster, palette) => paints.push({ id: item.id, poster, accent: palette.accent }),
+  });
+  return { ambient, paints, sampled };
+}
+
+test("ambient: active Short paints backdrop poster + sampled tint once, deduped", async () => {
+  const { ambient, paints } = ambientRig();
+  ambient.show({ id: "a", title: "A" });
+  ambient.show({ id: "a", title: "A" }); // same active: no repaint
+  await tick();
+  assert.deepEqual(paints, [
+    { id: "a", poster: "https://i.ytimg.com/vi/a/oardefault.jpg", accent: "#aaaaaa" },
+  ]);
+  assert.equal(ambient.paintedId, "a");
+  ambient.show({}); // skeleton: nothing to paint
+  await tick();
+  assert.equal(paints.length, 1);
+});
+
+test("ambient: preloaded next paints from cache on snap, no resample", async () => {
+  const { ambient, paints, sampled } = ambientRig();
+  ambient.show({ id: "a", title: "A" });
+  ambient.preload({ id: "b", title: "B" }); // neighbour, ahead of the snap
+  ambient.preload({ id: "b", title: "B" });
+  await tick();
+  assert.deepEqual(paints.map((p) => p.id), ["a"]); // preload never paints
+  ambient.show({ id: "b", title: "B" });
+  await tick();
+  assert.deepEqual(paints.map((p) => p.id), ["a", "b"]);
+  assert.deepEqual(sampled, ["a", "b"]); // b sampled once, during preload
+  // Back to prev: also cached, still no resample.
+  ambient.show({ id: "a", title: "A" });
+  await tick();
+  assert.deepEqual(paints.map((p) => p.id), ["a", "b", "a"]);
+  assert.deepEqual(sampled, ["a", "b"]);
+});
+
+test("ambient: slow sample for a skipped Short never paints over the current", async () => {
+  const paints = [];
+  const gates = new Map();
+  const ambient = shorts.createShortsAmbient({
+    cache: new Map(),
+    resolvePoster: async (item) => `p/${item.id}`,
+    sample: (poster, item) => new Promise((resolve) => {
+      gates.set(item.id, () => resolve({ accent: "#123456", brightness: 0.3 }));
+    }),
+    paint: (item) => paints.push(item.id),
+  });
+  ambient.show({ id: "a" });
+  ambient.show({ id: "b" }); // fast snap before a sampled
+  await tick();
+  gates.get("b")();
+  await tick();
+  gates.get("a")(); // late: must be dropped
+  await tick();
+  assert.deepEqual(paints, ["b"]);
+});
+
+test("ambient: dispose drops a pending paint (leaving Shorts)", async () => {
+  const paints = [];
+  let release;
+  const ambient = shorts.createShortsAmbient({
+    cache: new Map(),
+    resolvePoster: async () => "p/a",
+    sample: () => new Promise((resolve) => { release = () => resolve({ accent: "#123456" }); }),
+    paint: (item) => paints.push(item.id),
+  });
+  ambient.show({ id: "a" });
+  await tick();
+  ambient.dispose();
+  release();
+  await tick();
+  assert.deepEqual(paints, []);
+});
+
+test("ambient: poster resolution walks the chain to the first loadable variant", async () => {
+  const tried = [];
+  const warm = async (url) => {
+    tried.push(url);
+    return url.endsWith("oardefault.jpg"); // sardefault 404s on this Short
+  };
+  const poster = await shorts.resolveAmbientPoster({ id: "abc123XYZ_-" }, warm);
+  assert.equal(poster, "https://i.ytimg.com/vi/abc123XYZ_-/oardefault.jpg");
+  assert.ok(tried[0].endsWith("sardefault.jpg"));
+  const none = await shorts.resolveAmbientPoster({ id: "abc123XYZ_-" }, async () => false);
+  assert.equal(none, "");
+});
+
+test("ambient: no loadable poster paints tint-only fallback and retries later", async () => {
+  const paints = [];
+  let posterReady = false;
+  const ambient = shorts.createShortsAmbient({
+    cache: new Map(),
+    resolvePoster: async () => (posterReady ? "p/a" : ""),
+    sample: async () => ({ accent: "#445566", brightness: null }),
+    paint: (item, poster, palette) => paints.push({ poster, accent: palette.accent }),
+  });
+  ambient.show({ id: "a", title: "A" });
+  await tick();
+  assert.deepEqual(paints, [{ poster: "", accent: "#445566" }]);
+  posterReady = true;
+  ambient.show({ id: "a", title: "A" }); // same Short, retry allowed
+  await tick();
+  assert.deepEqual(paints[1], { poster: "p/a", accent: "#445566" });
+});
+
+test("ambient: side space stays transparent, rail contrast rules in both themes", async () => {
+  const { readFileSync } = await import("node:fs");
+  const css = readFileSync(new URL("./styles-shorts-subs.css", import.meta.url), "utf8");
+  // The backdrop fills the sides: player + slide paint nothing.
+  assert.ok(/\.yt-shorts-player \{[^}]*background: transparent/.test(css));
+  assert.ok(/\.yt-short-slide \{[^}]*background: transparent/.test(css));
+  // Rail/nav stay opaque cards with separation from the ambient.
+  assert.ok(/\.yt-short-rail-btn \{[^}]*background: var\(--card\)/.test(css));
+  assert.ok(css.includes("box-shadow: 0 6px 18px rgb(0 0 0 / 0.35)"));
+  // Counts on the ambient: dark shadow in dark, white lift in light.
+  assert.ok(css.includes("text-shadow: 0 1px 8px rgb(0 0 0 / 0.55)"));
+  assert.ok(css.includes('[data-theme="light"] .yt-short-rail-count'));
+  assert.ok(css.includes("text-shadow: 0 1px 6px rgb(255 255 255 / 0.65)"));
+});
+
+test("ambient: real thumbnail arriving after seeded fallback re-resolves same id", async () => {
+  const paints = [];
+  let releaseDerived;
+  const ambient = shorts.createShortsAmbient({
+    cache: new Map(),
+    resolvePoster: (item) => item.thumbnails?.length
+      ? Promise.resolve(item.thumbnails[0].url)
+      : new Promise((resolve) => { releaseDerived = () => resolve(""); }),
+    sample: async (poster) => ({ accent: poster ? "#72dcd4" : "#762cdd", brightness: 0.4 }),
+    paint: (item, poster, palette) => paints.push({ poster, accent: palette.accent }),
+  });
+  // Seeded open, no remembered poster: derived chain pending.
+  ambient.show({ id: "abc123XYZ_-", title: "Seed" });
+  // Feed merge brings the real thumbnail while derived is pending:
+  // same id must NOT dedupe against the pending fallback entry.
+  ambient.show({
+    id: "abc123XYZ_-", title: "Seed",
+    thumbnails: [{ url: "https://i/real.jpg", width: 405, height: 720 }],
+  });
+  await tick();
+  releaseDerived(); // late fallback: dropped by sequence
+  await tick();
+  assert.deepEqual(paints, [{ poster: "https://i/real.jpg", accent: "#72dcd4" }]);
+});
+
+test("ambient: hung poster candidate times out down the chain", async () => {
+  const warm = (url) => url.endsWith("sardefault.jpg")
+    ? new Promise(() => {}) // hangs
+    : Promise.resolve(url.endsWith("oardefault.jpg"));
+  const poster = await shorts.resolveAmbientPoster({ id: "abc123XYZ_-" }, warm, "high", 20);
+  assert.equal(poster, "https://i.ytimg.com/vi/abc123XYZ_-/oardefault.jpg");
+});
+
+test("audio gate: Shorts audio held until first presented frame, no restart seek", async () => {
+  const { readFileSync } = await import("node:fs");
+  const src = readFileSync(new URL("./yt-shorts.js", import.meta.url), "utf8");
+  // playSlide must not start audio before the gate opens.
+  assert.match(src, /const gateOpen = slide\.dataset\.frameGate === "open"/);
+  assert.match(src, /Held silent at the video's timestamp/);
+  // Gate opens from the presented-frame callback, aligning once.
+  assert.match(src, /function openShortAudio\(slide\)/);
+  assert.match(src, /openShortAudio\(slide\);\n      const item = items\.find/);
+  // Drift correction (the restart seek) only runs after the gate.
+  assert.match(src, /slide\.dataset\.frameGate === "open" &&\n          !video\.paused/);
+});
+
+test("audio gate: watch player holds audio until first presented frame", async () => {
+  const { readFileSync } = await import("node:fs");
+  const src = readFileSync(new URL("./yt-player.js", import.meta.url), "utf8");
+  assert.match(src, /const holdAudioUntilFrame = \(\) => \{/);
+  assert.match(src, /if \(!audioGateOpen\) \{ holdAudioUntilFrame\(\); return; \}/);
+  assert.match(src, /videoEl\.requestVideoFrameCallback\(\(\) => openAudioGate\(\)\)/);
+  // Switch resume catches the video up to playing audio, never back.
+  assert.match(src, /const resumeTarget = \(at\) => \{/);
+  assert.match(src, /seekBoth\(resumeTarget\(at\)\)/);
+});
+
+test("replay overlay is transparent glass, no solid disc", async () => {
+  const { readFileSync } = await import("node:fs");
+  const css = readFileSync(new URL("./styles-r22-player.css", import.meta.url), "utf8");
+  const block = css.match(/\.p-replay \{([^}]*)\}/)[1];
+  assert.match(block, /background: transparent/);
+  assert.match(block, /box-shadow: none/);
+  assert.doesNotMatch(block, /rgba\(12, 10, 14/);
+  assert.match(css, /\.p-replay:hover \{[^}]*rgba\(255, 255, 255, 0\.10\)/);
+});
+
+// --- audit fix (static): preload prev, crop range, avatar, seed poster ---
+test("audit shorts: preload includes prev, crop analysis covers i-1..i+2", async () => {
+  assert.deepEqual(shorts.preloadIndices(0, 10), [1, 2]);
+  assert.deepEqual(shorts.preloadIndices(1, 10), [0, 2, 3]);
+  assert.deepEqual(shorts.preloadIndices(5, 10), [4, 6, 7]);
+  assert.deepEqual(shorts.preloadIndices(9, 10), [8]);
+  assert.deepEqual(shorts.analyzeIndices(0, 10), [0, 1, 2]);
+  assert.deepEqual(shorts.analyzeIndices(5, 10), [4, 5, 6, 7]);
+  assert.deepEqual(shorts.analyzeIndices(9, 10), [8, 9]);
+  const { readFileSync } = await import("node:fs");
+  const src = readFileSync(new URL("./yt-shorts.js", import.meta.url), "utf8");
+  // preloadAround drives poster warm + stream attach for prev too.
+  assert.match(src, /for \(const k of preloadIndices\(i, items\.length\)\) \{[\s\S]*?warmPoster\(posterUrl\(items\[k\]\), "high"\);\s*attach\(k, \{ preloadOnly: true \}\);/);
+  assert.match(src, /for \(const k of analyzeIndices\(i, items\.length\)\) \{/);
+});
+
+test("audit shorts: avatar eager only on active, unchanged avatar not replaced", async () => {
+  const item = {
+    id: "abc123XYZ_-", title: "T", channelName: "Chan",
+    channelThumbnails: [{ url: "https://yt3.ggpht.com/a=s88", width: 88, height: 88 }],
+  };
+  const active = shorts.renderShortSlide(item, { active: true });
+  assert.match(active, /<img class="yt-short-ava"[^>]*loading="eager" fetchpriority="high"/);
+  const idle = shorts.renderShortSlide(item, { active: false, eager: true });
+  assert.match(idle, /<img class="yt-short-ava"[^>]*loading="lazy"/);
+  assert.ok(idle.includes(`data-avatar-key="img:https://yt3.ggpht.com/a=s88"`));
+  assert.equal(shorts.avatarKey(item), "img:https://yt3.ggpht.com/a=s88");
+  assert.equal(shorts.avatarKey({ channelHandle: "@khaleesi" }), "initial:khaleesi");
+  assert.notEqual(shorts.avatarKey(item), shorts.avatarKey({ ...item, channelThumbnails: [{ url: "https://yt3.ggpht.com/b=s88", width: 88, height: 88 }] }));
+  const { readFileSync } = await import("node:fs");
+  const src = readFileSync(new URL("./yt-shorts.js", import.meta.url), "utf8");
+  // paintSlideMeta compares the key and skips the DOM replace.
+  assert.match(src, /if \(avatar\.dataset\.avatarKey === key && avatar\.firstChild\) \{/);
+  assert.match(src, /avatar\.dataset\.avatarKey = key;\s*avatar\.innerHTML = avatarHtml\(item, "yt-short-ava", \{ eager: i === activeIndex \}\);/);
+});
+
+test("audit shorts: seed poster stashes real thumbs for after-frame upgrade", async () => {
+  const seedThumbs = [{ url: "https://i.ytimg.com/vi/abc123XYZ_-/hqdefault.jpg", width: 405, height: 720 }];
+  const realThumbs = [{ url: "https://i.ytimg.com/vi/abc123XYZ_-/sardefault.jpg", width: 720, height: 1280 }];
+  const merged = shorts.mergeShortDetail(
+    { id: "abc123XYZ_-", thumbnails: seedThumbs },
+    { id: "abc123XYZ_-", thumbnails: realThumbs },
+    null,
+  );
+  const seeded = shorts.withSeedPoster(merged, seedThumbs);
+  assert.equal(shorts.posterUrl(seeded), seedThumbs[0].url, "seed paints first");
+  assert.deepEqual(seeded.posterUpgradeThumbnails, realThumbs, "real thumbs stashed, not discarded");
+  // Same poster: nothing to upgrade.
+  const same = shorts.withSeedPoster({ id: "abc123XYZ_-", thumbnails: seedThumbs }, seedThumbs);
+  assert.deepEqual(same.posterUpgradeThumbnails, []);
+  // Upgrade survives a later detail merge (normalize keeps it).
+  const again = shorts.mergeShortDetail(seeded, { id: "abc123XYZ_-", title: "T" }, null);
+  assert.deepEqual(again.posterUpgradeThumbnails, realThumbs);
+  const { readFileSync } = await import("node:fs");
+  const src = readFileSync(new URL("./yt-shorts.js", import.meta.url), "utf8");
+  // Upgrade is gated on the first presented frame, both paths.
+  assert.match(src, /function upgradeSeedPoster\(slide, item\) \{\s*if \(!slide \|\| !item\?\.posterUpgradeThumbnails\?\.length\) return;\s*if \(!slide\.classList\.contains\("has-frame"\)\) return;/);
+  assert.match(src, /slide\.classList\.add\("has-frame"\);\s*slide\.classList\.remove\("loading"\);\s*openShortAudio\(slide\);\s*const item = items\.find\(\(x\) => x\.id === id\);\s*upgradeSeedPoster\(slide, item\);/);
+});
+
+test("fetchMoreShorts: dead token reseeds, never ends, dedupes", async () => {
+  const items = [{ id: "a" }, { id: "b" }, { id: "c" }];
+  const calls = [];
+  const api = {
+    shortsFeed: async (seed, cont) => {
+      calls.push([seed, cont]);
+      if (cont === "dead") return { items: [{ id: "b" }, { id: "c" }], continuation: null };
+      if (seed === "c") return { items: [{ id: "c" }, { id: "d" }, { id: "e" }], continuation: "tok2" };
+      return { items: [], continuation: null };
+    },
+    home: async () => ({ shelves: [], continuation: null }),
+  };
+  const r = await shorts.fetchMoreShorts(api, items, { continuation: "dead" });
+  assert.deepEqual(r.added.map((x) => x.id), ["d", "e"]);
+  assert.deepEqual(r.sources, ["continuation", "reseed-seeded"]);
+  assert.equal(r.state.continuation, "tok2");
+  assert.deepEqual(calls, [[null, "dead"], ["c", null]]);
+});
+
+test("fetchMoreShorts: all-duplicate sources cap out, no infinite loop", async () => {
+  const items = [{ id: "a" }, { id: "b" }, { id: "c" }, { id: "d" }];
+  let n = 0;
+  const api = {
+    shortsFeed: async () => { n++; return { items: items.slice(), continuation: null }; },
+    home: async () => { n++; return { shelves: [{ kind: "shorts", videos: items.slice() }], continuation: null }; },
+    homeContinue: async () => { n++; return { shelves: [], continuation: null }; },
+  };
+  const r = await shorts.fetchMoreShorts(api, items, { continuation: null });
+  assert.equal(r.added.length, 0);
+  assert.ok(r.attempts <= shorts.SHORTS_LOAD_MAX_ATTEMPTS, `attempts ${r.attempts}`);
+  assert.ok(n <= shorts.SHORTS_LOAD_MAX_ATTEMPTS);
+  // Sources actually rotated: seeded, seedless and home all tried.
+  assert.ok(r.sources.includes("reseed-seeded"));
+  assert.ok(r.sources.includes("reseed-seedless"));
+  assert.ok(r.sources.some((x) => x.startsWith("home")));
+});
+
+test("fetchMoreShorts: home continuation supplies when reel feed absent", async () => {
+  const api = {
+    home: async () => ({ shelves: [{ kind: "shorts", videos: [{ id: "h1", isShort: true }] }], continuation: "ht" }),
+    homeContinue: async () => ({ shelves: [], continuation: null }),
+  };
+  const r = await shorts.fetchMoreShorts(api, [{ id: "a" }], {});
+  assert.deepEqual(r.added.map((x) => x.id), ["h1"]);
+  assert.equal(r.state.homeToken, "ht");
+});

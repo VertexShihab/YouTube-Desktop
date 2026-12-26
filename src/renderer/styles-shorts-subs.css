@@ -1,7 +1,19 @@
 /* Shorts player + Subscriptions channel row (round 2).
    AniFam shell tokens only; the Short stage itself stays black in
    both themes (it is video), the rail and page chrome follow the
-   theme like youtube.com's light Shorts page. */
+   theme like youtube.com's light Shorts page.
+
+   Ambient colour: the empty space beside the portrait stage is
+   NOT painted here — it stays transparent so the app-wide
+   AniFam backdrop fills it (styles-glass.css #bg-art: the
+   current Short's thumbnail blurred, dark blur 52px / saturate
+   1.35 / brightness pageDimFor(0.5 base) under shade+vignette,
+   light blur 90px / saturate 1.15 under a 0.68 white pastel
+   wash, 1.4s crossfade between two layers; --tint/--tint-rgb
+   sampled from the same thumbnail, accent.js). yt-shorts.js
+   drives it per active Short and pre-samples prev/next.
+   Rail/nav surfaces stay opaque theme cards on top of it, so
+   text contrast does not depend on the poster's brightness. */
 
 .grow { flex: 1; }
 
@@ -12,6 +24,9 @@
   height: 100%;
   min-height: 0;
   color: var(--text);
+  /* Transparent: the ambient blurred-poster backdrop behind
+     #app is the side-space fill, in both themes. */
+  background: transparent;
 }
 .yt-shorts-main {
   position: relative;
@@ -30,6 +45,9 @@
 .yt-shorts-feed::-webkit-scrollbar { display: none; }
 
 .yt-short-slide {
+  /* Transparent for the same reason: only the stage + rail
+     paint; the space around them is ambient colour. */
+  background: transparent;
   height: 100%;
   scroll-snap-align: start;
   scroll-snap-stop: always;
@@ -350,7 +368,10 @@ body.reduce-motion .yt-short-slide .yt-short-stage::after { animation: none; }
   height: 52px;
   border: 1px solid var(--line);
   border-radius: 50%;
+  /* Opaque card (light: tint pastel mix) over the ambient
+     backdrop — icon contrast never rides on poster brightness. */
   background: var(--card);
+  box-shadow: 0 6px 18px rgb(0 0 0 / 0.35);
   color: var(--text);
   display: grid;
   place-items: center;
@@ -367,6 +388,8 @@ body.reduce-motion .yt-short-slide .yt-short-stage::after { animation: none; }
   font-size: 12.5px;
   font-weight: 600;
   color: var(--text);
+  /* Counts sit directly on the ambient colour. */
+  text-shadow: 0 1px 8px rgb(0 0 0 / 0.55);
   /* Fixed slot: empty skeleton counts and loaded counts occupy
      the same rail height. */
   height: 18px;
@@ -390,6 +413,7 @@ body.reduce-motion .yt-short-slide .yt-short-stage::after { animation: none; }
   border: 1px solid var(--line);
   border-radius: 50%;
   background: var(--card);
+  box-shadow: 0 6px 18px rgb(0 0 0 / 0.35);
   color: var(--text);
   display: grid;
   place-items: center;
@@ -402,10 +426,24 @@ body.reduce-motion .yt-short-slide .yt-short-stage::after { animation: none; }
   .yt-short-stage { max-width: calc(100% - 78px); }
 }
 
+.yt-shorts-more {
+  border: 1px solid var(--line-2);
+  background: var(--glass, rgb(127 127 127 / 0.14));
+  color: var(--text-strong);
+  border-radius: 999px;
+  padding: 9px 20px;
+  font: inherit;
+  font-size: 13.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.yt-shorts-more:hover { border-color: var(--accent, var(--line-2)); }
+
 .yt-shorts-end {
   scroll-snap-align: start;
   text-align: center;
   color: var(--faint);
+  text-shadow: 0 1px 8px rgb(0 0 0 / 0.55);
   font-size: 13.5px;
   padding: 26px 0 34px;
 }
@@ -421,6 +459,17 @@ body.reduce-motion .yt-short-slide .yt-short-stage::after { animation: none; }
   background: var(--bg);
 }
 .yt-shorts-comments[hidden] { display: none; }
+/* Light ambient is a pastel wash (dark text on near-white), so
+   the dark-theme shadows above flip to a soft white lift and
+   the card shadow lightens — same geometry, contrast kept. */
+[data-theme="light"] .yt-short-rail-btn,
+[data-theme="light"] .yt-shorts-nav-btn {
+  box-shadow: 0 6px 18px rgb(30 35 60 / 0.18);
+}
+[data-theme="light"] .yt-short-rail-count,
+[data-theme="light"] .yt-shorts-end {
+  text-shadow: 0 1px 6px rgb(255 255 255 / 0.65);
+}
 .yt-shorts-comments-head {
   display: flex;
   align-items: center;
@@ -695,3 +744,42 @@ body.reduce-motion .yt-short-slide .yt-short-stage::after { animation: none; }
   background: hsl(var(--disc-hue, 350) 62% 46%);
   color: #fff;
 }
+
+/* ---------- light theme: AniFam exact values (2026-12-26) ----------
+   Same audit as yt.css: YouTube-only surfaces used --card
+   (near-white in light) where AniFam fills black-alpha overlays.
+   Scoped light-only; dark untouched. The Shorts rail/nav buttons
+   deliberately stay opaque --card over the ambient backdrop
+   (contrast must not ride on poster brightness), and the stage
+   overlays stay white-on-video like AniFam's pinned player. */
+
+/* Subscriptions buttons = AniFam .wp-pill light (ov-2 + hairline,
+   ov-3 hover like .btn light). */
+[data-theme="light"] .yt-sub-see-all,
+[data-theme="light"] .yt-sub-row-nav,
+[data-theme="light"] .yt-sub-back,
+[data-theme="light"] .yt-sub-menu-btn {
+  background: var(--ov-2); border-color: var(--line);
+}
+[data-theme="light"] .yt-sub-see-all:hover,
+[data-theme="light"] .yt-sub-row-nav:hover,
+[data-theme="light"] .yt-sub-back:hover,
+[data-theme="light"] .yt-sub-menu-btn:hover {
+  background: var(--ov-3); border-color: var(--line-2);
+}
+
+/* Filter input = AniFam #searchform.open light; view toggle
+   chosen = solid (.wp-pill.on light), not pure-black text-strong. */
+[data-theme="light"] .yt-sub-filter { background: var(--ov-1); }
+[data-theme="light"] .yt-sub-filter:focus {
+  background: var(--ov-2); border-color: var(--accent-edge); outline: none;
+}
+[data-theme="light"] .yt-sub-view-toggle button.on { background: var(--solid); }
+
+/* Row hovers ov-1 (AniFam menu/suggest hover); avatar placeholders
+   raised (AniFam .dl-thumb / .card .art); names inherit --text. */
+[data-theme="light"] .yt-sub-chip-link:hover,
+[data-theme="light"] .yt-sub-cards.list .yt-sub-card:hover { background: var(--ov-1); }
+[data-theme="light"] .yt-sub-chip-ava:not(.yt-initial),
+[data-theme="light"] .yt-sub-card-ava:not(.yt-initial) { background: var(--raised); }
+[data-theme="light"] .yt-sub-card-name { color: var(--text); }

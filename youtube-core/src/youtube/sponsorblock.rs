@@ -1,6 +1,6 @@
 //! SponsorBlock (`sponsor.ajay.app`): parts of videos the community marked as
-//! sponsor, self-promotion, interaction, intro, outro, preview or off-topic
-//! music, to skip during playback.
+//! sponsor, self-promotion, interaction, intro, outro, preview, off-topic
+//! music or filler, to skip during playback.
 //!
 //! Ported from `ytm-rs/src/sponsorblock.rs`, extended to keep each segment's
 //! category and to use the full YouTube category list.
@@ -12,7 +12,7 @@ use crate::youtube::models::SponsorSegment;
 const API: &str = "https://sponsor.ajay.app/api/skipSegments";
 
 /// Categories fetched by default (the YouTube SponsorBlock category names).
-pub const CATEGORIES: &str = r#"["sponsor","selfpromo","interaction","intro","outro","preview","music_offtopic"]"#;
+pub const CATEGORIES: &str = r#"["sponsor","selfpromo","interaction","intro","outro","preview","music_offtopic","filler"]"#;
 
 #[derive(serde::Deserialize)]
 struct Video {

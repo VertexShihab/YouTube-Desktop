@@ -799,8 +799,16 @@ function wireSearch() {
         searchBox.value = el.textContent.trim();
         goSearch(searchBox.value);
       });
+      el.addEventListener("pointerenter", () => warmSearch(el.textContent.trim()));
     });
   }
+
+  // Hovering a suggestion warms that search's results + thumbs, so
+  // the click paints instantly instead of skeleton -> blank art.
+  const warmSearch = (q) => {
+    if (!q) return;
+    loadSearch().then((m) => m.prefetchSearch?.(api, q)).catch(() => {});
+  };
 
   let suggestTimer = null;
   let suggestGen = 0;
@@ -824,6 +832,7 @@ function wireSearch() {
         searchBox.value = el.textContent.trim();
         goSearch(searchBox.value);
       });
+      el.addEventListener("pointerenter", () => warmSearch(el.textContent.trim()));
     });
   };
   searchBox.addEventListener("focus", () => {
@@ -983,6 +992,8 @@ function wireDownloadEvents() {
 
 markStartup("boot");
 installDiagnostics();
+/* Native context menu suppressed in boot.js (first paint, every
+   surface); PiP window suppresses in pip.js. */
 loadSettings();
 installQueueGlobal();
 applyReduceMotion();
@@ -1036,12 +1047,25 @@ view.addEventListener(
    both restore 140 ms after scrolling stops. */
 function wireScrollBlur() {
   let viewTimer = null;
+  let liftRaf = 0;
+  const topbar = document.getElementById("topbar");
   view.addEventListener(
     "scroll",
     () => {
       document.body.classList.add("is-scrolling");
       clearTimeout(viewTimer);
       viewTimer = setTimeout(() => document.body.classList.remove("is-scrolling"), 140);
+      /* Integrated title bar (AniFam Round 90): no fill at rest, the
+         frost fades in behind the row once the page scrolls under
+         it and melts out below — never a strip edge. This toggle
+         was missing here, so scrolled content slid under a fully
+         transparent bar and the title bar read as separate. */
+      if (!liftRaf) {
+        liftRaf = requestAnimationFrame(() => {
+          liftRaf = 0;
+          topbar?.classList.toggle("lifted", view.scrollTop > 6);
+        });
+      }
     },
     { passive: true }
   );

@@ -53,12 +53,16 @@ const pill = (id, iconName, label, extra = "") =>
  *  exists once details land; the shell reserves its geometry). */
 export function renderWatchActions(details) {
   const d = details || {};
-  const likeLabel = d.likeCount ? formatViews(d.likeCount) : "Like";
+  // "Like" label with the compact count beside it ("Like 342K");
+  // unknown count (null) shows no number, never an invented one.
+  const likeKnown = d.likeCount !== null && d.likeCount !== undefined && Number.isFinite(Number(d.likeCount));
+  const likeCountText = likeKnown ? formatViews(d.likeCount) : "";
+  const on = (v) => (v ? ` class="wp-pill on"` : ` class="wp-pill"`);
   return (
-    `<button type="button" class="wp-pill yt-subscribe-pill" id="yt-subscribe" data-channel-id="${escapeHtml(d.channelId || "")}">Subscribe</button>` +
+    `<button type="button" class="wp-pill yt-subscribe-pill${d.isSubscribed ? " on" : ""}" id="yt-subscribe" data-channel-id="${escapeHtml(d.channelId || "")}" aria-pressed="${!!d.isSubscribed}">${d.isSubscribed ? "Subscribed" : "Subscribe"}</button>` +
     `<div class="wp-actions yt-watch-actions">` +
-    pill("yt-like", "thumbUp", likeLabel, `data-video-id="${escapeHtml(d.id || "")}" title="Like"`) +
-    pill("yt-dislike", "thumbDown", "Dislike", `title="Dislike"`) +
+    `<button type="button"${on(d.isLiked)} id="yt-like" data-video-id="${escapeHtml(d.id || "")}" data-like-count="${likeKnown ? Number(d.likeCount) : ""}" title="Like" aria-pressed="${!!d.isLiked}"><span class="wp-pill-ico">${icon("thumbUp", 16)}</span><span class="wp-pill-label">Like</span><span class="yt-like-count"${likeKnown ? "" : " hidden"}>${likeCountText}</span></button>` +
+    `<button type="button"${on(d.isDisliked)} id="yt-dislike" title="Dislike" aria-pressed="${!!d.isDisliked}"><span class="wp-pill-ico">${icon("thumbDown", 16)}</span><span class="wp-pill-label">Dislike</span></button>` +
     pill("yt-share", "share", "Share", `title="Copy link"`) +
     pill("yt-save", "bookmark", "Save", `data-video-id="${escapeHtml(d.id || "")}" title="Save to playlist" aria-haspopup="dialog"`) +
     pill("yt-download", "download", "Download", `data-video-id="${escapeHtml(d.id || "")}"`) +
@@ -160,8 +164,10 @@ export function renderWatchDescription(description) {
   if (!text) return "";
   return (
     `<div class="wp-panel yt-description" id="yt-description">` +
-    `<div class="yt-description-text">${linkifyDescription(text)}</div>` +
-    `<button type="button" class="yt-description-toggle" id="yt-description-toggle">Show more</button>` +
+    // dir=auto: an Arabic/Urdu/Hebrew description reads RTL, a
+    // Bengali/Hindi one LTR, decided by its own first characters.
+    `<div class="yt-description-text" dir="auto">${linkifyDescription(text)}</div>` +
+    `<button type="button" class="yt-description-toggle" id="yt-description-toggle" aria-expanded="false">…more</button>` +
     `</div>`
   );
 }
@@ -484,7 +490,10 @@ export function renderWatchActionsReserve() {
   return (
     `<span class="wp-pill yt-subscribe-pill yt-reserve" aria-hidden="true">Subscribe</span>` +
     `<div class="wp-actions yt-watch-actions yt-reserve" aria-hidden="true">` +
-    reservePill("thumbUp", "Like") + reservePill("thumbDown", "Dislike") +
+    // Like reserve carries a count-width placeholder so the row
+    // does not widen when "Like 342K" replaces it.
+    `<span class="wp-pill yt-reserve" aria-hidden="true"><span class="wp-pill-ico">${icon("thumbUp", 16)}</span><span class="wp-pill-label">Like</span><span class="yt-like-count">342K</span></span>` +
+    reservePill("thumbDown", "Dislike") +
     reservePill("share", "Share") + reservePill("bookmark", "Save") +
     reservePill("download", "Download") +
     `</div>`
@@ -775,6 +784,52 @@ export function fadeWatchOverlayOnFirstFrame(overlay, video, { timeoutMs = 8000,
 }
 
 /**
+ * Play-intent watchdog for a fresh watch mount (autoplay next
+ * included): attachPlayer's tryPlay rides loadedmetadata and
+ * chrome plays once after attach, but a play() interrupted by
+ * the seek-to-start / a re-source can still land the new video
+ * paused at 0:00 behind the poster (audit 2026-12-26: ended ->
+ * next sat paused at 0.03 in 1 of 4 live runs). For the first
+ * seconds, if the element is paused with data ready and the
+ * user has not touched the player, play again. Any pointer or
+ * key interaction cancels the watchdog, so a deliberate early
+ * pause is never fought. Returns a cancel function.
+ */
+export function armWatchPlayIntent(video, { windowMs = 6000, isCurrent = () => true } = {}) {
+  if (!video?.addEventListener) return () => {};
+  let done = false;
+  const timers = [];
+  const cleanup = () => {
+    for (const t of timers) clearTimeout(t);
+    video.removeEventListener?.("canplay", retry);
+    video.removeEventListener?.("pause", retrySoon);
+    if (typeof document !== "undefined") {
+      document.removeEventListener?.("pointerdown", cancel, true);
+      document.removeEventListener?.("keydown", cancel, true);
+    }
+  };
+  const cancel = () => { if (!done) { done = true; cleanup(); } };
+  const retry = () => {
+    if (done || !isCurrent()) return;
+    if (video.paused && !video.ended && (video.readyState || 0) >= 2) {
+      try { video.play()?.catch?.(() => {}); } catch { /* ignore */ }
+    }
+  };
+  const retrySoon = () => { timers.push(setTimeout(retry, 250)); };
+  video.addEventListener("canplay", retry);
+  video.addEventListener("pause", retrySoon);
+  if (typeof document !== "undefined") {
+    document.addEventListener?.("pointerdown", cancel, true);
+    document.addEventListener?.("keydown", cancel, true);
+  }
+  timers.push(setTimeout(retry, 1500));
+  timers.push(setTimeout(retry, 3500));
+  timers.push(setTimeout(cancel, windowMs));
+  retry();
+  return cancel;
+}
+
+/**
  * Fills the loading shell in place when watch data lands: same
  * page/slot/title/meta/channel/up-next-head nodes, text updated
  * only where it changed, reserved placeholders swapped for the
@@ -950,7 +1005,24 @@ export async function mountWatch(root, videoId, deps = {}) {
   // right as the video starts — a page-wide flicker.
   let backdropSent = false;
   let titleSent = "";
+  const parkPlayerRoot = (host) => {
+    const parkedPlayer = host.querySelector("#player-root");
+    if (parkedPlayer && typeof document !== "undefined" && document.body) {
+      parkedPlayer.hidden = true;
+      document.body.append(parkedPlayer);
+    }
+  };
   if (!sameSession) {
+    // Park the player chrome before replacing the page: on a
+    // watch -> watch mount (autoplay next, up-next click) the
+    // #player-root still sits in the old slot, and root.innerHTML
+    // would detach it — chrome's getElementById lookups (p-menu,
+    // p-title, …) then return null and openSession dies with
+    // "Cannot set properties of null (setting 'hidden')", leaving
+    // the next video on an error card. yt-app's teardown normally
+    // parks it via closeSession first; this keeps mountWatch safe
+    // on its own (audit 2026-12-26, ended -> next first frame).
+    parkPlayerRoot(root);
     root.innerHTML = renderWatchLoadingShell({
       videoId,
       meta,
@@ -1000,6 +1072,7 @@ export async function mountWatch(root, videoId, deps = {}) {
     const rawMsg = e && e.message ? e.message : String(e);
     const signIn = rawMsg.startsWith("sign_in_required:");
     const msg = signIn ? rawMsg.slice("sign_in_required:".length).trim() : rawMsg;
+    parkPlayerRoot(root);
     root.innerHTML = renderWatchErrorShell({
       videoId,
       meta,
@@ -1223,6 +1296,9 @@ export async function mountWatch(root, videoId, deps = {}) {
   }
   setPlaceholder(false);
   bindMediaSession(details, thumb);
+  const cancelPlayIntent = !openError && deps.resumePlay !== false
+    ? armWatchPlayIntent(playerVideo(), { isCurrent })
+    : () => {};
 
   const videoEl = playerVideo();
   const positionVideo = {
@@ -1230,6 +1306,7 @@ export async function mountWatch(root, videoId, deps = {}) {
     title: details.title || "",
     channelName: details.channelName || "",
     channelId: details.channelId || "",
+    channelThumbnails: Array.isArray(details.channelThumbnails) ? details.channelThumbnails : [],
     durationSecs: details.durationSecs || 0,
     thumb: bestThumbnail(details.thumbnails, 480),
   };
@@ -1303,10 +1380,30 @@ export async function mountWatch(root, videoId, deps = {}) {
   const descToggle = root.querySelector("#yt-description-toggle");
   if (desc && descToggle) {
     const text = desc.querySelector(".yt-description-text");
-    if (cleanDescription(details.description).length < 220) descToggle.hidden = true;
+    // The toggle follows measured overflow, not character count:
+    // a 150-char description in short lines clamps past 3 lines
+    // (old <220 rule hid the only way to read the rest), and a
+    // 400-char one-liner fits without a toggle.
+    const paintDescToggle = () => {
+      const open = desc.classList.contains("open");
+      const overflowing = text.scrollHeight > text.clientHeight + 1;
+      descToggle.hidden = !open && !overflowing;
+      descToggle.textContent = open ? "Show less" : "…more";
+      descToggle.setAttribute("aria-expanded", String(open));
+      desc.classList.toggle("clamped", !open && overflowing);
+    };
+    requestAnimationFrame(paintDescToggle);
     descToggle.addEventListener("click", () => {
-      const open = desc.classList.toggle("open");
-      descToggle.textContent = open ? "Show less" : "Show more";
+      desc.classList.toggle("open");
+      paintDescToggle();
+    });
+    // youtube.com: clicking the collapsed panel expands it too
+    // (links/timestamps keep their own behaviour).
+    desc.addEventListener("click", (e) => {
+      if (desc.classList.contains("open") || descToggle.hidden) return;
+      if (e.target.closest?.("a, button")) return;
+      desc.classList.add("open");
+      paintDescToggle();
     });
     text.addEventListener("click", (e) => {
       const btn = e.target.closest?.("[data-seek]");
@@ -1321,6 +1418,7 @@ export async function mountWatch(root, videoId, deps = {}) {
 
   return {
     stop(opts = {}) {
+      cancelPlayIntent();
       if (root._ytQueueUnsub) { root._ytQueueUnsub(); root._ytQueueUnsub = null; }
       clearInterval(positionTimer);
       prefetchStopped = true;
@@ -1336,37 +1434,83 @@ export async function mountWatch(root, videoId, deps = {}) {
 }
 
 /** Like/dislike/subscribe/share/save/download with real toggle state. */
-function wireActions(root, { api, details, videoId, streams = [] }) {
+export function wireActions(root, { api, details, videoId, streams = [] }) {
   const likeBtn = root.querySelector("#yt-like");
   const dislikeBtn = root.querySelector("#yt-dislike");
   const subBtn = root.querySelector("#yt-subscribe");
   const saveBtn = root.querySelector("#yt-save");
-  let liked = false, disliked = false, subscribed = false, saved = false;
+  let liked = !!details.isLiked, disliked = !!details.isDisliked;
+  let subscribed = !!details.isSubscribed, saved = false;
+  // null = YouTube did not serve a count; toggling must not
+  // invent "1" for a video whose real count is unknown.
+  let likeCount = details.likeCount === null || details.likeCount === undefined ||
+    !Number.isFinite(Number(details.likeCount)) ? null : Number(details.likeCount);
   const paint = (btn, on, label) => {
     if (!btn) return;
     btn.classList.toggle("on", on);
+    btn.setAttribute("aria-pressed", String(!!on));
     const l = btn.querySelector(".wp-pill-label");
     if (l && label) l.textContent = label;
   };
+  const paintLikeCount = () => {
+    paint(likeBtn, liked);
+    const countEl = likeBtn?.querySelector(".yt-like-count");
+    if (countEl) {
+      countEl.hidden = likeCount === null;
+      countEl.textContent = likeCount === null ? "" : formatViews(likeCount);
+    }
+    if (likeBtn?.dataset) likeBtn.dataset.likeCount = likeCount === null ? "" : String(likeCount);
+  };
+  // YouTube-style pop: icon scales with a spring, a few glass dots
+  // burst out, the count ticks. Pure CSS classes, removed on end.
+  const pop = (btn) => {
+    if (!btn) return;
+    btn.classList.remove("yt-pop");
+    void btn.offsetWidth; // restart the animation on rapid clicks
+    btn.classList.add("yt-pop");
+    const burst = document.createElement("span");
+    burst.className = "yt-burst";
+    burst.setAttribute("aria-hidden", "true");
+    for (let i = 0; i < 6; i++) {
+      const dot = document.createElement("i");
+      dot.style.setProperty("--a", `${i * 60}deg`);
+      burst.appendChild(dot);
+    }
+    btn.appendChild(burst);
+    setTimeout(() => { btn.classList.remove("yt-pop"); burst.remove(); }, 650);
+  };
+  const setLikeState = (nextLiked, nextDisliked) => {
+    if (likeCount !== null && nextLiked && !liked) likeCount += 1;
+    if (likeCount !== null && !nextLiked && liked && likeCount > 0) likeCount -= 1;
+    liked = nextLiked;
+    disliked = nextDisliked;
+    paintLikeCount();
+    paint(dislikeBtn, disliked);
+  };
   likeBtn?.addEventListener("click", async () => {
+    const prev = { liked, disliked };
+    setLikeState(!liked, false);
+    if (liked) pop(likeBtn);
     try {
-      await api.action({ kind: liked ? "removeLike" : "like", videoId });
-      liked = !liked;
-      if (liked) disliked = false;
-      paint(likeBtn, liked);
-      paint(dislikeBtn, disliked);
-    } catch { shellToast("Sign in to like videos"); }
+      await api.action({ kind: liked ? "like" : "removeLike", videoId });
+    } catch {
+      setLikeState(prev.liked, prev.disliked);
+      shellToast("Sign in to like videos");
+    }
   });
   dislikeBtn?.addEventListener("click", async () => {
+    const prev = { liked, disliked };
+    // Backend has dislike + removeLike; removing a dislike is the
+    // same removelike endpoint in InnerTube. YouTube serves no
+    // dislike count, so the pill keeps its label.
+    setLikeState(false, !disliked);
+    if (disliked) pop(dislikeBtn);
     try {
-      // Backend has dislike + removeLike; removing a dislike is the
-      // same removelike endpoint in InnerTube.
-      await api.action({ kind: disliked ? "removeLike" : "dislike", videoId });
-      disliked = !disliked;
-      if (disliked) liked = false;
-      paint(dislikeBtn, disliked);
-      paint(likeBtn, liked);
-    } catch { shellToast("Sign in to dislike videos"); }
+      await api.action({ kind: disliked ? "dislike" : "removeLike", videoId });
+    } catch {
+      setLikeState(prev.liked, prev.disliked);
+      shellToast("Sign in to dislike videos");
+    }
   });
   subBtn?.addEventListener("click", async () => {
     try {

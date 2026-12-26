@@ -740,11 +740,14 @@ pub async fn yt_download_start(app: AppHandle, state: State<'_, YtState>, video_
 
 async fn run_download(app: &AppHandle, client: &InnertubeClient, http: &reqwest::Client, solver: &Solver, video_id: &str, max_height: u32, session: Option<&Session>, dir: &Path, cancel: Arc<AtomicBool>) -> Result<DownloadItem, String> {
     let info = youtube_core::youtube::player::resolve_stream(client, http, solver, video_id, session, if max_height == 0 { 1080 } else { max_height }).await.map_err(err_string)?;
-    // Prefer the best dash_pair, else progressive.
+    // Prefer the best H.264 dash_pair (the ladder now leads with VP9
+    // WebM per height, which must not land in an .mp4 download),
+    // else any dash_pair, else progressive.
     let stream = info
         .streams
         .iter()
-        .find(|s| s.kind == "dash_pair")
+        .find(|s| s.kind == "dash_pair" && s.mime.contains("avc1"))
+        .or_else(|| info.streams.iter().find(|s| s.kind == "dash_pair"))
         .or_else(|| info.streams.iter().find(|s| s.kind == "progressive"))
         .cloned()
         .ok_or_else(|| err_string(YtError::NoPlayableFormat("no downloadable stream".into())))?;

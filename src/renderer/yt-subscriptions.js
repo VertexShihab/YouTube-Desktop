@@ -7,11 +7,11 @@
 // channel — never built here) and unsubscribes, both through the
 // backend with honest errors. Channel click opens the channel page.
 
-import { escapeHtml, bestThumbnail, saveLocalSubscriptions, listLocalSubscriptions } from "./yt-state.js";
+import { escapeHtml, bestThumbnail, saveLocalSubscriptions, listLocalSubscriptions, isIncognito } from "./yt-state.js";
 import { readDiskCache, SUBSCRIPTIONS_DISK_KEY } from "./yt-cache.js";
 import { renderVideoCard, wireHoverPreview, applyDeArrow, offlineBannerHtml } from "./yt-home.js";
 import {
-  skeletonGridPage, emptyState, errorState, wireStateActions, isOfflineError,
+  emptyState, errorState, wireStateActions, isOfflineError,
   paintPage, openMenu, confirmModal, toast, initialDisc,
 } from "./yt-shell.js";
 import { icon } from "./icons.js";
@@ -95,8 +95,24 @@ export function describeChannelMenu(channel) {
 
 function channelAvatar(channel, cls) {
   const url = bestThumbnail(channel.thumbnails, 160);
-  if (url) return `<img class="${cls}" src="${escapeHtml(url)}" alt="" loading="lazy" referrerpolicy="no-referrer" />`;
+  if (url) return `<img class="${cls}" src="${escapeHtml(url)}" alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer" data-ava-name="${escapeHtml(channel.title || "?")}" />`;
   return initialDisc(channel.title || "?", `${cls} yt-initial`);
+}
+
+/** A served avatar URL can still 404 (expired yt3 link): swap the
+ *  broken img for the initial disc instead of a blank circle.
+ *  Inline onerror is CSP-blocked, so mounts wire this. */
+export function wireAvatarFallback(root) {
+  root?.querySelectorAll?.("img[data-ava-name]:not([data-ava-wired])").forEach((img) => {
+    img.dataset.avaWired = "1";
+    const swap = () => {
+      const holder = document.createElement("span");
+      holder.innerHTML = initialDisc(img.dataset.avaName || "?", `${img.className.replace(/\bimg-fade\b|\bloaded\b|\bimg-broken\b/g, "").trim()} yt-initial`);
+      img.replaceWith(holder.firstElementChild);
+    };
+    if (img.complete && img.naturalWidth === 0 && img.src) swap();
+    else img.addEventListener("error", swap, { once: true });
+  });
 }
 
 function bellBadge(channel) {
@@ -201,6 +217,56 @@ export function renderAllChannelsPage(channels, { view = "grid", continuation = 
   );
 }
 
+/* ----------------------------- skeletons ---------------------------- */
+// Exact-geometry page skeletons (audit 2026-12-26): the shared
+// skeletonGridPage thumb is AniFam's 58x82 poster box stretched to
+// 277x82 (styles-auth height wins over yt.css aspect-ratio) vs the
+// real 277x156 card thumb, and it has no channel row, so the grid
+// jumped ~200px when content landed. Inline geometry here keeps
+// title / channel row / first grid row at their final positions;
+// the grey-alpha shimmer reads in both themes (flat --card is
+// near-white on the light page).
+const SK_BG = "background:linear-gradient(100deg,rgb(128 128 128/.16) 30%,rgb(128 128 128/.30) 50%,rgb(128 128 128/.16) 70%);background-size:200% 100%";
+const skLine = (w, h = 12, mt = 8) =>
+  `<div class="sk-line" style="width:${w};height:${h}px;margin-top:${mt}px;${SK_BG}"></div>`;
+const skCard = () =>
+  `<div class="yt-card sk" aria-hidden="true">` +
+  `<div class="sk-thumb" style="width:100%;height:auto;aspect-ratio:16/9;border-radius:12px;${SK_BG}"></div>` +
+  `<div style="display:flex;gap:10px;min-height:85px">` +
+  `<div style="width:36px;height:36px;flex:none;border-radius:50%;${SK_BG}"></div>` +
+  `<div style="flex:1;min-width:0">${skLine("92%", 14, 2)}${skLine("70%", 14, 7)}${skLine("45%", 12, 10)}${skLine("55%", 12, 7)}</div>` +
+  `</div></div>`;
+const skGrid = (n = 12) => `<div class="yt-grid">${Array.from({ length: n }, skCard).join("")}</div>`;
+
+/** Subscriptions skeleton: title, channel row (164px), feed grid. */
+export function skeletonSubscriptionsPage() {
+  const chips = Array.from({ length: 10 }, () =>
+    `<div style="flex:0 0 96px;display:flex;flex-direction:column;align-items:center;gap:8px;padding:10px 4px 8px;height:106px;box-sizing:border-box">` +
+    `<div style="width:64px;height:64px;border-radius:50%;${SK_BG}"></div>${skLine("64px", 12, 0)}</div>`).join("");
+  return (
+    `<div class="yt-page yt-subscriptions" aria-busy="true">` +
+    `<h1 class="yt-page-title">Subscriptions</h1>` +
+    `<section class="yt-sub-channels"><div class="yt-sub-channels-head" style="margin-bottom:6px"><h2 class="yt-shelf-title">Channels</h2></div>` +
+    `<div style="display:flex;gap:6px;padding:4px 2px 8px;overflow:hidden">${chips}</div></section>` +
+    skGrid() +
+    `</div>`
+  );
+}
+
+/** See-all skeleton: head row, then channel cards in the saved view. */
+export function skeletonAllChannelsPage(view = "grid") {
+  const card = () =>
+    `<div class="yt-sub-card sk" aria-hidden="true"><div class="yt-sub-card-link">` +
+    `<div style="width:52px;height:52px;flex:none;border-radius:50%;${SK_BG}"></div>` +
+    `<div style="flex:1;min-width:0">${skLine("65%", 14, 2)}${skLine("45%", 12, 8)}</div></div></div>`;
+  return (
+    `<div class="yt-page yt-subscriptions-all" aria-busy="true">` +
+    `<div class="yt-sub-all-head"><h1 class="yt-page-title">All channels</h1></div>` +
+    `<div class="yt-sub-cards ${view === "list" ? "list" : "grid"}">${Array.from({ length: 12 }, card).join("")}</div>` +
+    `</div>`
+  );
+}
+
 /* ------------------------------ mounts ----------------------------- */
 
 function diskStore() {
@@ -260,6 +326,7 @@ function wireChannelMenus(root, state) {
       const result = await state.api.subscriptionNotification(channel.id, item.level, params);
       channel.notificationLevel = result?.level || item.level;
       repaintChannel(root, channel);
+      wireAvatarFallback(root);
       wireChannelMenus(root, state);
       toast(result?.verified ? `Notifications: ${item.label}` : "Notification preference sent");
     } catch (e) {
@@ -316,34 +383,42 @@ async function loadFeed(api, continuation = null) {
   return { videos: Array.isArray(videos) ? videos : [], continuation: null };
 }
 
-/** Mounts Subscriptions: channel row + infinite videos feed. */
+/** Mounts Subscriptions: channel row + infinite videos feed.
+ *  Cache-first: the disk copy paints instantly on revisit (no
+ *  skeleton flash), then the fresh page swaps in without replaying
+ *  the page-enter animation. Incognito never reads the disk copy. */
 export async function mountSubscriptionsPage(root, deps = {}) {
   const api = deps.youtube || window.youtube;
   let destroyed = false;
   const cleanup = () => { destroyed = true; observer?.disconnect(); };
   let observer = null;
 
-  const paintOffline = () => {
+  const paintCached = (offline) => {
+    if (isIncognito()) return false;
     const videos = readDiskCache(diskStore(), SUBSCRIPTIONS_DISK_KEY);
     if (!Array.isArray(videos) || !videos.length) return false;
     const channels = dedupeAppendChannels([], listLocalSubscriptions());
-    root.innerHTML = offlineBannerHtml() + renderSubscriptionsPage({
+    root.innerHTML = (offline ? offlineBannerHtml() : "") + renderSubscriptionsPage({
       channels: channels.length ? channels : channelsFromVideos(videos),
       videos,
     });
     paintPage(root);
+    wireAvatarFallback(root);
+    wireChannelMenus(root, { channels: channels.length ? channels : channelsFromVideos(videos), api });
     wireHoverPreview(root, { api, onSave: deps.onSave });
     return true;
   };
-  if (isOfflineNow() && paintOffline()) return cleanup;
+  if (isOfflineNow() && paintCached(true)) return cleanup;
 
-  root.innerHTML = skeletonGridPage("Subscriptions");
+  const cachedPainted = paintCached(false);
+  if (!cachedPainted) root.innerHTML = skeletonSubscriptionsPage();
   const [channelsResult, feedResult] = await Promise.allSettled([loadChannels(api), loadFeed(api)]);
   if (destroyed) return cleanup;
   if (feedResult.status === "rejected" && channelsResult.status === "rejected") {
     const e = feedResult.reason;
     if (notSignedIn(e)) signInGate(root, deps);
-    else if (isOfflineError(e) && paintOffline()) { /* painted */ }
+    else if (cachedPainted) toast("Subscriptions could not refresh");
+    else if (isOfflineError(e) && paintCached(true)) { /* painted */ }
     else {
       root.innerHTML = `<div class="yt-page">${errorState({ message: e?.message || "" })}</div>`;
       wireStateActions(root, { onRetry: () => mountSubscriptionsPage(root, deps) });
@@ -359,7 +434,10 @@ export async function mountSubscriptionsPage(root, deps = {}) {
   }
 
   root.innerHTML = renderSubscriptionsPage({ channels, videos, continuation });
+  // A cache-first repaint is not a page enter: no 320ms jump.
+  if (cachedPainted && root.firstElementChild) root.firstElementChild.dataset.pageEntered = "1";
   paintPage(root);
+  wireAvatarFallback(root);
   const state = { channels, api };
   wireChannelMenus(root, state);
   wireHoverPreview(root, { api, onSave: deps.onSave });
@@ -373,19 +451,28 @@ export async function mountSubscriptionsPage(root, deps = {}) {
     });
   });
 
-  // Infinite videos feed.
+  // Infinite videos feed. The observer roots at #view (the scroll
+  // pane): a viewport-rooted observer's rootMargin is clipped by
+  // #view, so prefetch never happened and the spinner sat visible
+  // at the bottom. Continuation pages can repeat videos already
+  // shown; dedupe by id, and stop on an empty/repeated token.
   const sentinel = root.querySelector("[data-subs-sentinel]");
   if (sentinel && continuation) {
+    const seen = new Set(videos.map((v) => v.id));
     let loading = false;
     observer = new IntersectionObserver(async (entries) => {
       if (!entries.some((entry) => entry.isIntersecting) || loading || destroyed) return;
       loading = true;
       try {
+        const used = continuation;
         const page = await loadFeed(api, continuation);
-        continuation = page.continuation;
+        const fresh = (page.videos || []).filter((v) => v?.id && !seen.has(v.id) && seen.add(v.id));
+        continuation = page.continuation && page.continuation !== used && (page.videos || []).length
+          ? page.continuation : null;
         const grid = root.querySelector("[data-subs-videos]");
-        grid?.insertAdjacentHTML("beforeend", page.videos.map((v) => videoCard(v, false)).join(""));
+        if (fresh.length) grid?.insertAdjacentHTML("beforeend", fresh.map((v) => videoCard(v, false)).join(""));
         paintPage(root);
+        wireAvatarFallback(root);
         wireHoverPreview(root, { api, onSave: deps.onSave });
         applyDeArrow(root);
         if (!continuation) {
@@ -403,7 +490,7 @@ export async function mountSubscriptionsPage(root, deps = {}) {
       } finally {
         loading = false;
       }
-    }, { rootMargin: "600px" });
+    }, { root: root.closest?.("#view") || null, rootMargin: "900px 0px" });
     observer.observe(sentinel);
   }
   return cleanup;
@@ -419,7 +506,17 @@ export async function mountAllChannels(root, deps = {}) {
   let view = "grid";
   try { view = localStorage.getItem("yt.subs-channels-view") === "list" ? "list" : "grid"; } catch { /* grid */ }
 
-  root.innerHTML = skeletonGridPage("All channels");
+  // Cache-first from the local channel list (no skeleton flash on
+  // revisit); incognito never reads it.
+  const localChannels = isIncognito() ? [] : dedupeAppendChannels([], listLocalSubscriptions());
+  const cachedPainted = localChannels.length > 0;
+  if (cachedPainted) {
+    root.innerHTML = renderAllChannelsPage(localChannels, { view });
+    paintPage(root);
+    wireAvatarFallback(root);
+  } else {
+    root.innerHTML = skeletonAllChannelsPage(view);
+  }
   let channels = [];
   let continuation = null;
   try {
@@ -429,6 +526,10 @@ export async function mountAllChannels(root, deps = {}) {
   } catch (e) {
     if (destroyed) return cleanup;
     if (notSignedIn(e)) signInGate(root, deps);
+    else if (cachedPainted) {
+      toast("Channels could not refresh");
+      wireChannelMenus(root, { channels: localChannels, api });
+    }
     else {
       root.innerHTML = `<div class="yt-page">${errorState({ message: e?.message || "" })}</div>`;
       wireStateActions(root, { onRetry: () => mountAllChannels(root, deps) });
@@ -438,7 +539,9 @@ export async function mountAllChannels(root, deps = {}) {
   if (destroyed) return cleanup;
 
   root.innerHTML = renderAllChannelsPage(channels, { view, continuation });
+  if (cachedPainted && root.firstElementChild) root.firstElementChild.dataset.pageEntered = "1";
   paintPage(root);
+  wireAvatarFallback(root);
   const state = { channels, api };
   wireChannelMenus(root, state);
 
@@ -478,6 +581,8 @@ export async function mountAllChannels(root, deps = {}) {
         const added = dedupeAppendChannels(state.channels, page?.channels || []);
         state.channels = [...state.channels, ...added];
         cardsEl?.insertAdjacentHTML("beforeend", added.map(renderChannelCard).join(""));
+        paintPage(root);
+        wireAvatarFallback(root);
         wireChannelMenus(root, state);
         applyFilter();
         if (!continuation) {
@@ -495,7 +600,7 @@ export async function mountAllChannels(root, deps = {}) {
       } finally {
         loading = false;
       }
-    }, { rootMargin: "600px" });
+    }, { root: root.closest?.("#view") || null, rootMargin: "900px 0px" });
     observer.observe(sentinel);
   }
   return cleanup;

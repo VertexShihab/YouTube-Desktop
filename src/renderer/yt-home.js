@@ -36,16 +36,32 @@ import {
   openMenu,
   toast,
   prewarmStream,
+  rememberChannelAvatar,
+  cachedChannelAvatar,
+  avatarSizedVariant,
 } from "./yt-shell.js";
 import { icon } from "./icons.js";
 
 export { heroSlides };
 
-/** Channel avatar image when the backend has one, else initial disc. */
-export function channelAvatar(video, cls = "") {
-  const url = bestThumbnail(video?.channelThumbnails, 88);
-  if (url) return `<img class="yt-chan-ava ${cls}" src="${escapeHtml(url)}" alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer" />`;
-  return initialDisc(video?.channelName, cls ? `yt-initial ${cls}` : undefined);
+/** Channel avatar image: the backend's own, else the channel's
+    cached avatar from another surface (history/continue items
+    often carry none while feed cards of the same channel do),
+    else the initial disc. A broken avatar retries the sized
+    googleusercontent variant once, then swaps to the disc —
+    never a broken img (wireThumbFallbacks handles both). */
+export function channelAvatar(video, cls = "", { eager = false } = {}) {
+  const own = bestThumbnail(video?.channelThumbnails, 88);
+  if (own) rememberChannelAvatar(video, own);
+  const url = own || cachedChannelAvatar(video);
+  if (!url) return initialDisc(video?.channelName, cls ? `yt-initial ${cls}` : undefined);
+  const retry = avatarSizedVariant(url, 88);
+  return (
+    `<img class="yt-chan-ava ${cls}" src="${escapeHtml(url)}" alt=""` +
+    (retry && retry !== url ? ` data-avatar-retry="${escapeHtml(retry)}"` : "") +
+    ` data-avatar-name="${escapeHtml(video?.channelName || "")}"` +
+    ` loading="${eager ? "eager" : "lazy"}" decoding="async" referrerpolicy="no-referrer" />`
+  );
 }
 
 /* Thumbnail right-size: the card slot is ~340px (4 across, stepping
@@ -175,7 +191,28 @@ export function wireThumbFallbacks(doc = typeof document !== "undefined" ? docum
     "error",
     (e) => {
       const img = e.target;
-      if (img?.tagName === "IMG" && img.dataset?.thumbFallback) advance(img);
+      if (img?.tagName !== "IMG") return;
+      if (img.dataset?.thumbFallback) {
+        advance(img);
+        return;
+      }
+      // Channel avatar: one sized-variant retry, then the initial
+      // disc in the same slot. Never a broken img.
+      if (img.classList?.contains("yt-chan-ava")) {
+        const retry = img.dataset.avatarRetry;
+        if (retry) {
+          delete img.dataset.avatarRetry;
+          img.src = retry;
+          return;
+        }
+        const tmp = doc.createElement("div");
+        tmp.innerHTML = initialDisc(img.dataset.avatarName || "");
+        const disc = tmp.firstElementChild;
+        if (disc) {
+          disc.classList.add("loaded");
+          img.replaceWith(disc);
+        }
+      }
     },
     true
   );
@@ -251,7 +288,7 @@ export function renderVideoCard(video, opts = {}) {
     bar +
     `</div>` +
     `<div class="yt-card-body">` +
-    channelAvatar(v) +
+    channelAvatar(v, "", { eager: !!opts.eager || !!opts.avatarEager }) +
     `<div class="yt-card-text">` +
     `<div class="yt-card-title">${escapeHtml(v.title || "")}</div>` +
     (v.channelName ? `<div class="yt-card-channel">${escapeHtml(v.channelName)}</div>` : "") +
@@ -335,9 +372,15 @@ export function renderShelf(shelf, index = 0, opts = {}) {
 }
 
 /**
- * Continue Watching entries: account history first (videos with a
- * resume point), local positions merged in (local time wins for the
- * same video, local-only videos appended). Pure; unit tested.
+ * Continue Watching entries, newest first: local positions first
+ * (listContinue is recency-sorted, and an in-app watch is by
+ * definition the most recent thing watched — account history has
+ * no timestamps to order against), then account-history videos
+ * with a resume point that are not already there. Local time wins
+ * for the same video. Pure; unit tested.
+ * (Before: history first, local appended — with 4+ history items
+ * a just-watched video never reached the visible row, so Continue
+ * Watching looked frozen while History updated.)
  * history: backend Video[] (resumeProgress 0..1 when known).
  * local: listContinue() entries {id,title,channelName,thumb,t,durationSecs,progress}.
  */
@@ -347,35 +390,94 @@ export function mergeContinue(history, local, cap = 12) {
   const localById = new Map(loc.map((e) => [e.id, e]));
   const anyProgress = hist.some((v) => typeof v.resumeProgress === "number");
   const picked = anyProgress
-    ? hist.filter((v) => v.resumeProgress > 0.02 && v.resumeProgress < 0.95)
+    ? hist.filter((v) => v.resumeProgress >= 0.01 && v.resumeProgress < 0.95)
     : hist.slice(0, 8);
   const out = [];
   const seen = new Set();
+  // Local first, newest first (see header). History metadata still
+  // enriches a local entry when both know the video.
+  const histById = new Map(picked.map((v) => [v.id, v]));
+  for (const e of loc) {
+    if (seen.has(e.id)) continue;
+    seen.add(e.id);
+    const h = histById.get(e.id);
+    out.push({
+      video: {
+        id: e.id,
+        title: e.title || h?.title || "",
+        channelId: e.channelId || h?.channelId || "",
+        channelName: e.channelName || h?.channelName || "",
+        channelThumbnails: Array.isArray(e.channelThumbnails) && e.channelThumbnails.length
+          ? e.channelThumbnails
+          : Array.isArray(h?.channelThumbnails) ? h.channelThumbnails : [],
+        thumbnails: e.thumb ? [{ url: e.thumb, width: 480, height: 270 }]
+          : Array.isArray(h?.thumbnails) ? h.thumbnails : [],
+        durationSecs: e.durationSecs || h?.durationSecs || 0,
+      },
+      progress: e.progress || 0,
+      t: Math.floor(e.t || 0),
+      durationSecs: e.durationSecs || h?.durationSecs || 0,
+    });
+    if (out.length >= cap) return out;
+  }
   for (const v of picked) {
     if (seen.has(v.id)) continue;
     seen.add(v.id);
     const l = localById.get(v.id);
+    // History items often carry no channel avatar; the local
+    // resume entry for the same video may. Borrow it.
+    const video =
+      (!Array.isArray(v.channelThumbnails) || !v.channelThumbnails.length) &&
+      Array.isArray(l?.channelThumbnails) && l.channelThumbnails.length
+        ? { ...v, channelId: v.channelId || l.channelId || "", channelThumbnails: l.channelThumbnails }
+        : v;
     const durationSecs = v.durationSecs || l?.durationSecs || 0;
     const progress = l?.progress > 0 ? l.progress : v.resumeProgress || 0;
     const t = l?.t > 0 ? Math.floor(l.t) : progress > 0 && durationSecs ? Math.floor(progress * durationSecs) : 0;
-    out.push({ video: v, progress, t, durationSecs });
+    out.push({ video, progress, t, durationSecs });
     if (out.length >= cap) return out;
   }
-  for (const e of loc) {
-    if (seen.has(e.id)) continue;
-    seen.add(e.id);
-    out.push({
-      video: {
-        id: e.id,
-        title: e.title,
-        channelName: e.channelName,
-        thumbnails: e.thumb ? [{ url: e.thumb, width: 480, height: 270 }] : [],
-        durationSecs: e.durationSecs,
-      },
-      progress: e.progress || 0,
-      t: Math.floor(e.t || 0),
-      durationSecs: e.durationSecs || 0,
-    });
+  return out;
+}
+
+/**
+ * Home-return merge: fresh local positions (newest first) in front,
+ * then whatever the session/disk row already held. Returning Home
+ * after watching must show the just-watched video first — reusing
+ * the session row as-is (or stable-appending behind it) froze the
+ * row at whatever it held when Home was left. Pure.
+ */
+export function mergeContinueRecency(existing, local, cap = 12) {
+  const out = mergeContinue([], local, cap);
+  // Local resume entries carry no channel avatar (watch positions
+  // never stored one), so a just-watched card shadowed the disk /
+  // session copy that had it and painted the initial disc instead
+  // (home audit 2026-12-26: Continue c0/c1 initial discs while the
+  // disk copy held avatars). Borrow the missing display fields
+  // from the existing entry for the same video; the fresh local
+  // position/progress still wins.
+  const existingById = new Map(
+    (Array.isArray(existing) ? existing : [])
+      .map((e) => [e?.video?.id || e?.id, e?.video || e])
+      .filter(([id]) => id),
+  );
+  for (const e of out) {
+    const prev = existingById.get(e.video.id);
+    if (!prev) continue;
+    if (!e.video.channelThumbnails?.length && prev.channelThumbnails?.length) {
+      e.video.channelThumbnails = prev.channelThumbnails;
+    }
+    if (!e.video.channelId && prev.channelId) e.video.channelId = prev.channelId;
+    if (!e.video.channelName && prev.channelName) e.video.channelName = prev.channelName;
+    if (!e.video.thumbnails?.length && prev.thumbnails?.length) e.video.thumbnails = prev.thumbnails;
+    if (!e.video.title && prev.title) e.video.title = prev.title;
+  }
+  const seen = new Set(out.map((e) => e.video.id));
+  for (const e of Array.isArray(existing) ? existing : []) {
+    const id = e?.video?.id || e?.id;
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    out.push(e.video ? e : mergeContinue([], [e], 1)[0]);
     if (out.length >= cap) break;
   }
   return out;
@@ -435,7 +537,9 @@ export function writeContinueDisk(store, epoch, entries) {
     const trimmed = (Array.isArray(entries) ? entries : []).slice(0, 12).map((e) => ({
       video: {
         id: e.video.id, title: e.video.title || "",
+        channelId: e.video.channelId || "",
         channelName: e.video.channelName || "",
+        channelThumbnails: (e.video.channelThumbnails || []).slice(0, 2),
         thumbnails: (e.video.thumbnails || []).slice(0, 2),
         durationSecs: e.video.durationSecs || 0,
       },
@@ -452,7 +556,7 @@ export function renderContinueShelf(entries) {
   if (!list.length) return "";
   // Accept both mergeContinue entries and plain local entries.
   const norm = list.map((e) =>
-    e.video ? e : { video: { id: e.id, title: e.title, channelName: e.channelName, thumbnails: e.thumb ? [{ url: e.thumb, width: 480, height: 270 }] : [], durationSecs: e.durationSecs }, progress: e.progress || 0, t: Math.floor(e.t || 0) }
+    e.video ? e : { video: { id: e.id, title: e.title, channelId: e.channelId || "", channelName: e.channelName, channelThumbnails: Array.isArray(e.channelThumbnails) ? e.channelThumbnails : [], thumbnails: e.thumb ? [{ url: e.thumb, width: 480, height: 270 }] : [], durationSecs: e.durationSecs }, progress: e.progress || 0, t: Math.floor(e.t || 0) }
   );
   const cards = norm
     .slice(0, CONTINUE_ROW_MAX)
@@ -462,6 +566,7 @@ export function renderContinueShelf(entries) {
         progress: e.progress,
         eager: true,
         priority: true,
+        avatarEager: true,
       })
     )
     .join("");
@@ -527,6 +632,19 @@ export function renderHomeSkeleton({ reserveContinue = false } = {}) {
   );
 }
 
+/** The quick first-paint thumb (widest backend variant up to 720,
+ *  same pick as bestThumbnail) with its declared size, so the focal
+ *  crop can be set before the natural size is known. */
+export function heroQuickThumb(video) {
+  const thumbs = (Array.isArray(video?.thumbnails) ? video.thumbnails : []).filter((t) => t?.url);
+  if (!thumbs.length) return null;
+  const under = thumbs.filter((t) => (t.width || 0) <= 720);
+  const pick = under.length
+    ? under.reduce((a, b) => ((b.width || 0) > (a.width || 0) ? b : a))
+    : thumbs[thumbs.length - 1];
+  return { url: pick.url, width: Number(pick.width) || 0, height: Number(pick.height) || 0 };
+}
+
 /** Hero markup for the slides; mountHome drives rotation. */
 export function renderHero(slides) {
   const list = Array.isArray(slides) ? slides : [];
@@ -534,11 +652,20 @@ export function renderHero(slides) {
   const first = list[0];
   // First backdrop inline: the hero paints with its art in the same
   // frame as its title, not empty-then-fade when wireHero runs.
-  const quick = bestThumbnail(first.thumbnails, 720);
+  // Crop position comes from the declared size (heroThumbCrop), so
+  // a 4:3 letterboxed thumb is not framed like a 16:9 one.
+  const quick = heroQuickThumb(first);
+  const crop = heroThumbCrop(quick?.width, quick?.height);
   return (
     `<section class="hero" id="yt-hero" aria-label="Featured">` +
-    `<div class="hero-bg on"${quick ? ` style="background-image:url(&quot;${escapeHtml(quick)}&quot;)"` : ""}></div><div class="hero-bg"></div>` +
-    `<div class="hero-info"><div id="yt-hero-info">${renderHeroInfo(first)}</div></div>` +
+    `<div class="hero-bg on"${quick ? ` style="background-image:url(&quot;${escapeHtml(quick.url)}&quot;);background-size:cover;background-position:${crop.backgroundPosition}"` : ""}></div><div class="hero-bg"></div>` +
+    // Readability shade (inline: hero CSS lives in styles.css /
+    // yt.css, owned elsewhere). The stylesheet ::after already
+    // darkens from the left; this adds the bottom band the title,
+    // meta and buttons sit in, plus a soft top edge for the dots,
+    // so bright thumbs stay readable without hiding the art.
+    `<div class="hero-shade" aria-hidden="true" style="position:absolute;inset:0;pointer-events:none;background:linear-gradient(0deg,rgba(8,6,10,0.62) 0%,rgba(8,6,10,0.28) 34%,transparent 58%),linear-gradient(180deg,rgba(8,6,10,0.22) 0%,transparent 22%)"></div>` +
+    `<div class="hero-info"><div id="yt-hero-info" style="text-shadow:0 1px 14px rgba(0,0,0,0.55),0 1px 3px rgba(0,0,0,0.65)">${renderHeroInfo(first)}</div></div>` +
     (list.length > 1
       ? `<div class="hero-ctrl">` +
         `<button type="button" class="hero-nav" id="yt-hero-prev" aria-label="Previous featured">${icon("chevronLeft", 18)}</button>` +
@@ -572,45 +699,187 @@ export function renderHeroInfo(video) {
 }
 
 /**
- * Featured backdrop candidates, best first. The feed only carries
- * small thumbnails (360px), which stretch badly over the hero;
- * ytimg serves the same frame at maxres/sd/hq720 by video id.
- * Pure; the loader verifies each actually exists at that size
- * (ytimg answers a 120px placeholder for missing maxres).
+ * Featured backdrop plan, best first. The feed only carries small
+ * thumbnails (360px), which stretch badly over the hero (AniFam
+ * geometry: full content width x clamp(300px,46vh,420px), so the
+ * backdrop is scaled to ~1600px+ wide); ytimg serves the same
+ * frame larger by video id. Rung order is by real picture width:
+ *   maxresdefault 1280x720  16:9
+ *   hq720          720x404  16:9
+ *   sddefault      640x480  4:3, 16:9 picture letterboxed inside
+ *   hqdefault      480x360  4:3, letterboxed the same way
+ *   mqdefault      320x180  16:9
+ * hq720 outranks sddefault (wider, and no black bars to crop
+ * around) — the old chain had them swapped and accepted the first
+ * >=640px answer, so sd won whenever maxres was missing. The
+ * widest backend variant (uncapped: a 1920 variant beats maxres)
+ * is interleaved at its declared width, ahead of a same-width
+ * letterboxed rung. Pure; the loader verifies natural sizes
+ * (ytimg answers a 120x90 placeholder for a missing rung).
  */
-export function heroThumbCandidates(video) {
+export const HERO_THUMB_RUNGS = [
+  { name: "maxresdefault", width: 1280, height: 720 },
+  { name: "hq720", width: 720, height: 404 },
+  { name: "sddefault", width: 640, height: 480 },
+  { name: "hqdefault", width: 480, height: 360 },
+  { name: "mqdefault", width: 320, height: 180 },
+];
+
+export function heroThumbPlan(video) {
   const v = video || {};
-  const out = [];
-  if (/^[\w-]{6,}$/.test(v.id || "")) {
-    for (const name of ["maxresdefault", "sddefault", "hq720"]) {
-      out.push(`https://i.ytimg.com/vi/${v.id}/${name}.jpg`);
+  const id = normalizeVideoId(v.id);
+  const plan = /^[\w-]{6,20}$/.test(id)
+    ? HERO_THUMB_RUNGS.map((r) => ({ url: `https://i.ytimg.com/vi/${id}/${r.name}.jpg`, width: r.width, height: r.height, source: r.name }))
+    : [];
+  const thumbs = (Array.isArray(v.thumbnails) ? v.thumbnails : []).filter((t) => t?.url);
+  if (thumbs.length) {
+    const widest = thumbs.reduce((a, b) => ((b.width || 0) > (a.width || 0) ? b : a));
+    // A backend URL that is just a rung again (sqp params aside)
+    // adds no probe worth making.
+    const bare = (u) => String(u).split("?")[0];
+    if (!plan.some((p) => bare(p.url) === bare(widest.url))) {
+      const entry = {
+        url: widest.url,
+        width: Number(widest.width) || 0,
+        height: Number(widest.height) || 0,
+        source: "backend",
+      };
+      // Insert by declared width; unknown width goes last. On a
+      // tie the backend (usually true 16:9) precedes the rung.
+      const at = entry.width > 0 ? plan.findIndex((p) => p.width <= entry.width) : -1;
+      if (at === -1) plan.push(entry);
+      else plan.splice(at, 0, entry);
     }
   }
-  const backend = bestThumbnail(v.thumbnails, 1280);
-  if (backend && !out.includes(backend)) out.push(backend);
-  return out;
+  return plan;
 }
 
-const heroThumbCache = new Map();
-/** Resolves the best real backdrop URL for a hero slide. */
-export function loadHeroThumb(video) {
-  const key = video?.id || "";
+/** Candidate URLs only, best first (heroThumbPlan without sizes). */
+export function heroThumbCandidates(video) {
+  return heroThumbPlan(video).map((p) => p.url);
+}
+
+/**
+ * Focal crop for a backdrop of the given natural size in the hero
+ * box. background-size:cover never stretches; it scales to the
+ * hero width and crops vertically, so position-y decides which
+ * slice shows. AniFam frames its (16:9) banners at center 25%.
+ * A 4:3 sd/hq thumb carries the 16:9 picture letterboxed between
+ * black bars, so the same picture slice sits lower in the file
+ * and needs a larger position-y or the top bar and a cut title
+ * band show. Solved directly: place the picture's focal line
+ * (32% down the picture, faces/title text territory; 22% for
+ * portrait) at 42% of the hero height. heroAspect is the hero
+ * box width/height (~3.6 at desktop, ~2 in a narrow window).
+ * Blur-fill was rejected: the two stacked layers are the
+ * crossfade pair and a background layer cannot be blurred alone,
+ * so cover-crop is the honest fill at every rung. Pure.
+ */
+export function heroThumbCrop(width, height, heroAspect = 3.6) {
+  const w = Number(width) || 0;
+  const h = Number(height) || 0;
+  if (!w || !h) return { backgroundSize: "cover", backgroundPosition: "50% 25%", letterboxed: false };
+  const aspect = w / h;
+  const letterboxed = aspect > 1.2 && aspect < 1.45;
+  let focal = aspect < 1 ? 0.22 : 0.32;
+  if (letterboxed) {
+    const pictureFrac = Math.min(1, (w * 9) / 16 / h); // 16:9 picture inside the 4:3 file
+    focal = (1 - pictureFrac) / 2 + 0.32 * pictureFrac;
+  }
+  const r = heroAspect / aspect; // scaled image height / hero height under cover
+  // r near or below 1: almost no vertical crop, position barely
+  // matters and the solve is unstable — keep AniFam's 25%.
+  const y = r <= 1.08 ? 0.25 : Math.min(0.45, Math.max(0.12, (0.42 - focal * r) / (1 - r)));
+  return {
+    backgroundSize: "cover",
+    backgroundPosition: `50% ${Math.round(y * 100)}%`,
+    letterboxed,
+  };
+}
+
+/**
+ * Pick the winner from probed natural sizes: widest real picture
+ * wins (cover scales by width, so width is sharpness), aspect
+ * closeness to 16:9 breaks ties (a true 640x360 beats letterboxed
+ * 640x480). ytimg's 120x90 placeholder for a missing rung is
+ * rejected outright — painting it is the low-res flash. Pure.
+ */
+export function pickHeroThumb(probes) {
+  const real = (Array.isArray(probes) ? probes : []).filter((p) => p && p.width > 120 && p.height > 0);
+  if (!real.length) return null;
+  const aspectGap = (p) => Math.abs(p.width / p.height - 16 / 9);
+  return real.reduce((best, p) =>
+    p.width > best.width || (p.width === best.width && aspectGap(p) < aspectGap(best)) ? p : best
+  );
+}
+
+/**
+ * Probe a plan best-first with probe(entry) -> {width,height}|null
+ * (natural size), stopping as soon as nothing later can beat the
+ * best real answer on width — typically 1 probe (maxres hit) or 2
+ * (placeholder, then hq720). A downgraded answer (natural below
+ * its rung) does not stop the walk, so the widest natural wins.
+ */
+export async function resolveHeroThumb(plan, probe) {
+  const list = Array.isArray(plan) ? plan : [];
+  const seen = [];
+  for (let i = 0; i < list.length; i++) {
+    const natural = await probe(list[i]).catch(() => null);
+    if (natural?.width > 120) seen.push({ ...list[i], width: natural.width, height: natural.height });
+    const best = pickHeroThumb(seen);
+    const nextWidth = list[i + 1]?.width || 0;
+    if (best && best.width >= nextWidth) return best;
+  }
+  return pickHeroThumb(seen);
+}
+
+const heroThumbCache = new Map(); // key -> Promise<entry|null>
+const heroThumbResolved = new Map(); // key -> entry|null, once settled
+const heroThumbKey = (video) => normalizeVideoId(video?.id) || heroQuickThumb(video)?.url || "";
+
+/** Probe one URL and wait for decode, so a crossfade to it never
+ *  starts on an undecoded (blank/blurry) layer. */
+function probeHeroImage(entry) {
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.decoding = "async";
+    const timer = setTimeout(() => resolve(null), 6000);
+    img.onload = async () => {
+      try { await img.decode?.(); } catch { /* loaded is enough */ }
+      clearTimeout(timer);
+      resolve({ width: img.naturalWidth, height: img.naturalHeight });
+    };
+    img.onerror = () => { clearTimeout(timer); resolve(null); };
+    img.src = entry.url;
+  });
+}
+
+/**
+ * Resolves the best real backdrop for a slide as
+ * {url,width,height,source} (natural size), or null when every
+ * rung is a placeholder/error (caller keeps the quick thumb).
+ * Cached per video; preload and paint share the one walk.
+ */
+export function loadHeroThumbBest(video) {
+  const key = heroThumbKey(video);
   if (heroThumbCache.has(key)) return heroThumbCache.get(key);
-  const candidates = heroThumbCandidates(video);
-  const promise = (async () => {
-    for (const url of candidates) {
-      const ok = await new Promise((resolve) => {
-        const img = new Image();
-        img.onload = () => resolve(img.naturalWidth >= 640);
-        img.onerror = () => resolve(false);
-        img.src = url;
-      });
-      if (ok) return url;
-    }
-    return candidates[candidates.length - 1] || "";
-  })();
+  const promise = resolveHeroThumb(heroThumbPlan(video), probeHeroImage)
+    .then((best) => { heroThumbResolved.set(key, best); return best; })
+    .catch(() => { heroThumbResolved.set(key, null); return null; });
   heroThumbCache.set(key, promise);
   return promise;
+}
+
+/** Settled best backdrop if already known, else undefined. Lets a
+ *  slide paint straight at best res with no quick-then-upgrade. */
+export function peekHeroThumb(video) {
+  const key = heroThumbKey(video);
+  return heroThumbResolved.has(key) ? heroThumbResolved.get(key) : undefined;
+}
+
+/** Best backdrop URL only ("" when none is real). */
+export function loadHeroThumb(video) {
+  return loadHeroThumbBest(video).then((best) => best?.url || "");
 }
 
 /** Which chip is selected for the plain home feed: "All" when the
@@ -1165,6 +1434,14 @@ export function adoptFreshHome(state, fresh) {
  *  manual button replaces the auto chain (never a silent end). */
 export const MAX_RESEED_STREAK = 3;
 
+/** Consecutive fresh seeds suppressed whole because every seed
+ *  id is still in the DOM (never repaint a visible duplicate).
+ *  Anti-starvation is another fresh-seed fetch — a new browse
+ *  usually rotates the top set / token — not a repaint, so this
+ *  budget is wider than MAX_RESEED_STREAK; a user scroll or a
+ *  paint resets it, and the button ends it (never silence). */
+export const MAX_SUPPRESSED_RESEEDS = 6;
+
 /** After an append: chain the next page while the sentinel is
  *  still near (observer will not re-fire) or nothing painted, but
  *  cap consecutive empty pages and offer a manual button instead
@@ -1174,8 +1451,14 @@ export const MAX_RESEED_STREAK = 3;
  *  capped by reseedStreak so a broken backend ends in a button,
  *  never silence. Painted + sentinel far waits for the scroll;
  *  loadMore reseeds when the sentinel fires. */
-export function nextLoadAction({ painted, continuation, emptyStreak, sentinelNear, chainStreak = 0, reseedStreak = 0 }) {
+export function nextLoadAction({ painted, continuation, emptyStreak, sentinelNear, chainStreak = 0, reseedStreak = 0, suppressedStreak = 0 }) {
   if (!continuation) {
+    if (suppressedStreak > 0) {
+      // Whole seed still in the DOM: fetch a fresh seed again
+      // instead of repainting duplicates, up to the budget.
+      if (suppressedStreak >= MAX_SUPPRESSED_RESEEDS) return "button";
+      return !painted || sentinelNear ? "reseed" : "idle";
+    }
     if (reseedStreak >= MAX_RESEED_STREAK) return "button";
     return !painted || sentinelNear ? "reseed" : "idle";
   }
@@ -1185,6 +1468,28 @@ export function nextLoadAction({ painted, continuation, emptyStreak, sentinelNea
   return "idle";
 }
 
+/** A real user scroll (wheel/touch/pointer/key, never a
+ *  programmatic anchor restore) earns a fresh chain budget:
+ *  the chain cap exists to stop a silent token-burning loop,
+ *  not to stall a user actively scrolling at the bottom behind
+ *  a "Load more" flash. Resets chainStreak; when the cap had
+ *  already stalled the feed (chainCapped, button showing) it
+ *  also clears the empty/reseed/suppressed streaks like the
+ *  button click does and returns true so the caller can
+ *  auto-continue when the sentinel is near. Pure. */
+export function noteUserScroll(state) {
+  if (!state) return false;
+  const capped = !!state.chainCapped;
+  state.chainStreak = 0;
+  if (capped) {
+    state.chainCapped = false;
+    state.emptyStreak = 0;
+    state.reseedStreak = 0;
+    state.suppressedStreak = 0;
+  }
+  return capped;
+}
+
 /** Merge a fresh-seed page (token exhausted: re-requested home
  *  browse or chip params) into a chip state. The fresh page
  *  usually repeats the top set: dedupe eats it and the chain
@@ -1192,18 +1497,37 @@ export function nextLoadAction({ painted, continuation, emptyStreak, sentinelNea
  *  duplicates AND brings no new token (none, or one already
  *  used) is seen relaxed for the fresh seed alone — a new
  *  dedupe epoch, so the seed paints once and later pages
- *  dedupe inside the epoch instead of starving forever. */
-export function mergeReseedPage(state, fresh) {
+ *  dedupe inside the epoch instead of starving forever.
+ *
+ *  `domIds` are the ids still in the DOM (materialised cards,
+ *  virtual spacers, Continue Watching, hero). The relaxed epoch
+ *  is seeded with them, so a seed card the user can still see
+ *  is NEVER repainted as a duplicate further down (the audit
+ *  found 39). When the whole seed is still in the DOM nothing
+ *  paints and seen/rhythm/usedTokens stay untouched: the
+ *  result carries needsFreshSeed so the caller fetches a fresh
+ *  seed again (anti-starvation by fetch, not by repaint),
+ *  bounded by MAX_SUPPRESSED_RESEEDS in nextLoadAction. */
+export function mergeReseedPage(state, fresh, domIds = null) {
   state.usedTokens ||= new Set();
   const token = fresh?.continuation || null;
   const tokenReused = !!token && state.usedTokens.has(token);
+  const domKeys = new Set([...(domIds || [])].filter(Boolean).map(seenKey));
+  // A card in the DOM but somehow not in seen (hero/continue)
+  // must not repeat in the grid either.
+  for (const key of domKeys) state.seen.add(key);
+  const seedIds = [];
+  for (const sh of fresh?.shelves || []) {
+    for (const v of sh.videos || []) if (v?.id) seedIds.push(v.id);
+  }
+  const suppressedDom = new Set(seedIds.map(seenKey).filter((k) => domKeys.has(k))).size;
   const take = () => {
     let added = 0;
     const shelves = (fresh?.shelves || [])
       .map((sh) => ({
         ...sh,
         videos: (sh.videos || []).filter((v) => {
-          if (!v?.id || state.seen.has(seenKey(v.id))) return false;
+          if (!v?.id || domKeys.has(seenKey(v.id)) || state.seen.has(seenKey(v.id))) return false;
           state.seen.add(seenKey(v.id));
           added++;
           return true;
@@ -1215,11 +1539,24 @@ export function mergeReseedPage(state, fresh) {
   let { shelves, added } = take();
   let relaxed = false;
   if (!added && (!token || tokenReused)) {
+    // Relax only what can actually paint: seed ids no longer
+    // in the DOM. Whole seed still visible -> no repaint, no
+    // epoch reset; the caller fetches a fresh seed instead.
+    const paintable = new Set(seedIds.map(seenKey).filter((k) => !domKeys.has(k)));
+    if (!paintable.size) {
+      state.continuation = null;
+      return {
+        shelves: [], added: 0, relaxed: false, suppressedDom,
+        needsFreshSeed: true, continuation: null,
+      };
+    }
     relaxed = true;
     state.seen.clear();
+    for (const key of domKeys) state.seen.add(key);
     state.usedTokens.clear();
     if (state.rhythm) {
       state.rhythm.seen?.clear();
+      for (const key of domKeys) state.rhythm.seen?.add(key);
       state.rhythm.normals = [];
       state.rhythm.shorts = [];
     }
@@ -1228,7 +1565,10 @@ export function mergeReseedPage(state, fresh) {
   // A reused token with new videos painted would cycle the
   // chain through duplicate pages; drop it and reseed again.
   state.continuation = token && (!tokenReused || relaxed) ? token : null;
-  return { shelves, added, relaxed, continuation: state.continuation };
+  return {
+    shelves, added, relaxed, suppressedDom,
+    needsFreshSeed: false, continuation: state.continuation,
+  };
 }
 
 /** Shorts supply: backend home shelves may carry no Shorts for
@@ -1464,9 +1804,11 @@ export async function mountHome(root, deps = {}) {
 
   let continueEntries = isIncognito()
     ? [] // incognito: no account or local Continue Watching
-    : session?.continueEntries?.length
-      ? session.continueEntries
-      : mergeContinueStable(readContinueDisk(diskStore(), epoch), [], listContinue());
+    : mergeContinueRecency(
+        session?.continueEntries?.length
+          ? session.continueEntries
+          : readContinueDisk(diskStore(), epoch),
+        listContinue());
   let page = session?.page || readDiskCache(diskStore(), HOME_DISK_KEY) || null;
   let paintedFromDisk = !session && !!page;
   let disposed = false;
@@ -1765,8 +2107,16 @@ export async function mountHome(root, deps = {}) {
           : await api.homeContinue(st.params)
         : await api.homeContinue(usedToken);
       if (disposed) return;
+      // Ids still in the DOM (cards, virtual spacers, Continue
+      // Watching) plus hero/continue ids: a relaxed reseed must
+      // never repaint any of them as a visible duplicate.
+      const domIds = reseeding
+        ? [
+            ...root.querySelectorAll("[data-video-id]"),
+          ].map((el) => el.dataset.videoId).concat(heroIds(), continueIds())
+        : null;
       const merged = reseeding
-        ? mergeReseedPage(st, next)
+        ? mergeReseedPage(st, next, domIds)
         : mergeHomePage(st, next, usedToken);
       const shelves = merged.shelves;
       // Rhythm state carries across pages; at the end of the feed
@@ -1795,7 +2145,16 @@ export async function mountHome(root, deps = {}) {
       // Consecutive empty pages are capped; past the cap a manual
       // button continues instead of a silent token-burning loop.
       st.emptyStreak = html ? 0 : (st.emptyStreak || 0) + 1;
-      if (reseeding) st.reseedStreak = html ? 0 : (st.reseedStreak || 0) + 1;
+      // Whole seed suppressed (still in DOM): the fresh-seed
+      // fetch budget governs, not the generic reseed cap.
+      if (merged.needsFreshSeed) {
+        st.suppressedStreak = (st.suppressedStreak || 0) + 1;
+      } else if (html) {
+        st.suppressedStreak = 0;
+      }
+      if (reseeding && !merged.needsFreshSeed) {
+        st.reseedStreak = html ? 0 : (st.reseedStreak || 0) + 1;
+      }
       if (merged.sameToken) st.continuation = null; // dead token: reseed, never loop it
       ensureShortsSupply(chipIndex);
       const action = nextLoadAction({
@@ -1805,13 +2164,19 @@ export async function mountHome(root, deps = {}) {
         sentinelNear: activeChip === chipIndex && sentinelNear(),
         chainStreak: st.chainStreak || 0,
         reseedStreak: st.reseedStreak || 0,
+        suppressedStreak: st.suppressedStreak || 0,
       });
       if (action === "chain" || action === "reseed") {
+        st.chainCapped = false;
         st.chainStreak = (st.chainStreak || 0) + 1;
         loading = false;
         if (activeChip === chipIndex) return loadMore();
         return;
       }
+      // Remember a chain-cap stall before resetting the streak:
+      // the next user scroll auto-continues instead of leaving
+      // the "Load more" button sitting at the bottom.
+      st.chainCapped = action === "button" && (st.chainStreak || 0) >= MAX_CHAIN_PAGES;
       st.chainStreak = 0;
       if (action === "button" && activeChip === chipIndex) {
         setStatus(`<button type="button" class="yt-more" id="yt-home-retry">Load more videos</button>`);
@@ -1819,6 +2184,8 @@ export async function mountHome(root, deps = {}) {
           st.emptyStreak = 0;
           st.chainStreak = 0;
           st.reseedStreak = 0;
+          st.suppressedStreak = 0;
+          st.chainCapped = false;
           loadMore();
         });
       }
@@ -2075,14 +2442,31 @@ export async function mountHome(root, deps = {}) {
     }
     const view = root.closest("#view");
     if (view?.addEventListener) {
-      const onUserScroll = () => { userScrolled = true; };
+      const onUserScroll = () => {
+        userScrolled = true;
+        // Active scrolling earns a fresh chain budget; a feed
+        // already stalled at the chain cap auto-continues here
+        // instead of flashing "Load more" at the bottom.
+        const st = states.get(activeChip);
+        if (noteUserScroll(st) && sentinelNear()) {
+          setStatus("");
+          loadMore();
+        }
+      };
+      const onUserKey = (e) => {
+        if (["ArrowDown", "ArrowUp", "PageDown", "PageUp", "End", "Home", " "].includes(e.key)) {
+          onUserScroll();
+        }
+      };
       for (const type of ["wheel", "touchstart", "pointerdown"]) {
         view.addEventListener(type, onUserScroll, { passive: true });
       }
+      view.addEventListener("keydown", onUserKey);
       renderCleanups.push(() => {
         for (const type of ["wheel", "touchstart", "pointerdown"]) {
           view.removeEventListener?.(type, onUserScroll);
         }
+        view.removeEventListener?.("keydown", onUserKey);
       });
     }
     applyDeArrow(feedEl());
@@ -2094,7 +2478,11 @@ export async function mountHome(root, deps = {}) {
     if (sentinel && typeof IntersectionObserver !== "undefined") {
       const observer = new IntersectionObserver(
         (entries) => {
-          if (entries.some((en) => en.isIntersecting)) loadMore();
+          if (!entries.some((en) => en.isIntersecting)) return;
+          // A fresh crossing means the user scrolled the sentinel
+          // back into range: fresh chain budget, then load.
+          noteUserScroll(states.get(activeChip));
+          loadMore();
         },
         { root: root.closest("#view") || null, rootMargin: "2400px 0px" }
       );
@@ -2300,11 +2688,19 @@ function wireHero(root, slides, deps) {
   let disposed = false;
   const reduced = document.body.classList.contains("reduce-motion");
 
+  // Paint a decoded backdrop on the back layer and fade it up.
+  // Callers only pass thumbs that have loaded+decoded (probe or
+  // quick decode below), so the layer never fades in empty and
+  // the upgrade is a crossfade, not a same-layer sharpen pop.
   const crossfadeTo = (thumb) => {
-    if (!thumb || disposed) return;
+    if (!thumb?.url || disposed) return;
     const back = bgs[1 - front];
     if (!back) return;
-    back.style.backgroundImage = `url("${thumb.replace(/"/g, "%22")}")`;
+    const aspect = hero.clientHeight > 0 ? hero.clientWidth / hero.clientHeight : 3.6;
+    const crop = heroThumbCrop(thumb.width, thumb.height, aspect);
+    back.style.backgroundImage = `url("${thumb.url.replace(/"/g, "%22")}")`;
+    back.style.backgroundSize = crop.backgroundSize;
+    back.style.backgroundPosition = crop.backgroundPosition;
     back.classList.add("on");
     bgs[front]?.classList.remove("on");
     front = 1 - front;
@@ -2313,60 +2709,98 @@ function wireHero(root, slides, deps) {
   // resolves promptly: calling it for the quick thumb and again
   // for the hi-res one recoloured the whole page twice per slide
   // (fallback tint, then sampled tint, then again for hi-res).
-  const accentOnce = (video, quick) => {
+  const accentOnce = (video, quickUrl) => {
     let called = false;
     const call = (thumb) => {
       if (called || disposed || slides[index] !== video) return;
       called = true;
-      deps.onHeroSlide?.(video, thumb || quick);
+      deps.onHeroSlide?.(video, thumb || quickUrl);
     };
-    const cap = setTimeout(() => call(quick), 700);
+    const cap = setTimeout(() => call(quickUrl), 700);
     loadHeroThumb(video)
-      .then((hi) => { clearTimeout(cap); call(hi || quick); })
-      .catch(() => { clearTimeout(cap); call(quick); });
+      .then((hi) => { clearTimeout(cap); call(hi || quickUrl); })
+      .catch(() => { clearTimeout(cap); call(quickUrl); });
   };
-  const preloadNext = () => {
+  // Warm the next slide at best res (probe walks the chain and
+  // decodes), then the previous one — AniFam warms both, in that
+  // order so the auto-advance target wins the bandwidth.
+  const preloadNeighbours = () => {
+    if (slides.length < 2) return;
     const nextSlide = slides[(index + 1) % slides.length];
-    if (!nextSlide || nextSlide === slides[index]) return;
-    loadHeroThumb(nextSlide).then((url) => {
-      if (url && !disposed) { const img = new Image(); img.src = url; img.decode?.().catch(() => {}); }
-    }).catch(() => {});
+    const prevSlide = slides[(index - 1 + slides.length) % slides.length];
+    loadHeroThumbBest(nextSlide)
+      .then(() => { if (!disposed && prevSlide !== nextSlide) return loadHeroThumbBest(prevSlide); })
+      .catch(() => {});
   };
 
   let firstShow = true;
+  let generation = 0;
   const show = (next) => {
     index = (next + slides.length) % slides.length;
     const video = slides[index];
-    const quick = bestThumbnail(video.thumbnails, 720);
+    const quick = heroQuickThumb(video);
+    const gen = ++generation;
+    const current = () => !disposed && gen === generation && slides[index] === video;
     // First show: renderHero already painted this slide (backdrop
-    // inline + info). Only crossfade the backdrop up to hi-res
-    // when it lands — no info re-paint, no hero-in restart, and
-    // no same-layer background swap (the sharpen pop).
+    // inline + info). Only crossfade the backdrop up to best res
+    // when it lands — no info re-paint, no hero-in restart.
     if (firstShow && index === 0) {
       firstShow = false;
-      accentOnce(video, quick);
-      loadHeroThumb(video).then((hi) => {
-        if (disposed || !hi || hi === quick || slides[index] !== video) return;
-        crossfadeTo(hi);
+      accentOnce(video, quick?.url || "");
+      loadHeroThumbBest(video).then((best) => {
+        if (current() && best && best.url !== quick?.url) crossfadeTo(best);
       }).catch(() => {});
-      preloadNext();
+      preloadNeighbours();
       return;
     }
     firstShow = false;
-    crossfadeTo(quick);
-    accentOnce(video, quick);
-    loadHeroThumb(video).then((hi) => {
-      if (disposed || !hi || hi === quick || slides[index] !== video) return;
-      crossfadeTo(hi);
-    }).catch(() => {});
-    preloadNext();
-    if (info) {
-      info.innerHTML = renderHeroInfo(video);
-      info.classList.remove("hero-in");
-      void info.offsetWidth;
-      info.classList.add("hero-in");
+    accentOnce(video, quick?.url || "");
+    preloadNeighbours();
+    // Paint info + dots + backdrop together, once the backdrop is
+    // decoded. Straight to best res when the preload already
+    // settled it; otherwise hold the current slide (AniFam holds
+    // its crossfade the same way) rather than flash the low-res
+    // quick thumb, with one escape: if best res is still walking
+    // after 900ms and the quick thumb has decoded, paint quick
+    // and crossfade up to best when it lands.
+    let painted = false;
+    const paint = (thumb) => {
+      if (!current() || painted) return;
+      painted = true;
+      crossfadeTo(thumb);
+      if (info) {
+        info.innerHTML = renderHeroInfo(video);
+        info.classList.remove("hero-in");
+        void info.offsetWidth;
+        info.classList.add("hero-in");
+      }
+      hero.querySelectorAll("[data-hero-dot]").forEach((d, i) => d.classList.toggle("on", i === index));
+    };
+    const settled = peekHeroThumb(video);
+    if (settled !== undefined) {
+      paint(settled || quick);
+      return;
     }
-    hero.querySelectorAll("[data-hero-dot]").forEach((d, i) => d.classList.toggle("on", i === index));
+    loadHeroThumbBest(video).then((best) => {
+      if (!current()) return;
+      if (!painted) paint(best || quick);
+      else if (best && best.url !== quick?.url) crossfadeTo(best);
+    }).catch(() => paint(quick));
+    if (quick) {
+      const cap = setTimeout(() => {
+        if (!current() || painted) return;
+        const img = new Image();
+        img.onload = async () => {
+          try { await img.decode?.(); } catch { /* loaded is enough */ }
+          paint({ ...quick, width: img.naturalWidth || quick.width, height: img.naturalHeight || quick.height });
+        };
+        img.onerror = () => paint(quick);
+        img.src = quick.url;
+      }, 900);
+      // The best-res paint above makes the cap moot; clear it via
+      // the generation check when it fires (painted/current).
+      void cap;
+    }
   };
   const restart = () => {
     clearInterval(timer);

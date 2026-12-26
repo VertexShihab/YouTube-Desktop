@@ -66,7 +66,7 @@ function validRange(r) {
 export function mseEligible(stream, durationSecs = 0) {
   if (!stream || stream.kind !== "dash_pair" || !stream.url) return false;
   const mime = mseMime(stream);
-  if (!mime.startsWith("video/mp4") || !mime.includes("avc1")) return false;
+  if (!mime.startsWith("video/mp4") || !(mime.includes("avc1") || mime.includes("av01"))) return false;
   if (!validRange(stream.initRange) || !validRange(stream.indexRange)) return false;
   const size = Number(stream.contentLength) || 0;
   if (!(size > stream.indexRange.end)) return false;
@@ -516,14 +516,24 @@ export class MseVideoEngine {
 
   _waitUpdateEnd() {
     if (!this.sb || !this.sb.updating) return Promise.resolve();
-    return new Promise((resolve) => {
+    return new Promise((resolve, reject) => {
       const done = () => {
         this.sb.removeEventListener("updateend", done);
-        this.sb.removeEventListener("error", done);
+        this.sb.removeEventListener("error", failed);
         resolve();
       };
+      // A SourceBuffer error (decode/append failure) used to
+      // resolve exactly like success: the segment was silently
+      // missing, leaving a gap the decoder glitched/stalled on
+      // with no fallback ever triggered. Surface it so the pump /
+      // switch rollback / caller fallback can act.
+      const failed = () => {
+        this.sb.removeEventListener("updateend", done);
+        this.sb.removeEventListener("error", failed);
+        reject(new Error("SourceBuffer append/remove failed"));
+      };
       this.sb.addEventListener("updateend", done);
-      this.sb.addEventListener("error", done);
+      this.sb.addEventListener("error", failed);
     });
   }
 
@@ -730,7 +740,9 @@ export class MseVideoEngine {
       const now = Date.now();
       if (now - this.lastEvictAt > 4000 && ranges.length && ranges[0][0] < t - MSE_BACK_BUFFER_SECS - 5) {
         this.lastEvictAt = now;
-        await this._evictBehind(MSE_BACK_BUFFER_SECS);
+        // Eviction is housekeeping: a failed remove must not kill
+        // playback that is otherwise fine.
+        await this._evictBehind(MSE_BACK_BUFFER_SECS).catch(() => {});
         continue;
       }
 

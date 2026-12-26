@@ -330,3 +330,41 @@ test("history cards resume from saved progress, fresh cards do not", () => {
   const html = library.renderHistoryGroups([{ title: "Today", videos: [{ id: "h9", title: "Half", durationSecs: 200, resumeProgress: 0.5, thumbnails: [] }] }]);
   assert.ok(html.includes('href="#/watch/h9?t=100"'));
 });
+
+test("page skeletons reserve final geometry", () => {
+  const boxes = library.skeletonLibraryBoxes();
+  assert.equal((boxes.match(/yt-cat-box sk/g) || []).length, 5);
+  assert.ok(boxes.includes("yt-cat-box-cover"));
+  const section = library.skeletonLibrarySection("liked");
+  assert.ok(section.includes("Liked videos"));
+  assert.ok(section.includes("aspect-ratio:16/9"));
+  assert.ok(section.includes("min-height:85px"));
+  const history = library.skeletonHistoryPage();
+  assert.ok(history.includes("yt-history-search"), "search pill reserved");
+  assert.ok(history.includes("yt-history-group-title"), "group title reserved");
+  const playlist = library.skeletonPlaylistPage();
+  assert.ok(playlist.includes("yt-playlist-cover-lg"), "playlist head reserved");
+  assert.ok(playlist.includes("sk-row-thumb"));
+});
+
+test("covers carry fallback hooks for broken URLs", () => {
+  const lib = { history: [{ id: "h1", thumbnails: [{ url: "https://i/h.jpg", width: 480, height: 270 }] }] };
+  assert.ok(library.renderLibraryBox(lib, "history").includes('data-cover-icon="clock"'));
+  const box = library.renderPlaylistBox({ id: "PL1", title: "P", thumbnails: [{ url: "https://i/p.jpg", width: 480, height: 270 }] });
+  assert.ok(box.includes('data-cover-empty="1"'));
+  const page = library.renderPlaylistPage({ playlist: { id: "PL1", title: "P", thumbnails: [{ url: "https://i/p.jpg", width: 480, height: 270 }] }, videos: [] });
+  assert.ok(page.includes('data-cover-empty="1"'));
+});
+
+test("profile skeleton mirrors hero/stats/menu geometry, photo has fallback hook", async () => {
+  const profile = await import("./yt-profile.js");
+  const sk = profile.skeletonProfilePage();
+  assert.ok(sk.includes("yt-profile-hero"));
+  assert.ok(sk.includes("width:96px;height:96px"), "hero photo disc");
+  assert.ok(sk.includes("yt-profile-stats"));
+  assert.equal((sk.match(/menu-item sk/g) || []).length, 9, "7 library + 2 account rows");
+  const html = profile.renderProfilePage({ name: "Shihab", photo: "https://yt3/me.jpg", channels: [] }, {});
+  assert.ok(html.includes('data-ava-name="Shihab"'));
+  assert.ok(html.includes('data-ava-hero="1"'));
+  assert.ok(html.includes('referrerpolicy="no-referrer"'));
+});

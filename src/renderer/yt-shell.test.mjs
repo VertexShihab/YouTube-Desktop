@@ -59,12 +59,14 @@ test("recent searches dedupe, cap at 8, clear", () => {
 test("watch positions save, continue list, finished dropped", () => {
   const store = fakeStore();
   shell.savePosition({ id: "v1", title: "One", channelName: "C", durationSecs: 200, thumb: "t" }, 100, store);
-  shell.savePosition({ id: "v2", title: "Two", durationSecs: 200 }, 5, store);
+  shell.savePosition({ id: "v2", title: "Two", durationSecs: 200 }, 3, store);
   shell.savePosition({ id: "v3", title: "Three", durationSecs: 200 }, 195, store);
+  // Short music partial: 170/180 = 94% stays (old dur-15 rule dropped it).
+  shell.savePosition({ id: "music", title: "Song", durationSecs: 180 }, 170, store);
+  shell.savePosition({ id: "done", title: "Done", durationSecs: 180 }, 180, store);
   const list = shell.listContinue(store);
-  assert.equal(list.length, 1);
-  assert.equal(list[0].id, "v1");
-  assert.equal(list[0].progress, 0.5);
+  assert.deepEqual(list.map((e) => e.id).sort(), ["music", "v1"]);
+  assert.equal(list.find((e) => e.id === "v1").progress, 0.5);
   assert.equal(shell.getPosition("v1", store).t, 100);
 });
 
@@ -179,4 +181,49 @@ test("fix4 prewarm: registers once and pulls a bounded first slice", async () =>
   assert.equal(await shell.prewarmStream(api, streams, fetchFn), false, "once per stream");
   assert.equal(registered, 1);
   assert.deepEqual(ranges, ["bytes=0-262143"]);
+});
+
+test("integrated shell: light tint wash is whole-window, native context menu suppressed", async () => {
+  const { readFileSync } = await import("node:fs");
+  const css = readFileSync(new URL("./yt.css", import.meta.url), "utf8").replace(/\r\n/g, "\n");
+  // The Round 96 wash must not sit on #view alone (sidebar/title bar
+  // would read as a separate band); it lives on the backdrop scrim.
+  assert.match(css, /html\[data-theme="light"\]\[data-tinted="1"\] #view \{ background: none; \}/);
+  assert.match(css, /html\[data-theme="light"\]\[data-tinted="1"\] #bg-scrim::after \{[^}]*12%/s);
+  const app = readFileSync(new URL("./yt-app.js", import.meta.url), "utf8");
+  // Suppression lives in boot.js (render-blocking, first paint,
+  // every surface incl. home hero) + pip.js (own window).
+  const boot = readFileSync(new URL("./boot.js", import.meta.url), "utf8");
+  assert.match(boot, /document\.addEventListener\("contextmenu"/);
+  assert.match(boot, /isContentEditable/);
+  const pip = readFileSync(new URL("./pip.js", import.meta.url), "utf8");
+  assert.match(pip, /document\.addEventListener\("contextmenu"/);
+  assert.match(app, /classList\.toggle\("lifted", view\.scrollTop > 6\)/);
+});
+
+test("channel avatar cache persists and sized variant rewrites", () => {
+  const store = fakeStore();
+  shell.resetChannelAvatars();
+  shell.rememberChannelAvatar({ channelId: "UC9", channelName: "Nine" }, "https://yt3/nine.jpg", store);
+  assert.equal(shell.cachedChannelAvatar({ channelId: "UC9" }, store), "https://yt3/nine.jpg");
+  assert.equal(shell.cachedChannelAvatar({ channelName: "nine" }, store), "https://yt3/nine.jpg");
+  assert.equal(shell.cachedChannelAvatar({ channelId: "UCx" }, store), "");
+  shell.resetChannelAvatars();
+  assert.equal(shell.cachedChannelAvatar({ channelId: "UC9" }, store), "https://yt3/nine.jpg", "reloads from store");
+  assert.equal(
+    shell.avatarSizedVariant("https://yt3.googleusercontent.com/abc=s176-c-k-c0x00ffffff-no-rj"),
+    "https://yt3.googleusercontent.com/abc=s88-c-k-c0x00ffffff-no-rj",
+  );
+  assert.equal(shell.avatarSizedVariant("https://yt3/a.jpg"), "");
+  shell.resetChannelAvatars();
+});
+
+test("savePosition keeps channel avatar for continue", () => {
+  const store = fakeStore();
+  const ava = [{ url: "https://yt3/a.jpg", width: 68, height: 68 }];
+  shell.savePosition(
+    { id: "v9", title: "T", channelName: "C", channelId: "UC9", channelThumbnails: ava, durationSecs: 300 },
+    100, store,
+  );
+  assert.deepEqual(shell.listContinue(store)[0].channelThumbnails, ava);
 });

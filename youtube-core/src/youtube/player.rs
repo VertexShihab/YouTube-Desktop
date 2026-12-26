@@ -10,6 +10,26 @@
 //! 4. `TVHTML5` with the TV player's `signatureTimestamp`, as `ytm-rs/src/tv.rs`.
 //!
 //! Every response is ad-stripped before reading.
+//!
+//! Codec ladder: the probed VISIONOS response carries H.264 only
+//! (itags 137/136/135/134/133/160 + AAC, `docs/youtube-apk-probe.md`),
+//! so the primary path is unchanged by codec choice. WEB/TVHTML5
+//! responses also carry VP9 (`video/webm`) and AV1 (`av01`) adaptive
+//! formats, which youtube.com plays in preference to H.264: at the
+//! same height the VP9 encode is visibly sharper than the H.264 one
+//! (the "720p looks like 480p" report), usually at a lower bitrate.
+//! Those formats are therefore kept, ordered per height VP9 (SDR) →
+//! H.264 → AV1 → HDR, one entry per (height, codec). The renderer
+//! picks the first entry at a height, so VP9 wins where it exists;
+//! the H.264 entry stays in the list as the MSE-eligible fallback
+//! (the renderer's segment engine parses fMP4 `sidx`, so VP9/WebM
+//! plays through the plain `src` path and a quality switch to/from
+//! it is a src swap, not a segment switch). AV1 ranks below H.264
+//! because the backend cannot know whether this machine decodes
+//! AV1 in hardware — promoting it needs a renderer capability check
+//! (`MediaSource.isTypeSupported` / `canPlayType`) over these same
+//! duplicate entries. AV1/VP9-only heights (e.g. 1440p+, which has
+//! no H.264 encode) now appear in the ladder instead of vanishing.
 
 use serde_json::{json, Value};
 
@@ -75,30 +95,201 @@ fn refusal(resp: &Value) -> YtError {
 }
 
 /// Extracts the caption tracks of a player response as WebVTT URLs.
+///
+/// Manual tracks AND auto-generated (ASR, `kind: "asr"`) tracks are
+/// kept — most videos only have ASR, and dropping it left the
+/// subtitle toggle with nothing to turn on. When the response
+/// offers auto-translation (`translationLanguages`), translated
+/// variants of the ASR track are appended (`tlang=`), the way
+/// youtube.com's Subtitles menu lists them. Order: manual, ASR,
+/// auto-translated, so the default pick is never a translation.
 pub fn extract_subtitles(resp: &Value) -> Vec<Subtitle> {
-    let tracks = resp
-        .pointer("/captions/playerCaptionsTracklistRenderer/captionTracks")
+    let renderer = resp.pointer("/captions/playerCaptionsTracklistRenderer");
+    let tracks = renderer
+        .and_then(|r| r.get("captionTracks"))
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
-    tracks
-        .iter()
-        .filter_map(|t| {
-            let url = t.get("baseUrl").and_then(Value::as_str)?;
-            let sep = if url.contains('?') { '&' } else { '?' };
-            Some(Subtitle {
-                url: format!("{url}{sep}fmt=vtt"),
-                language_code: t.get("languageCode").and_then(Value::as_str).unwrap_or("en").to_owned(),
-                name: parse::runs_text(&t["name"]),
-                is_default: t.get("isDefault").and_then(Value::as_bool).unwrap_or(false),
-            })
-        })
-        .collect()
+    let mut manual: Vec<Subtitle> = Vec::new();
+    let mut asr: Vec<Subtitle> = Vec::new();
+    for t in &tracks {
+        let Some(url) = t.get("baseUrl").and_then(Value::as_str) else { continue };
+        let sep = if url.contains('?') { '&' } else { '?' };
+        let kind = t.get("kind").and_then(Value::as_str).unwrap_or("").to_owned();
+        let auto = kind == "asr";
+        let mut name = parse::runs_text(&t["name"]);
+        if name.is_empty() {
+            name = t.pointer("/name/simpleText").and_then(Value::as_str).unwrap_or("").to_owned();
+        }
+        let lang = t.get("languageCode").and_then(Value::as_str).unwrap_or("en").to_owned();
+        if name.is_empty() {
+            name = lang.clone();
+        }
+        if auto && !name.to_lowercase().contains("auto") {
+            name = format!("{name} (auto-generated)");
+        }
+        let sub = Subtitle {
+            url: format!("{url}{sep}fmt=vtt"),
+            language_code: lang,
+            name,
+            is_default: t.get("isDefault").and_then(Value::as_bool).unwrap_or(false),
+            kind,
+            is_auto_generated: auto,
+        };
+        if auto { asr.push(sub) } else { manual.push(sub) }
+    }
+    let mut out = manual;
+    // Auto-translated variants hang off the ASR track.
+    let mut translated: Vec<Subtitle> = Vec::new();
+    if let Some(source) = asr.first() {
+        if let Some(langs) = renderer
+            .and_then(|r| r.get("translationLanguages"))
+            .and_then(Value::as_array)
+        {
+            for l in langs {
+                let Some(code) = l.get("languageCode").and_then(Value::as_str) else { continue };
+                if code == source.language_code {
+                    continue;
+                }
+                let mut name = parse::runs_text(&l["languageName"]);
+                if name.is_empty() {
+                    name = l.pointer("/languageName/simpleText")
+                        .and_then(Value::as_str).unwrap_or(code).to_owned();
+                }
+                translated.push(Subtitle {
+                    url: format!("{}&tlang={code}", source.url),
+                    language_code: code.to_owned(),
+                    name: format!("{name} (auto-translated)"),
+                    is_default: false,
+                    kind: "asr-translated".to_owned(),
+                    is_auto_generated: true,
+                });
+            }
+        }
+    }
+    out.extend(asr);
+    out.extend(translated);
+    out
+}
+
+/// Merges caption lists from two clients (VISIONOS streams often
+/// carry no ASR track; the WEB response does), deduped by
+/// language + kind, manual first, then ASR, then translations.
+pub fn merge_subtitles(existing: Vec<Subtitle>, extra: Vec<Subtitle>) -> Vec<Subtitle> {
+    let rank = |s: &Subtitle| match s.kind.as_str() {
+        "asr" => 1,
+        "asr-translated" => 2,
+        _ => 0,
+    };
+    let mut out: Vec<Subtitle> = Vec::new();
+    for sub in existing.into_iter().chain(extra) {
+        if !out.iter().any(|o: &Subtitle| {
+            o.language_code == sub.language_code && o.kind == sub.kind
+        }) {
+            out.push(sub);
+        }
+    }
+    out.sort_by_key(rank);
+    out
+}
+
+/// The winning stream client (VISIONOS/ANDROID) often returns no
+/// auto-generated caption track, so the subtitle toggle had
+/// nothing to enable on most videos. When no ASR track is present,
+/// ask the WEB client for its caption list and merge it in. One
+/// extra player call, only in that case; failures keep whatever
+/// captions already exist.
+async fn supplement_captions(
+    client: &InnertubeClient,
+    video_id: &str,
+    session: Option<&Session>,
+    info: &mut PlayerInfo,
+) {
+    if info.subtitles.iter().any(|s| s.kind == "asr") {
+        return;
+    }
+    if let Ok(resp) = player_raw(client, &WEB, video_id, session).await {
+        if playability_status(&resp) == "OK" {
+            let extra = extract_subtitles(&resp);
+            if !extra.is_empty() {
+                info.subtitles = merge_subtitles(std::mem::take(&mut info.subtitles), extra);
+            }
+        }
+    }
 }
 
 /// Whether a format's mime type is H.264 video.
 pub fn is_h264(f: &Value) -> bool {
     f.get("mimeType").and_then(Value::as_str).is_some_and(|m| m.starts_with("video/mp4") && m.contains("avc1"))
+}
+
+/// Whether a format's mime type is VP9 video (WebM; the codec token
+/// is `vp9` on older responses, `vp09.…` on newer ones).
+pub fn is_vp9(f: &Value) -> bool {
+    f.get("mimeType").and_then(Value::as_str).is_some_and(|m| {
+        m.starts_with("video/webm") && (m.contains("vp9") || m.contains("vp09"))
+    })
+}
+
+/// Whether a format's mime type is AV1 video (MP4 `av01` on
+/// YouTube; WebM AV1 is classified the same way).
+pub fn is_av1(f: &Value) -> bool {
+    f.get("mimeType").and_then(Value::as_str).is_some_and(|m| {
+        (m.starts_with("video/mp4") || m.starts_with("video/webm")) && m.contains("av01")
+    })
+}
+
+/// Whether a format is an adaptive video format the ladder can use
+/// (H.264, VP9 or AV1; audio and storyboard images excluded).
+pub fn is_adaptive_video(f: &Value) -> bool {
+    is_h264(f) || is_vp9(f) || is_av1(f)
+}
+
+/// Whether a format is an HDR encode: VP9 profile 2 (`vp9.2` /
+/// `vp09.02.…`) or a BT.2020 / PQ / HLG `colorInfo`. HDR renditions
+/// rank last — WebView2 tone-mapping of them is unverified and an
+/// SDR encode at the same height is the safer picture.
+fn is_hdr(f: &Value) -> bool {
+    let mime = f.get("mimeType").and_then(Value::as_str).unwrap_or_default();
+    if mime.contains("vp9.2") || mime.contains("vp09.02") {
+        return true;
+    }
+    let ci = &f["colorInfo"];
+    let primaries = ci["primaries"].as_str().unwrap_or_default();
+    let transfer = ci["transferCharacteristics"].as_str().unwrap_or_default();
+    primaries.contains("BT2020")
+        || transfer.contains("SMPTEST2084")
+        || transfer.contains("ARIB_STD_B67")
+}
+
+/// Ladder rank of a video format within its height (lower first):
+/// SDR VP9 (sharper than H.264 at the same height, decodes in every
+/// Chromium), then H.264 (the MSE segment-switchable fallback),
+/// then SDR AV1 (best compression, but decode support/CPU cost on
+/// this machine is unknown to the backend), then HDR anything.
+fn codec_rank(f: &Value) -> u8 {
+    if is_hdr(f) {
+        3
+    } else if is_vp9(f) {
+        0
+    } else if is_h264(f) {
+        1
+    } else {
+        // AV1 (the only other adaptive video codec admitted).
+        2
+    }
+}
+
+/// Sorts adaptive video formats into ladder order: height
+/// descending, then [`codec_rank`], then bitrate descending (within
+/// a codec that keeps the 60 fps / enhanced-bitrate encode, whose
+/// bitrate is the higher one, exactly as the H.264-only ladder did).
+fn sort_video_ladder(videos: &mut [&Value]) {
+    videos.sort_by(|a, b| {
+        b["height"].as_u64().unwrap_or(0).cmp(&a["height"].as_u64().unwrap_or(0))
+            .then_with(|| codec_rank(a).cmp(&codec_rank(b)))
+            .then_with(|| b["bitrate"].as_u64().unwrap_or(0).cmp(&a["bitrate"].as_u64().unwrap_or(0)))
+    });
 }
 
 /// Whether a format's mime type is AAC audio.
@@ -354,9 +545,10 @@ fn with_format_info(mut s: StreamChoice, f: &Value) -> StreamChoice {
     s
 }
 
-/// Picks the best H.264 video format at most `max_height` tall and the best AAC
-/// audio format from a player response, as `dash_pair` choices (one per video
-/// height available), plus an `hls` choice when `hlsManifestUrl` exists.
+/// Picks the adaptive video formats at most `max_height` tall and the best
+/// audio format from a player response, as `dash_pair` choices (one per
+/// (height, codec), ladder-ordered — see the module header), plus an `hls`
+/// choice when `hlsManifestUrl` exists.
 ///
 /// `Err(YtError::NoPlayableFormat)` when nothing playable was found.
 /// The audio is the original track (see [`pick_streams_with_audio`]).
@@ -387,34 +579,36 @@ pub fn pick_streams_with_audio(resp: &Value, max_height: u32, audio_track_id: Op
         _ => (None, None),
     };
 
-    // Adaptive H.264 video with direct URLs, one per height, best bitrate per height.
+    // Adaptive video (VP9/H.264/AV1) with direct URLs, one entry per
+    // (height, codec) in ladder order. Duplicate heights are safe for
+    // the renderer: its quality menu dedupes by height and every
+    // pick (auto/start/downshift/manual) takes the first entry at a
+    // height, i.e. the preferred codec; later entries at the same
+    // height are the fallbacks.
     let mut videos: Vec<&Value> = formats
         .iter()
-        .filter(|f| is_h264(f) && f.get("url").and_then(Value::as_str).is_some())
+        .filter(|f| is_adaptive_video(f) && f.get("url").and_then(Value::as_str).is_some())
         .filter(|f| {
             let h = f["height"].as_u64().unwrap_or(0) as u32;
             h > 0 && h <= max_height
         })
         .collect();
-    videos.sort_by(|a, b| {
-        let ha = a["height"].as_u64().unwrap_or(0);
-        let hb = b["height"].as_u64().unwrap_or(0);
-        hb.cmp(&ha).then_with(|| b["bitrate"].as_u64().unwrap_or(0).cmp(&a["bitrate"].as_u64().unwrap_or(0)))
-    });
-    let mut seen_heights: Vec<u32> = Vec::new();
+    sort_video_ladder(&mut videos);
+    let mut seen: Vec<(u32, u8)> = Vec::new();
     // Without an audio format the adaptive video would play silent: don't offer it
     // (the HLS choice below has video and audio together).
     if audio_url.is_some() {
         for f in videos {
             let h = f["height"].as_u64().unwrap_or(0) as u32;
-            if seen_heights.contains(&h) {
+            let key = (h, codec_rank(f));
+            if seen.contains(&key) {
                 continue;
             }
-            seen_heights.push(h);
             let url = f["url"].as_str().unwrap_or_default().to_owned();
             if url.is_empty() {
                 continue;
             }
+            seen.push(key);
             out.push(with_format_info(StreamChoice {
                 kind: "dash_pair".to_owned(),
                 url,
@@ -429,7 +623,7 @@ pub fn pick_streams_with_audio(resp: &Value, max_height: u32, audio_track_id: Op
             }, f));
         }
     }
-    // No adaptive H.264: fall back to progressive MP4 formats (video+audio together).
+    // No adaptive video: fall back to progressive MP4 formats (video+audio together).
     if out.is_empty() {
         let mut prog: Vec<&Value> = progressive.iter().filter(|f| is_progressive_mp4(f) && f.get("url").and_then(Value::as_str).is_some()).collect();
         prog.sort_by(|a, b| b["height"].as_u64().unwrap_or(0).cmp(&a["height"].as_u64().unwrap_or(0)));
@@ -464,7 +658,7 @@ pub fn pick_streams_with_audio(resp: &Value, max_height: u32, audio_track_id: Op
         });
     }
     if out.is_empty() {
-        return Err(YtError::NoPlayableFormat("no H.264 video or HLS in the player response".to_owned()));
+        return Err(YtError::NoPlayableFormat("no playable video or HLS in the player response".to_owned()));
     }
     Ok(out)
 }
@@ -533,6 +727,9 @@ pub fn player_details(resp: &Value, video_id: &str) -> VideoDetails {
         subscriber_count: String::new(),
         view_count: vd["viewCount"].as_str().and_then(|s| s.parse().ok()).unwrap_or(0),
         like_count: None,
+        is_liked: false,
+        is_disliked: false,
+        is_subscribed: false,
         published_time: micro["publishDate"].as_str().unwrap_or_default().to_owned(),
         thumbnails: thumbs,
         duration_secs: vd["lengthSeconds"].as_str().and_then(|s| s.parse().ok()).unwrap_or(0),
@@ -754,6 +951,7 @@ async fn resolve_stream_uncached(client: &InnertubeClient, http: &reqwest::Clien
                 match pick_streams_with_audio(&resp, max_height, audio_track_id) {
                     Ok(streams) => {
                         info.streams = streams;
+                        supplement_captions(client, video_id, session, &mut info).await;
                         return Ok(info);
                     }
                     Err(e) => last_refusal = Some(e),
@@ -783,6 +981,7 @@ async fn resolve_stream_uncached(client: &InnertubeClient, http: &reqwest::Clien
                     if !usable.is_empty() {
                         info.playability_status = status;
                         info.streams = usable;
+                        supplement_captions(client, video_id, session, &mut info).await;
                         return Ok(info);
                     }
                 }
@@ -894,11 +1093,24 @@ async fn resolve_stream_uncached(client: &InnertubeClient, http: &reqwest::Clien
 /// `dash_pair` with its audio stripped (previews are muted, and the video
 /// file alone is the cheap half), else the lowest progressive, else HLS.
 pub fn pick_preview(streams: &[StreamChoice]) -> Option<StreamChoice> {
+    // Lowest height; at that height H.264 first, then VP9, then AV1:
+    // a muted hover preview wants the cheapest, most compatible
+    // decode, not the sharpest encode. (Plain `min_by_key` on height
+    // would return the *last* duplicate-height entry — the AV1 one.)
+    let preview_rank = |s: &StreamChoice| {
+        if s.mime.contains("avc1") {
+            0
+        } else if s.mime.contains("vp9") || s.mime.contains("vp09") {
+            1
+        } else {
+            2
+        }
+    };
     let lowest = |kind: &str| {
         streams
             .iter()
             .filter(|s| s.kind == kind)
-            .min_by_key(|s| if s.height == 0 { u32::MAX } else { s.height })
+            .min_by_key(|s| (if s.height == 0 { u32::MAX } else { s.height }, preview_rank(s)))
     };
     if let Some(dash) = lowest("dash_pair") {
         let mut preview = dash.clone();
@@ -924,7 +1136,10 @@ pub fn needs_solve(resp: &Value) -> bool {
     let sd = &resp["streamingData"];
     let formats = sd["adaptiveFormats"].as_array().into_iter().flatten().chain(sd["formats"].as_array().into_iter().flatten());
     for f in formats {
-        if !(is_h264(f) || is_aac(f) || is_progressive_mp4(f)) {
+        // VP9/AV1 count too: they are ladder entries now, and an
+        // unsolved `n` on the preferred VP9 format would throttle
+        // it (or drop a ciphered one) while H.264 played fine.
+        if !(is_adaptive_video(f) || is_aac(f) || is_progressive_mp4(f)) {
             continue;
         }
         if f.get("signatureCipher").is_some() {
@@ -941,9 +1156,9 @@ pub fn needs_solve(resp: &Value) -> bool {
 
 /// Turns a WEB/TV player response into stream choices, solving ciphers with `player`.
 ///
-/// Every H.264 height at/under `max_height` becomes a `dash_pair`
-/// (best bitrate per height, one shared solved audio URL), like
-/// [`pick_streams_with_audio`]: the renderer needs the ladder for
+/// Every adaptive-video (height, codec) at/under `max_height`
+/// becomes a `dash_pair` in ladder order (one shared solved audio
+/// URL), like [`pick_streams_with_audio`]: the renderer needs the ladder for
 /// its start/ramp/downshift choices. This path used to return only
 /// the single highest format — ignoring the quality cap — so a
 /// WEB/TV-resolved video started at the top with no way down when
@@ -955,19 +1170,19 @@ async fn solved_streams(resp: &Value, player: Option<&Player>, solver: &Solver, 
     let expires_at = expires_at(resp);
     let mut out: Vec<StreamChoice> = Vec::new();
 
-    // Adaptive H.264 + AAC, both with a url or a signatureCipher.
+    // Adaptive video (VP9/H.264/AV1) + audio, both with a url or a
+    // signatureCipher. Every kept entry is solved individually, so
+    // a full three-codec ladder costs roughly 3x the solver calls
+    // of the old H.264-only one on this fallback path.
     let mut videos: Vec<&Value> = formats
         .iter()
-        .filter(|f| is_h264(f) && (f.get("url").is_some() || f.get("signatureCipher").is_some()))
+        .filter(|f| is_adaptive_video(f) && (f.get("url").is_some() || f.get("signatureCipher").is_some()))
         .filter(|f| {
             let h = f["height"].as_u64().unwrap_or(0) as u32;
-            max_height == 0 || h <= max_height
+            h > 0 && (max_height == 0 || h <= max_height)
         })
         .collect();
-    videos.sort_by(|a, b| {
-        b["height"].as_u64().unwrap_or(0).cmp(&a["height"].as_u64().unwrap_or(0))
-            .then_with(|| b["bitrate"].as_u64().unwrap_or(0).cmp(&a["bitrate"].as_u64().unwrap_or(0)))
-    });
+    sort_video_ladder(&mut videos);
     let tracks = extract_audio_tracks(resp);
     let wanted = audio_track_id
         .and_then(|id| tracks.iter().find(|t| t.id == id))
@@ -979,14 +1194,19 @@ async fn solved_streams(resp: &Value, player: Option<&Player>, solver: &Solver, 
     };
     if let Some(a) = audio {
         if let Some(au) = solve_format_url(a, player, solver).await {
-            let mut seen_heights: Vec<u32> = Vec::new();
+            let mut seen: Vec<(u32, u8)> = Vec::new();
             for v in videos {
                 let h = v["height"].as_u64().unwrap_or(0) as u32;
-                if seen_heights.contains(&h) {
+                let key = (h, codec_rank(v));
+                if seen.contains(&key) {
                     continue;
                 }
-                seen_heights.push(h);
+                // Mark seen only after a successful solve: a format
+                // whose cipher fails must not block the next encode
+                // of the same codec/height (or, via its rank, the
+                // fallback codec below it).
                 if let Some(vu) = solve_format_url(v, player, solver).await {
+                    seen.push(key);
                     out.push(with_format_info(StreamChoice {
                         kind: "dash_pair".to_owned(),
                         url: vu,
@@ -1109,10 +1329,16 @@ mod tests {
             {"itag": 140, "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"", "url": "https://x/a?n=ABC&itag=140"}
         ]}});
         assert!(needs_solve(&with_n));
+        // VP9/AV1 are ladder entries now: their challenges count too,
+        // or the preferred VP9 URL would ship throttled/unsolved.
         let only_vp9 = json!({"streamingData": {"adaptiveFormats": [
             {"itag": 248, "mimeType": "video/webm; codecs=\"vp9\"", "url": "https://x/v?n=ABC"}
         ]}});
-        assert!(!needs_solve(&only_vp9));
+        assert!(needs_solve(&only_vp9));
+        let av1_cipher = json!({"streamingData": {"adaptiveFormats": [
+            {"itag": 399, "mimeType": "video/mp4; codecs=\"av01.0.08M.08\"", "signatureCipher": "s=ABC&sp=sig&url=https%3A%2F%2Fx%2Fv"}
+        ]}});
+        assert!(needs_solve(&av1_cipher));
     }
 
     #[test]
@@ -1120,25 +1346,30 @@ mod tests {
         let resp = visionos_fixture();
         let streams = pick_streams(&resp, 1080).unwrap();
         let dash: Vec<&StreamChoice> = streams.iter().filter(|s| s.kind == "dash_pair").collect();
-        assert_eq!(dash.len(), 2);
+        // One entry per (height, codec): 1080p VP9 first (preferred
+        // encode), the H.264 1080p kept behind it as the MSE
+        // fallback, then 720p H.264 (no VP9 720 in this fixture).
+        assert_eq!(dash.len(), 3);
         assert_eq!((dash[0].height, dash[0].label.as_str()), (1080, "1080p"));
-        assert!(dash[0].url.contains("itag=137"));
+        assert!(dash[0].url.contains("itag=248"), "VP9 wins its height");
+        assert!(dash[0].mime.starts_with("video/webm"));
+        assert!(dash[1].url.contains("itag=137"), "H.264 fallback retained");
         assert!(dash[0].audio_url.as_deref().unwrap().contains("itag=140"));
-        assert_eq!(dash[1].height, 720);
+        assert_eq!(dash[2].height, 720);
         // HLS choice present.
         let hls = streams.iter().find(|s| s.kind == "hls").unwrap();
         assert!(hls.url.contains("hls_variant"));
         assert_eq!(dash[0].expires_at, Some(1999999999));
         // Segment-level facts ride along for the renderer's MSE path.
-        assert_eq!(dash[0].width, 1920);
-        assert_eq!(dash[0].bitrate, Some(4000000));
-        assert_eq!(dash[0].content_length, Some(800));
-        assert_eq!(dash[0].approx_duration_ms, Some(213000));
-        assert_eq!(dash[0].init_range, Some(ByteRange { start: 0, end: 740 }));
-        assert_eq!(dash[0].index_range, Some(ByteRange { start: 741, end: 999 }));
+        assert_eq!(dash[1].width, 1920);
+        assert_eq!(dash[1].bitrate, Some(4000000));
+        assert_eq!(dash[1].content_length, Some(800));
+        assert_eq!(dash[1].approx_duration_ms, Some(213000));
+        assert_eq!(dash[1].init_range, Some(ByteRange { start: 0, end: 740 }));
+        assert_eq!(dash[1].index_range, Some(ByteRange { start: 741, end: 999 }));
         // A format without ranges stays empty, never invented.
-        assert_eq!(dash[1].init_range, None);
-        assert_eq!(dash[1].index_range, None);
+        assert_eq!(dash[2].init_range, None);
+        assert_eq!(dash[2].index_range, None);
     }
 
     #[test]
@@ -1165,11 +1396,108 @@ mod tests {
 
     #[test]
     fn pick_streams_no_video_is_no_playable_format() {
+        // VP9 video with no audio at all: adaptive video would play
+        // silent, so still no playable format.
         let resp = json!({"streamingData": {"adaptiveFormats": [
             {"itag": 248, "mimeType": "video/webm; codecs=\"vp9\"", "url": "https://x/vp9", "height": 1080}
         ]}});
         let err = pick_streams(&resp, 1080).unwrap_err();
         assert!(matches!(err, YtError::NoPlayableFormat(_)));
+        // The same VP9 format with an audio format is playable now
+        // (it used to be discarded for not being H.264).
+        let resp = json!({"streamingData": {"adaptiveFormats": [
+            {"itag": 248, "mimeType": "video/webm; codecs=\"vp9\"", "url": "https://x/vp9", "height": 1080, "bitrate": 3000000},
+            {"itag": 140, "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"", "url": "https://x/a140", "bitrate": 128000}
+        ]}});
+        let streams = pick_streams(&resp, 1080).unwrap();
+        assert_eq!(streams.len(), 1);
+        assert_eq!(streams[0].kind, "dash_pair");
+        assert!(streams[0].mime.contains("vp9"));
+    }
+
+    /// A WEB-style response carrying all three codecs. Bitrates are
+    /// fixture values in the usual YouTube proportions (VP9 below
+    /// H.264 at the same height, AV1 below VP9); 1440p has no H.264
+    /// encode and 2160p here is AV1-only.
+    fn codec_ladder_fixture() -> Value {
+        let v = |itag: u64, mime: &str, height: u64, bitrate: u64, label: &str| {
+            json!({"itag": itag, "mimeType": mime,
+                   "url": format!("https://x/v{itag}?expire=1999999999"),
+                   "height": height, "bitrate": bitrate, "qualityLabel": label})
+        };
+        json!({"streamingData": {"adaptiveFormats": [
+            v(401, "video/mp4; codecs=\"av01.0.12M.08\"", 2160, 9000000, "2160p"),
+            v(271, "video/webm; codecs=\"vp9\"", 1440, 9000000, "1440p"),
+            v(400, "video/mp4; codecs=\"av01.0.12M.08\"", 1440, 5000000, "1440p"),
+            v(137, "video/mp4; codecs=\"avc1.640028\"", 1080, 4000000, "1080p"),
+            // A second, weaker H.264 1080p encode: deduped away.
+            v(137, "video/mp4; codecs=\"avc1.640028\"", 1080, 2000000, "1080p"),
+            v(248, "video/webm; codecs=\"vp9\"", 1080, 3000000, "1080p"),
+            v(399, "video/mp4; codecs=\"av01.0.08M.08\"", 1080, 1800000, "1080p"),
+            v(136, "video/mp4; codecs=\"avc1.4D401F\"", 720, 2000000, "720p"),
+            v(247, "video/webm; codecs=\"vp9\"", 720, 1500000, "720p"),
+            v(398, "video/mp4; codecs=\"av01.0.05M.08\"", 720, 1000000, "720p"),
+            v(135, "video/mp4; codecs=\"avc1.4D401E\"", 480, 1000000, "480p"),
+            v(244, "video/webm; codecs=\"vp09.00.31.08\"", 480, 800000, "480p"),
+            {"itag": 140, "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"", "url": "https://x/a140", "bitrate": 128000}
+        ]}})
+    }
+
+    #[test]
+    fn codec_ladder_prefers_vp9_keeps_avc_then_av1() {
+        let streams = pick_streams(&codec_ladder_fixture(), 2160).unwrap();
+        let ladder: Vec<(u32, &str, u64)> = streams
+            .iter()
+            .filter(|s| s.kind == "dash_pair")
+            .map(|s| {
+                let codec = if s.mime.contains("vp9") || s.mime.contains("vp09") {
+                    "vp9"
+                } else if s.mime.contains("avc1") {
+                    "avc1"
+                } else {
+                    "av01"
+                };
+                (s.height, codec, s.bitrate.unwrap_or(0))
+            })
+            .collect();
+        assert_eq!(ladder, vec![
+            (2160, "av01", 9000000), // AV1-only height now offered
+            (1440, "vp9", 9000000),  // no H.264 exists above 1080p
+            (1440, "av01", 5000000),
+            (1080, "vp9", 3000000),  // preferred: sharper, 25% less bitrate than H.264
+            (1080, "avc1", 4000000), // MSE fallback, best H.264 encode kept
+            (1080, "av01", 1800000), // retained for a capability-aware renderer
+            (720, "vp9", 1500000),
+            (720, "avc1", 2000000),
+            (720, "av01", 1000000),
+            (480, "vp9", 800000),
+            (480, "avc1", 1000000),
+        ]);
+        // The renderer's first-entry-per-height pick is the VP9 one.
+        let first_720 = streams.iter().find(|s| s.height == 720).unwrap();
+        assert!(first_720.url.contains("v247"));
+        // Under the default 1080 cap the taller heights vanish whole.
+        let capped = pick_streams(&codec_ladder_fixture(), 1080).unwrap();
+        assert!(capped.iter().all(|s| s.height <= 1080));
+        assert_eq!(capped.iter().filter(|s| s.kind == "dash_pair").count(), 8);
+    }
+
+    #[test]
+    fn hdr_vp9_does_not_outrank_sdr() {
+        // HDR VP9 profile 2 + SDR H.264 at 720p, HDR AV1 (BT.2020
+        // colorInfo) + SDR VP9 at 1080p: SDR wins both heights, HDR
+        // entries stay behind as last resorts.
+        let resp = json!({"streamingData": {"adaptiveFormats": [
+            {"itag": 302, "mimeType": "video/webm; codecs=\"vp09.02.31.10\"", "url": "https://x/hdr720", "height": 720, "bitrate": 4000000, "qualityLabel": "720p HDR"},
+            {"itag": 136, "mimeType": "video/mp4; codecs=\"avc1.4D401F\"", "url": "https://x/avc720", "height": 720, "bitrate": 2000000, "qualityLabel": "720p"},
+            {"itag": 399, "mimeType": "video/mp4; codecs=\"av01.0.08M.10\"", "url": "https://x/hdr1080", "height": 1080, "bitrate": 3000000, "qualityLabel": "1080p HDR",
+             "colorInfo": {"primaries": "COLOR_PRIMARIES_BT2020", "transferCharacteristics": "COLOR_TRANSFER_CHARACTERISTICS_SMPTEST2084"}},
+            {"itag": 248, "mimeType": "video/webm; codecs=\"vp9\"", "url": "https://x/vp91080", "height": 1080, "bitrate": 3000000, "qualityLabel": "1080p"},
+            {"itag": 140, "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"", "url": "https://x/a140", "bitrate": 128000}
+        ]}});
+        let streams = pick_streams(&resp, 1080).unwrap();
+        let urls: Vec<&str> = streams.iter().map(|s| s.url.as_str()).collect();
+        assert_eq!(urls, vec!["https://x/vp91080", "https://x/hdr1080", "https://x/avc720", "https://x/hdr720"]);
     }
 
     #[test]
@@ -1181,6 +1509,43 @@ mod tests {
         assert_eq!(subs[0].name, "English");
         assert_eq!(subs[0].url, "https://www.youtube.com/api/timedtext?v=vid1&lang=en&fmt=vtt");
         assert!(subs[0].is_default);
+    }
+
+    #[test]
+    fn extract_subtitles_keeps_asr_and_translations() {
+        // ASR-only video (the common case): no manual track, one
+        // auto-generated Hindi track, translation languages offered.
+        let resp = json!({
+            "captions": {"playerCaptionsTracklistRenderer": {
+                "captionTracks": [
+                    {"baseUrl": "https://www.youtube.com/api/timedtext?v=vid2&lang=hi&kind=asr",
+                     "languageCode": "hi", "kind": "asr",
+                     "name": {"runs": [{"text": "Hindi"}]}}
+                ],
+                "translationLanguages": [
+                    {"languageCode": "hi", "languageName": {"runs": [{"text": "Hindi"}]}},
+                    {"languageCode": "en", "languageName": {"runs": [{"text": "English"}]}},
+                    {"languageCode": "bn", "languageName": {"simpleText": "Bengali"}}
+                ]
+            }}
+        });
+        let subs = extract_subtitles(&resp);
+        assert_eq!(subs.len(), 3, "ASR + 2 translations, source language skipped");
+        assert_eq!(subs[0].kind, "asr");
+        assert!(subs[0].is_auto_generated);
+        assert_eq!(subs[0].name, "Hindi (auto-generated)");
+        assert!(subs[0].url.contains("kind=asr") && subs[0].url.ends_with("fmt=vtt"));
+        assert_eq!(subs[1].kind, "asr-translated");
+        assert_eq!(subs[1].language_code, "en");
+        assert_eq!(subs[1].name, "English (auto-translated)");
+        assert!(subs[1].url.contains("&tlang=en"));
+        assert_eq!(subs[2].language_code, "bn");
+        // Merge: VISIONOS manual-only + WEB ASR keeps both, manual first.
+        let manual = extract_subtitles(&visionos_fixture());
+        let merged = merge_subtitles(manual, subs);
+        assert_eq!(merged[0].kind, "");
+        assert_eq!(merged[1].kind, "asr");
+        assert_eq!(merged.len(), 4);
     }
 
     #[test]
@@ -1238,6 +1603,26 @@ mod tests {
         // HLS only, and nothing at all.
         assert_eq!(pick_preview(&[stream("hls", 0)]).unwrap().kind, "hls");
         assert!(pick_preview(&[]).is_none());
+        // Duplicate heights (codec ladder order VP9, H.264, AV1):
+        // the preview takes H.264 at the lowest height, not the
+        // last duplicate (AV1) a plain min-by-height would return.
+        let codec_stream = |mime: &str| StreamChoice {
+            kind: "dash_pair".to_owned(),
+            url: format!("https://x/{mime}"),
+            audio_url: Some("https://x/audio".to_owned()),
+            label: "144p".to_owned(),
+            height: 144,
+            mime: mime.to_owned(),
+            ..Default::default()
+        };
+        let streams = vec![
+            codec_stream("video/webm; codecs=\"vp9\""),
+            codec_stream("video/mp4; codecs=\"avc1.4D400C\""),
+            codec_stream("video/mp4; codecs=\"av01.0.00M.08\""),
+        ];
+        let preview = pick_preview(&streams).unwrap();
+        assert!(preview.mime.contains("avc1"));
+        assert_eq!(preview.audio_url, None);
     }
 
 
@@ -1389,18 +1774,23 @@ mod tests {
 
     #[tokio::test]
     async fn solved_streams_returns_the_height_ladder_under_the_cap() {
-        // Plain URLs (nothing to solve): every height at/under the
-        // cap becomes a dash_pair sharing the one audio URL.
+        // Plain URLs (nothing to solve): every (height, codec)
+        // at/under the cap becomes a dash_pair in ladder order,
+        // sharing the one audio URL. VP9/AV1 used to be dropped
+        // here exactly as in pick_streams.
         let resp = json!({"streamingData": {"adaptiveFormats": [
-            {"itag": 137, "mimeType": "video/mp4; codecs=\"avc1.640028\"", "url": "https://x/v1080", "height": 1080, "bitrate": 4000000, "qualityLabel": "1080p"},
-            {"itag": 136, "mimeType": "video/mp4; codecs=\"avc1.4D401F\"", "url": "https://x/v720", "height": 720, "bitrate": 2000000, "qualityLabel": "720p"},
-            {"itag": 135, "mimeType": "video/mp4; codecs=\"avc1.4D401E\"", "url": "https://x/v480", "height": 480, "bitrate": 1000000, "qualityLabel": "480p"},
+            {"itag": 137, "mimeType": "video/mp4; codecs=\"avc1.640028\"", "url": "https://x/avc1080", "height": 1080, "bitrate": 4000000, "qualityLabel": "1080p"},
+            {"itag": 248, "mimeType": "video/webm; codecs=\"vp9\"", "url": "https://x/vp91080", "height": 1080, "bitrate": 3000000, "qualityLabel": "1080p"},
+            {"itag": 136, "mimeType": "video/mp4; codecs=\"avc1.4D401F\"", "url": "https://x/avc720", "height": 720, "bitrate": 2000000, "qualityLabel": "720p"},
+            {"itag": 247, "mimeType": "video/webm; codecs=\"vp9\"", "url": "https://x/vp9720", "height": 720, "bitrate": 1500000, "qualityLabel": "720p"},
+            {"itag": 398, "mimeType": "video/mp4; codecs=\"av01.0.05M.08\"", "url": "https://x/av1720", "height": 720, "bitrate": 1000000, "qualityLabel": "720p"},
+            {"itag": 135, "mimeType": "video/mp4; codecs=\"avc1.4D401E\"", "url": "https://x/avc480", "height": 480, "bitrate": 1000000, "qualityLabel": "480p"},
             {"itag": 140, "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"", "url": "https://x/a140", "bitrate": 128000}
         ]}});
         let solver = Solver::new(&std::env::temp_dir().join(format!("ytcore-solved-test-{}", std::process::id())));
         let streams = solved_streams(&resp, None, &solver, None, 720).await.unwrap();
-        let heights: Vec<u32> = streams.iter().filter(|s| s.kind == "dash_pair").map(|s| s.height).collect();
-        assert_eq!(heights, vec![720, 480]);
+        let urls: Vec<&str> = streams.iter().filter(|s| s.kind == "dash_pair").map(|s| s.url.as_str()).collect();
+        assert_eq!(urls, vec!["https://x/vp9720", "https://x/avc720", "https://x/av1720", "https://x/avc480"]);
         assert!(streams.iter().all(|s| s.audio_url.as_deref() == Some("https://x/a140")));
     }
 

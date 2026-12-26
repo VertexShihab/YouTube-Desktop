@@ -189,15 +189,18 @@ pub fn resume_progress(node: &Value) -> Option<f64> {
     }
 }
 
-/// The channel avatar thumbnails of a classic renderer
-/// (`channelThumbnailSupportedRenderers.channelThumbnailWithLinkRenderer`).
-fn classic_channel_thumbnails(r: &Value) -> Vec<Thumbnail> {
-    for path in [
-        "/channelThumbnailSupportedRenderers/channelThumbnailWithLinkRenderer/thumbnail",
-        "/channelThumbnailWithLinkRenderer/thumbnail",
-    ] {
-        if let Some(t) = r.pointer(path) {
-            let thumbs = thumbnails(t);
+/// Avatar thumbnails under one avatar-shaped node, whichever nesting
+/// it carries: `thumbnail.thumbnails` (classic), `image.sources`
+/// (view model), or the bare `thumbnails` / `sources` arrays.
+fn avatar_node_thumbnails(node: &Value) -> Vec<Thumbnail> {
+    for path in ["/thumbnail", "/image", ""] {
+        let Some(n) = node.pointer(path) else { continue };
+        let thumbs = thumbnails(n);
+        if !thumbs.is_empty() {
+            return thumbs;
+        }
+        if let Some(sources) = n.get("sources") {
+            let thumbs = sources_thumbnails(sources);
             if !thumbs.is_empty() {
                 return thumbs;
             }
@@ -206,12 +209,91 @@ fn classic_channel_thumbnails(r: &Value) -> Vec<Thumbnail> {
     Vec::new()
 }
 
+/// Deep search for a channel avatar anywhere inside one item: any
+/// `avatarViewModel`, `decoratedAvatarViewModel`,
+/// `channelThumbnailWithLinkRenderer`, `channelThumbnail` or
+/// `ownerThumbnail` node, at any wrapper depth. Real payloads move
+/// the avatar between wrappers (richItem content, history lockups
+/// whose metadata image is a bare decorated avatar, compact items
+/// with a direct channelThumbnail); reading only the two known
+/// paths left those cards with an initial-letter disc while the
+/// avatar sat elsewhere in the same item. Only avatar-shaped keys
+/// match, so the video's own thumbnail is never picked up.
+fn deep_channel_thumbnails(node: &Value, depth: u32) -> Vec<Thumbnail> {
+    if depth > 8 {
+        return Vec::new();
+    }
+    match node {
+        Value::Object(map) => {
+            for key in [
+                "avatarViewModel",
+                "decoratedAvatarViewModel",
+                "channelThumbnailWithLinkRenderer",
+                "channelThumbnail",
+                "ownerThumbnail",
+            ] {
+                if let Some(child) = map.get(key) {
+                    // decoratedAvatarViewModel wraps the real avatar
+                    // one level down (`.avatar.avatarViewModel`), and
+                    // sometimes carries the image directly.
+                    let thumbs = avatar_node_thumbnails(child);
+                    if !thumbs.is_empty() {
+                        return thumbs;
+                    }
+                    let thumbs = deep_channel_thumbnails(child, depth + 1);
+                    if !thumbs.is_empty() {
+                        return thumbs;
+                    }
+                }
+            }
+            for child in map.values() {
+                let thumbs = deep_channel_thumbnails(child, depth + 1);
+                if !thumbs.is_empty() {
+                    return thumbs;
+                }
+            }
+            Vec::new()
+        }
+        Value::Array(items) => items
+            .iter()
+            .map(|item| deep_channel_thumbnails(item, depth + 1))
+            .find(|thumbs| !thumbs.is_empty())
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    }
+}
+
+/// The channel avatar thumbnails of a classic renderer
+/// (`channelThumbnailSupportedRenderers.channelThumbnailWithLinkRenderer`),
+/// falling back to a deep avatar search of the whole item.
+fn classic_channel_thumbnails(r: &Value) -> Vec<Thumbnail> {
+    for path in [
+        "/channelThumbnailSupportedRenderers/channelThumbnailWithLinkRenderer/thumbnail",
+        "/channelThumbnailWithLinkRenderer/thumbnail",
+        "/channelThumbnail/thumbnail",
+        "/channelThumbnail",
+    ] {
+        if let Some(t) = r.pointer(path) {
+            let thumbs = avatar_node_thumbnails(t);
+            if !thumbs.is_empty() {
+                return thumbs;
+            }
+        }
+    }
+    deep_channel_thumbnails(r, 0)
+}
+
 /// The channel avatar thumbnails of a lockup's metadata image
-/// (`avatarViewModel`, possibly under `decoratedAvatarViewModel.avatar`).
-fn lockup_channel_thumbnails(md: &Value) -> Vec<Thumbnail> {
+/// (`avatarViewModel`, possibly under `decoratedAvatarViewModel.avatar`),
+/// falling back to a deep avatar search of the whole lockup.
+fn lockup_channel_thumbnails(md: &Value, whole: &Value) -> Vec<Thumbnail> {
     for path in [
         "/image/avatarViewModel/image/sources",
         "/image/decoratedAvatarViewModel/avatar/avatarViewModel/image/sources",
+        "/image/decoratedAvatarViewModel/avatar/image/sources",
+        "/image/decoratedAvatarViewModel/image/sources",
+        "/image/image/sources",
+        "/image/sources",
     ] {
         if let Some(sources) = md.pointer(path) {
             let thumbs = sources_thumbnails(sources);
@@ -220,7 +302,7 @@ fn lockup_channel_thumbnails(md: &Value) -> Vec<Thumbnail> {
             }
         }
     }
-    Vec::new()
+    deep_channel_thumbnails(whole, 0)
 }
 
 /// Pick a thumbnail URL from a list: the one closest to `want_width`, else the
@@ -581,7 +663,7 @@ pub fn parse_lockup_view_model(l: &Value) -> Option<Video> {
         description: String::new(),
         is_live,
         is_short: false,
-        channel_thumbnails: lockup_channel_thumbnails(md),
+        channel_thumbnails: lockup_channel_thumbnails(md, l),
         resume_progress: resume_progress(l),
     })
 }
@@ -1144,5 +1226,56 @@ mod tests {
         let mut l2 = l.clone();
         l2["metadata"]["lockupMetadataViewModel"]["image"] = json!({"avatarViewModel": {"image": {"sources": [{"url": "https://yt3/a3.jpg", "width": 1, "height": 1}]}}});
         assert_eq!(parse_lockup_view_model(&l2).unwrap().channel_thumbnails[0].url, "https://yt3/a3.jpg");
+    }
+
+    #[test]
+    fn channel_avatar_deep_shapes() {
+        // History lockup: decorated avatar carrying the image
+        // directly, no `.avatar.avatarViewModel` wrapper.
+        let hist = json!({
+            "contentId": "hist1234567",
+            "contentType": "LOCKUP_CONTENT_TYPE_VIDEO",
+            "contentImage": {"thumbnailViewModel": {"image": {"sources": [{"url": "https://i/h.jpg", "width": 336, "height": 188}]}}},
+            "metadata": {"lockupMetadataViewModel": {
+                "title": {"content": "Watched"},
+                "image": {"decoratedAvatarViewModel": {"image": {"sources": [{"url": "https://yt3/hist.jpg", "width": 68, "height": 68}]}}},
+                "metadata": {"contentMetadataViewModel": {"metadataRows": [{"metadataParts": [{"text": {"content": "Chan"}}]}]}}
+            }}
+        });
+        assert_eq!(parse_lockup_view_model(&hist).unwrap().channel_thumbnails[0].url, "https://yt3/hist.jpg");
+        // Lockup metadata image as bare sources.
+        let mut bare = hist.clone();
+        bare["metadata"]["lockupMetadataViewModel"]["image"] =
+            json!({"image": {"sources": [{"url": "https://yt3/bare.jpg", "width": 68, "height": 68}]}});
+        assert_eq!(parse_lockup_view_model(&bare).unwrap().channel_thumbnails[0].url, "https://yt3/bare.jpg");
+        // Avatar nested outside the metadata image entirely
+        // (deep search of the whole lockup).
+        let mut deep = hist.clone();
+        deep["metadata"]["lockupMetadataViewModel"]["image"] = json!({});
+        deep["rendererContext"] = json!({"avatarViewModel": {"image": {"sources": [{"url": "https://yt3/deep.jpg", "width": 68, "height": 68}]}}});
+        assert_eq!(parse_lockup_view_model(&deep).unwrap().channel_thumbnails[0].url, "https://yt3/deep.jpg");
+        // Classic compact item with a direct channelThumbnail.
+        let compact = json!({
+            "videoId": "compact1234",
+            "title": {"simpleText": "C"},
+            "channelThumbnail": {"thumbnails": [{"url": "//yt3/compact.jpg", "width": 68, "height": 68}]}
+        });
+        assert_eq!(parse_compact_video_renderer(&compact).unwrap().channel_thumbnails[0].url, "https://yt3/compact.jpg");
+        // Classic item whose avatar sits under an unknown wrapper.
+        let wrapped = json!({
+            "videoId": "wrapped1234",
+            "title": {"simpleText": "W"},
+            "thumbnail": {"thumbnails": [{"url": "https://i/w.jpg", "width": 336, "height": 188}]},
+            "owner": {"avatarViewModel": {"image": {"sources": [{"url": "https://yt3/wrapped.jpg", "width": 68, "height": 68}]}}}
+        });
+        let v = parse_video_renderer(&wrapped).unwrap();
+        assert_eq!(v.channel_thumbnails[0].url, "https://yt3/wrapped.jpg");
+        // The video thumbnail itself is never taken as the avatar.
+        let no_avatar = json!({
+            "videoId": "noavatar123",
+            "title": {"simpleText": "N"},
+            "thumbnail": {"thumbnails": [{"url": "https://i/n.jpg", "width": 336, "height": 188}]}
+        });
+        assert!(parse_video_renderer(&no_avatar).unwrap().channel_thumbnails.is_empty());
     }
 }

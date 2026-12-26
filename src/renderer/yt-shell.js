@@ -369,7 +369,11 @@ export function listPositions(store = storage()) {
   }
 }
 
-/** Saves progress for a video; finished/near-start videos are dropped. */
+/** Saves progress for a video; finished/near-start videos are dropped.
+ *  Keep from 5s in (a short music video watched a little still
+ *  belongs in Continue Watching) until 95% watched. The old
+ *  "last 15 seconds" rule dropped a 3-minute song at 2:50 (94%)
+ *  and the 10s floor dropped short partial watches entirely. */
 export function savePosition(video, seconds, store = storage()) {
   if (isIncognito()) return; // incognito: no resume/history writes
   const v = video || {};
@@ -378,7 +382,7 @@ export function savePosition(video, seconds, store = storage()) {
   const t = Math.floor(Number(seconds) || 0);
   const dur = Math.floor(Number(v.durationSecs) || 0);
   const map = listPositions(store);
-  if (t < 10 || (dur > 0 && t > dur - 15)) {
+  if (t < 5 || (dur > 0 && (t >= dur * 0.95 || dur - t < 3))) {
     delete map[id];
   } else {
     map[id] = {
@@ -388,6 +392,7 @@ export function savePosition(video, seconds, store = storage()) {
       title: v.title || "",
       channelName: v.channelName || "",
       channelId: v.channelId || "",
+      channelThumbnails: Array.isArray(v.channelThumbnails) ? v.channelThumbnails.slice(0, 4) : [],
       thumb: v.thumb || "",
       updated: Date.now(),
     };
@@ -405,7 +410,7 @@ export function getPosition(id, store = storage()) {
 /** Continue Watching entries, newest first, with a progress fraction. */
 export function listContinue(store = storage()) {
   return Object.values(listPositions(store))
-    .filter((e) => e.t >= 10 && (!e.durationSecs || e.t <= e.durationSecs - 15))
+    .filter((e) => e.t >= 5 && (!e.durationSecs || (e.t < e.durationSecs * 0.95 && e.durationSecs - e.t >= 3)))
     .sort((a, b) => b.updated - a.updated)
     .map((e) => ({ ...e, progress: e.durationSecs ? Math.min(1, e.t / e.durationSecs) : 0 }));
 }
@@ -520,6 +525,85 @@ export function avatarHue(name) {
 
 export function initialDisc(name, cls = "yt-initial") {
   return `<span class="${cls}" style="--disc-hue:${avatarHue(name)}" aria-hidden="true">${escapeHtml(channelInitial(name))}</span>`;
+}
+
+/* Channel avatar cache: history/continue items often carry no
+   avatar while the same channel's feed cards do (and the reverse
+   after a refresh). Remember every avatar URL seen, keyed by
+   channel id and by name, persisted across launches, so a card
+   missing its own avatar borrows the channel's known one instead
+   of falling back to the initial disc. Bounded, oldest out. */
+export const CHANNEL_AVATAR_KEY = "youtube.channel-avatars.v1";
+const CHANNEL_AVATAR_MAX = 300;
+let channelAvatars = null; // Map key -> url, insertion order = age
+
+function loadChannelAvatars(store) {
+  if (channelAvatars) return channelAvatars;
+  channelAvatars = new Map();
+  try {
+    const raw = JSON.parse(store?.getItem(CHANNEL_AVATAR_KEY) || "[]");
+    if (Array.isArray(raw)) {
+      for (const [key, url] of raw) {
+        if (typeof key === "string" && key && typeof url === "string" && /^https:\/\//.test(url)) {
+          channelAvatars.set(key, url);
+        }
+      }
+    }
+  } catch { /* cache is best-effort */ }
+  return channelAvatars;
+}
+
+const avatarKeys = (video) => {
+  const keys = [];
+  const id = String(video?.channelId || "").trim();
+  const name = String(video?.channelName || "").trim().toLowerCase();
+  if (id) keys.push(`id:${id}`);
+  if (name) keys.push(`name:${name}`);
+  return keys;
+};
+
+export function rememberChannelAvatar(video, url, store = storage()) {
+  if (!url || !/^https:\/\//.test(url) || isIncognito()) return;
+  const keys = avatarKeys(video);
+  if (!keys.length) return;
+  const map = loadChannelAvatars(store);
+  let changed = false;
+  for (const key of keys) {
+    if (map.get(key) !== url) {
+      map.delete(key);
+      map.set(key, url);
+      changed = true;
+    }
+  }
+  if (!changed) return;
+  while (map.size > CHANNEL_AVATAR_MAX) map.delete(map.keys().next().value);
+  try {
+    store?.setItem(CHANNEL_AVATAR_KEY, JSON.stringify([...map.entries()]));
+  } catch { /* ignore */ }
+}
+
+export function cachedChannelAvatar(video, store = storage()) {
+  const map = loadChannelAvatars(store);
+  for (const key of avatarKeys(video)) {
+    const url = map.get(key);
+    if (url) return url;
+  }
+  return "";
+}
+
+/** Test hook: drop the in-memory avatar cache. */
+export function resetChannelAvatars() {
+  channelAvatars = null;
+}
+
+/** A sized variant of a googleusercontent avatar URL (`=s88-…`),
+    used as the one retry when the backend's size 404s. "" when
+    the URL carries no size suffix to rewrite. Pure. */
+export function avatarSizedVariant(url, size = 88) {
+  const u = String(url || "");
+  if (!/googleusercontent\.com\//.test(u)) return "";
+  const next = u.replace(/=s\d+(-[a-z0-9-]+)?$/i, `=s${size}-c-k-c0x00ffffff-no-rj`);
+  return next !== u ? next : "";
 }
 
 /* --------------------------------- hero ----------------------------- */

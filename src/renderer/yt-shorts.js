@@ -45,6 +45,16 @@
 // `yt_shorts_item` when YouTube serves it; nothing is invented when
 // it does not — counts stay blank, Subscribe stays an action.
 //
+// Ambient colour (AniFam method, accent.js): the empty space
+// beside the portrait stage is the app-wide blurred-poster
+// backdrop — the current Short's thumbnail blurred/dimmed in
+// dark, a soft pastel wash in light, tint + poster accent
+// sampled from the same thumbnail. Shorts drives it on every
+// active change (watch/hero already did; Shorts never did, so
+// the sides kept the previous page's colour). Neighbours are
+// resolved + sampled ahead, so next/prev crossfades (1.4s, the
+// backdrop layers in styles-glass.css) with no flicker.
+//
 // Audio is single-source app-wide (yt-chrome's claimAudio): opening
 // Shorts pauses the watch/mini/PiP session, a Short starting pauses
 // it again, and the mini resuming pauses the Short. Hover previews
@@ -55,6 +65,7 @@ import { icon } from "./icons.js";
 import { toast, confirmModal, emptyState, errorState, wireStateActions, initialDisc } from "./yt-shell.js";
 import { mountComments } from "./yt-comments.js";
 import { claimAudio, pauseSessionAudio, AUDIO_OWNER_EVENT } from "./yt-chrome.js";
+import { samplePosterMeta, setBackdrop, setTint } from "./accent.js";
 
 /* ------------------------------ pure ------------------------------ */
 
@@ -68,6 +79,10 @@ export function normalizeShort(raw) {
     channelName: r.channelName || "",
     channelHandle: r.channelHandle || r.handle || "",
     thumbnails: Array.isArray(r.thumbnails) ? r.thumbnails : [],
+    // Real feed/detail thumbs held back while the clicked-card
+    // seed poster paints first; swapped in after the first
+    // presented frame (upgradeSeedPoster), never before.
+    posterUpgradeThumbnails: Array.isArray(r.posterUpgradeThumbnails) ? r.posterUpgradeThumbnails : [],
     channelThumbnails: Array.isArray(r.channelThumbnails) ? r.channelThumbnails : [],
     viewCount: r.viewCount ?? null,
     likeCount: r.likeCount ?? "",
@@ -184,6 +199,95 @@ export function dedupeAppend(existing, incoming) {
     added.push(item);
   }
   return added;
+}
+
+/* ------------------------- unlimited feed ------------------------- */
+/* Token exhaustion is not the end (youtube.com Shorts never ends,
+   user report 2026-12-27: "You are all caught up"). When the reel
+   continuation dies — or a page comes back all duplicates — reseed:
+   a fresh reel sequence seeded from the tail Short, then from a
+   rotated seen Short, then seedless, then home shelves (continuation
+   and fresh). Dedupe against everything seen; loop within one call
+   until something new lands, capped so a broken backend cannot spin
+   forever (the caller then offers a Load more button, never an end
+   message). Pure apart from the api calls, so tests can simulate a
+   dead token. */
+export const SHORTS_PREFETCH_AHEAD = 6;
+export const SHORTS_LOAD_MAX_ATTEMPTS = 6;
+
+export async function fetchMoreShorts(api, items, state, maxAttempts = SHORTS_LOAD_MAX_ATTEMPTS) {
+  const st = {
+    continuation: state?.continuation || null,
+    homeToken: state?.homeToken || null,
+    homeTried: !!state?.homeTried,
+    homeFreshTried: !!state?.homeFreshTried,
+    triedSeeds: new Set(state?.triedSeeds || []),
+    reseedCount: state?.reseedCount || 0,
+  };
+  const seen = items || [];
+  let attempts = 0;
+  const sources = [];
+  const homePage = async (fresh) => {
+    const page = !fresh && st.homeTried && st.homeToken
+      ? await api.homeContinue(st.homeToken)
+      : await api.home();
+    st.homeTried = true;
+    if (fresh) st.homeFreshTried = true;
+    st.homeToken = page?.continuation || null;
+    const out = [];
+    for (const shelf of page?.shelves || []) {
+      for (const v of shelf.videos || []) {
+        if (v.isShort || shelf.kind === "shorts") out.push(v);
+      }
+    }
+    return out;
+  };
+  while (attempts < maxAttempts) {
+    let incoming = null;
+    if (st.continuation && typeof api?.shortsFeed === "function") {
+      attempts++; sources.push("continuation");
+      const page = await api.shortsFeed(null, st.continuation);
+      incoming = page?.items || [];
+      st.continuation = incoming.length ? page?.continuation || null : null;
+    } else if (typeof api?.shortsFeed === "function") {
+      // Reseed candidates: tail first (the sequence after the last
+      // Short), then a rotated seen Short, then seedless. A seed
+      // already tried this stall is skipped, so each attempt asks
+      // YouTube for a genuinely different sequence.
+      const candidates = [];
+      if (seen.length) candidates.push(seen[seen.length - 1]?.id || "");
+      if (seen.length > 2) candidates.push(seen[(st.reseedCount * 7 + 3) % seen.length]?.id || "");
+      candidates.push("");
+      const seed = candidates.find((c) => !st.triedSeeds.has(c));
+      if (seed !== undefined) {
+        attempts++; sources.push(seed ? "reseed-seeded" : "reseed-seedless");
+        st.triedSeeds.add(seed);
+        st.reseedCount++;
+        const page = await api.shortsFeed(seed || null, null);
+        incoming = page?.items || [];
+        st.continuation = incoming.length ? page?.continuation || null : null;
+      }
+    }
+    if (incoming === null && typeof api?.home === "function") {
+      if (!st.homeTried || st.homeToken) {
+        attempts++; sources.push("home");
+        incoming = await homePage(false);
+      } else if (!st.homeFreshTried) {
+        attempts++; sources.push("home-fresh");
+        incoming = await homePage(true);
+      }
+    }
+    if (incoming === null) break; // no source left this call
+    const added = dedupeAppend(seen, incoming);
+    if (added.length) {
+      st.triedSeeds.clear();
+      st.homeFreshTried = false;
+      return { added, state: st, attempts, sources };
+    }
+    // All duplicates / empty: drop a dead continuation and reseed.
+    if (!incoming.length) st.continuation = null;
+  }
+  return { added: [], state: st, attempts, sources };
 }
 
 /* ------------------------- launch rotation ------------------------ */
@@ -373,6 +477,22 @@ export function posterUrl(item) {
   return posterCandidates(item)[0] || "";
 }
 
+/** Keep the clicked-card seed poster painting first, but stash
+ *  the item's real thumbnails for the after-first-frame upgrade
+ *  instead of discarding them (the seed thumb is often the
+ *  small card variant; keeping it forever left a soft poster
+ *  on every return to the slide). Pure. */
+export function withSeedPoster(item, seedThumbnails) {
+  const out = { ...normalizeShort(item) };
+  if (!seedThumbnails?.length) return out;
+  const real = out.thumbnails;
+  out.thumbnails = seedThumbnails;
+  if (real.length && posterUrl({ ...out, thumbnails: real }) !== posterUrl(out)) {
+    out.posterUpgradeThumbnails = real;
+  }
+  return out;
+}
+
 /** Baked letterbox bands (blurred red/black bars inside a 9:16
  *  frame): given per-row stats top-to-bottom, find the low-detail
  *  band at each edge. Rows are {variance, gradient, r, g, b} mean
@@ -439,11 +559,37 @@ export function cropScaleFromRowVariance(variances) {
   return cropFromRows(variances).scale;
 }
 
-export function avatarHtml(item, cls = "yt-short-ava") {
+export function avatarHtml(item, cls = "yt-short-ava", { eager = false } = {}) {
   const url = bestThumbnail(item.channelThumbnails, 88);
-  if (url) return `<img class="${cls}" src="${escapeHtml(url)}" alt="" loading="lazy" referrerpolicy="no-referrer" />`;
+  if (url) {
+    return `<img class="${cls}" src="${escapeHtml(url)}" alt="" loading="${eager ? "eager" : "lazy"}"${eager ? ' fetchpriority="high"' : ""} referrerpolicy="no-referrer" />`;
+  }
   const name = String(item.channelName || item.channelHandle || "").replace(/^@/, "").trim();
   return initialDisc(name || "YouTube", `${cls} yt-initial`);
+}
+
+/** Identity of the avatar an item would paint: the image URL,
+ *  or the initial-disc name. paintSlideMeta compares this with
+ *  the painted node and leaves the DOM untouched when it is
+ *  unchanged (replacing the <img> on every metadata merge
+ *  reloaded/flickered the avatar). Pure. */
+/** Slides whose poster + stream preload around active index i:
+ *  prev, next, next-next (in range, never i itself). Pure. */
+export function preloadIndices(i, count) {
+  return [i - 1, i + 1, i + 2].filter((k) => k >= 0 && k < count);
+}
+
+/** Slides whose baked-band crop is analysed around i:
+ *  i-1..i+2, so prev/next land already cropped. Pure. */
+export function analyzeIndices(i, count) {
+  return [i - 1, i, i + 1, i + 2].filter((k) => k >= 0 && k < count);
+}
+
+export function avatarKey(item) {
+  const url = bestThumbnail(item?.channelThumbnails, 88);
+  if (url) return `img:${url}`;
+  const name = String(item?.channelName || item?.channelHandle || "").replace(/^@/, "").trim();
+  return `initial:${name || "YouTube"}`;
 }
 
 function railButton(action, iconName, label, count = "") {
@@ -485,7 +631,7 @@ export function renderShortSlide(item, { active = false, eager = active } = {}) 
     `<button type="button" class="yt-short-chip${chip ? "" : " chip-empty"}" data-short-action="search" data-query="${escapeHtml(chip?.query || "")}"${chip ? "" : ' aria-hidden="true" tabindex="-1"'}>${icon("search", 15)}<span>${escapeHtml(chip?.label || "")}</span></button>` +
     `<div class="yt-short-channel">` +
     `<a class="yt-short-channel-link" data-short-channel href="${it.channelId ? `#/channel/${escapeHtml(it.channelId)}` : "#/shorts"}">` +
-    `<span data-short-avatar>${avatarHtml(it)}</span>` +
+    `<span data-short-avatar data-avatar-key="${escapeHtml(avatarKey(it))}">${avatarHtml(it, "yt-short-ava", { eager: active })}</span>` +
     `<span class="yt-short-handle" data-short-handle>${escapeHtml(handle)}</span></a>` +
     `<button type="button" class="yt-short-subscribe${it.subscribed ? " subscribed" : ""}" data-short-action="subscribe">${it.subscribed ? "Subscribed" : "Subscribe"}</button>` +
     `</div>` +
@@ -550,6 +696,7 @@ const session = {
   crops: new Map(), // id -> {scale, originY, conclusive, at}
   cropPromises: new Map(),
   posters: new Map(), // url -> Promise<boolean loaded>
+  ambient: new Map(), // id -> Promise<{poster, palette}> (ambient colour)
   liked: new Map(),
   saved: new Set(),
   seed: null, // {id, poster, title, at} from the clicked card
@@ -645,6 +792,148 @@ function warmPoster(url, priority = "low") {
     }
   }
   return session.posters.get(url);
+}
+
+/* ------------------------- ambient colour ------------------------- */
+/* AniFam's backdrop/tint method (accent.js, styles-glass.css),
+ * driven by the active Short: the thumbnail itself, blurred, is
+ * the page backdrop (dark: blur 52px, saturate 1.35, brightness
+ * = pageDimFor(brightness) from a 0.5 base, shade + vignette;
+ * light: blur 90px, saturate 1.15, brightness 1 under a 0.68
+ * white wash = soft pastel), and the sampled dominant colour
+ * (Rust poster_palette, canvas fallback, analysePixels) feeds
+ * --tint/--tint-rgb + the poster accent. Two backdrop layers
+ * crossfade over 1.4s. No second blur layer is added here: the
+ * side space is transparent (styles-shorts-subs.css), so the
+ * one app-wide backdrop fills it, exactly like watch/hero.
+ *
+ * No flicker rules, learned from the home hero: sample FIRST,
+ * then paint backdrop + tint together once — applyVideoAccent's
+ * synchronous hash-fallback tint recoloured the page twice.
+ * The poster URL is also resolved first (first candidate that
+ * actually loads: sardefault 404s on older Shorts, oardefault
+ * on newer), so the backdrop never fades to a broken image.
+ * Until both land, the previous Short's ambient stays up.
+ * Neighbours (prev + next) resolve + sample ahead in
+ * setActive/prefetch, so a snap usually paints from cache in
+ * the same frame the slide changes. A slow sample for Short N
+ * never paints over Short N+1, and dispose() on teardown keeps
+ * a late palette from recolouring the page the user left to. */
+
+/** First poster candidate that really loads (>160px wide, so a
+ *  ytimg missing-variant placeholder does not count), or "". */
+export async function resolveAmbientPoster(item, warm = warmPoster, priority = "high", timeoutMs = 2500) {
+  for (const url of posterCandidates(item).slice(0, 5)) {
+    // A hung candidate must not stall the ambient (or block the
+    // retry when the real thumbnail lands): move down the chain.
+    let timer = null;
+    const loaded = await Promise.race([
+      warm(url, priority),
+      new Promise((resolve) => { timer = setTimeout(() => resolve(false), timeoutMs); }),
+    ]);
+    clearTimeout(timer);
+    if (loaded) return url;
+  }
+  return "";
+}
+
+/** Cache/dedupe key: a seeded open first shows with only the
+ *  derived ytimg poster, then the feed/detail merge brings the
+ *  real thumbnail — same id, different poster, must re-resolve
+ *  instead of deduping against the pending fallback entry. */
+function ambientKey(item) {
+  return `${item?.id || ""}|${posterUrl(item)}`;
+}
+
+/** Paint one Short's ambient: blurred-poster backdrop (when a
+ *  poster resolved) + sampled tint/accent, together. With no
+ *  loadable poster the tint alone paints (AniFam's per-title
+ *  fallback colour, from samplePosterMeta). */
+export function paintShortAmbient(item, poster, palette) {
+  if (poster) setBackdrop(poster);
+  if (palette?.accent) setTint(palette.accent, palette);
+}
+
+function ambientEntry(cache, item, { resolvePoster, sample }, priority) {
+  const id = item?.id;
+  if (!id) return Promise.resolve(null);
+  const key = ambientKey(item);
+  if (!cache.has(key)) {
+    const entry = (async () => {
+      const poster = await resolvePoster(item, priority);
+      const palette = await sample(poster, item);
+      return { poster, palette };
+    })();
+    cache.set(key, entry);
+    if (cache.size > 40) cache.delete(cache.keys().next().value);
+    entry.then(
+      (result) => {
+        // No loadable poster (offline, all variants missing):
+        // keep the fallback tint that painted, but do not cache
+        // it — the next visit retries for the real colour.
+        if (!result?.poster && cache.get(key) === entry) cache.delete(key);
+      },
+      () => { if (cache.get(key) === entry) cache.delete(key); }
+    );
+  }
+  return cache.get(key);
+}
+
+const ambientDefaults = {
+  resolvePoster: (item, priority) => resolveAmbientPoster(item, warmPoster, priority),
+  sample: (poster, item) => samplePosterMeta(poster, { title: item?.title || "" }),
+  paint: paintShortAmbient,
+};
+
+/** Warm one Short's ambient (poster + palette) without painting:
+ *  idle/seed prefetch, so the first open crossfades from cache. */
+export function preloadShortAmbient(item, deps = {}) {
+  const { cache = session.ambient, ...rest } = deps;
+  return ambientEntry(cache, item, { ...ambientDefaults, ...rest }, "low").catch(() => null);
+}
+
+/** Per-mount ambient driver. show() paints the active Short,
+ *  preload() warms a neighbour, dispose() drops pending paints. */
+export function createShortsAmbient(deps = {}) {
+  const { cache = session.ambient, ...rest } = deps;
+  const opts = { ...ambientDefaults, ...rest };
+  let seq = 0;
+  let disposed = false;
+  let currentId = "";
+  let currentKey = "";
+  let paintedId = "";
+  return {
+    get currentId() { return currentId; },
+    get paintedId() { return paintedId; },
+    preload(item) {
+      if (!disposed && item?.id) {
+        ambientEntry(cache, item, opts, "low").catch(() => {});
+      }
+    },
+    show(item) {
+      if (disposed || !item?.id || ambientKey(item) === currentKey) return;
+      currentId = item.id;
+      currentKey = ambientKey(item);
+      const mine = ++seq;
+      ambientEntry(cache, item, opts, "high")
+        .then((result) => {
+          if (disposed || mine !== seq || !result) return;
+          opts.paint(item, result.poster, result.palette);
+          paintedId = item.id;
+          // Tint-only fallback: allow a later setActive on this
+          // same Short (feed merge, reopen) to retry the poster.
+          if (!result.poster && currentKey === ambientKey(item)) {
+            currentId = "";
+            currentKey = "";
+          }
+        })
+        .catch(() => {});
+    },
+    dispose() {
+      disposed = true;
+      seq++;
+    },
+  };
 }
 
 /* ------------------------- band detection ------------------------- */
@@ -948,6 +1237,8 @@ export function prefetchShortsIdle(api) {
       for (const [i, item] of items.slice(0, 4).entries()) {
         warmPoster(posterUrl(item), i === 0 ? "high" : "low");
       }
+      preloadShortAmbient(items[0]);
+      if (items[1]) preloadShortAmbient(items[1]);
       analyzeShortCrop(items[0]).then((crop) => {
         if (crop) { items[0].cropScale = crop.scale; items[0].cropOriginY = crop.originY; }
       });
@@ -981,6 +1272,7 @@ function prefetchSeed(seedId) {
   }
   const item = seedItemFor(seedId);
   warmPoster(posterUrl(item), "high");
+  preloadShortAmbient(item);
   analyzeShortCrop(item);
   resolveStream(backend, item, { prefetch: true })
     .then((entry) => warmStreamBytes(entry, seedId))
@@ -1038,6 +1330,7 @@ export function shortsCacheStats() {
     feedActiveId: session.feed?.activeId || null,
     streams: session.streams.size,
     crops: session.crops.size,
+    ambient: session.ambient.size,
     prefetch: session.prefetch.status,
     launchRotated: launchRotation.consumed,
     launchFirstId: launchRotation.lastResult?.firstId || null,
@@ -1055,6 +1348,9 @@ export async function mountShortsPlayer(root, deps = {}) {
   let continuation = null;
   let homeToken = null;
   let homeTried = false;
+  let homeFreshTried = false;
+  let triedSeeds = new Set();
+  let reseedCount = 0;
   let activeIndex = 0;
   let destroyed = false;
   let tornDown = false;
@@ -1090,7 +1386,7 @@ export async function mountShortsPlayer(root, deps = {}) {
       const seed = seedItemFor(seedId, deps);
       const at = items.findIndex((x) => x.id === seedId);
       if (at >= 0 && seed.thumbnails.length) {
-        items[at] = { ...items[at], thumbnails: seed.thumbnails };
+        items[at] = withSeedPoster(items[at], seed.thumbnails);
       }
     }
   } else if (seedId) {
@@ -1110,6 +1406,15 @@ export async function mountShortsPlayer(root, deps = {}) {
   const commentsEl = root.querySelector(".yt-shorts-comments");
   const commentsBody = root.querySelector(".yt-shorts-comments-body");
   const endEl = root.querySelector(".yt-shorts-end");
+  // Ambient colour follows the active Short (AniFam backdrop);
+  // dataset mirrors the painted Short for harness/diagnostics.
+  const ambient = createShortsAmbient({
+    paint: (item, poster, palette) => {
+      paintShortAmbient(item, poster, palette);
+      playerEl.dataset.ambientId = item.id;
+      playerEl.dataset.ambientPoster = poster || "";
+    },
+  });
   playerEl.dataset.activeIndex = String(activeIndex);
   playerEl.dataset.activeId = items[activeIndex]?.id || "";
   if (feedPending) playerEl.classList.add("yt-shorts-feed-pending");
@@ -1128,7 +1433,10 @@ export async function mountShortsPlayer(root, deps = {}) {
     slides().forEach((slide) => {
       const video = slide.querySelector(".yt-short-video");
       const audio = slide.querySelector(".yt-short-audio");
-      if (video) video.muted = muted;
+      // A slide still behind its poster keeps its own audio muted
+      // until the first frame presents (audio gate in playSlide);
+      // the mute button state itself is `muted`, restored on open.
+      if (video) video.muted = muted || slide.dataset.frameGate !== "open";
       if (audio) audio.muted = muted;
     });
   }
@@ -1137,7 +1445,9 @@ export async function mountShortsPlayer(root, deps = {}) {
     const prev = root.querySelector('[data-shorts-nav="prev"]');
     const next = root.querySelector('[data-shorts-nav="next"]');
     if (prev) prev.disabled = activeIndex <= 0;
-    if (next) next.disabled = activeIndex >= items.length - 1 && !continuation && !homeToken;
+    // Next is never disabled at the tail: clicking it loads more
+    // (unlimited feed) and advances when the page lands.
+    if (next) next.disabled = !items.some((x) => x.id);
   }
 
   function paintSlideMeta(i) {
@@ -1152,7 +1462,21 @@ export async function mountShortsPlayer(root, deps = {}) {
     const handle = slide.querySelector("[data-short-handle]");
     if (handle) handle.textContent = item.channelHandle || item.channelName || "";
     const avatar = slide.querySelector("[data-short-avatar]");
-    if (avatar) avatar.innerHTML = avatarHtml(item);
+    if (avatar) {
+      const key = avatarKey(item);
+      if (avatar.dataset.avatarKey === key && avatar.firstChild) {
+        // Unchanged: keep the painted node (no reload/flicker);
+        // only the active slide's avatar earns eager priority.
+        const img = avatar.querySelector("img.yt-short-ava");
+        if (img && i === activeIndex) {
+          img.loading = "eager";
+          try { img.fetchPriority = "high"; } catch { /* ignore */ }
+        }
+      } else {
+        avatar.dataset.avatarKey = key;
+        avatar.innerHTML = avatarHtml(item, "yt-short-ava", { eager: i === activeIndex });
+      }
+    }
     const link = slide.querySelector("[data-short-channel]");
     if (link && item.channelId) link.href = `#/channel/${item.channelId}`;
     const chip = slide.querySelector(".yt-short-chip");
@@ -1211,6 +1535,9 @@ export async function mountShortsPlayer(root, deps = {}) {
     slide.classList.toggle("no-poster", !slide.querySelector(".yt-short-poster"));
     const crop = session.crops.get(item.id);
     if (crop?.conclusive) applyCrop(slide, item, crop);
+    // Detail/feed thumbs may land after the first frame: the
+    // seed poster upgrade is allowed from then on.
+    upgradeSeedPoster(slide, item);
   }
 
   // Stamp the cache only when new feed data merged in; a plain
@@ -1246,8 +1573,12 @@ export async function mountShortsPlayer(root, deps = {}) {
       const seedThumbs = items[at].thumbnails;
       items[at] = mergeShortDetail(items[at], entry.detail, entry.watch);
       // Keep the clicked-card poster first when we have one.
-      if (seedThumbs?.length && items[at].id === seedId) items[at].thumbnails = seedThumbs;
+      if (seedThumbs?.length && items[at].id === seedId) items[at] = withSeedPoster(items[at], seedThumbs);
       paintSlideMeta(at);
+      // Detail may have brought the real thumbnail (seeded open
+      // with no remembered poster painted tint-only fallback):
+      // retry ambient now. No-op when already painted.
+      if (at === activeIndex) ambient.show(items[at]);
       const targetSlide = slideAt(at);
       let targetVideo = targetSlide.querySelector(".yt-short-video");
       const targetAudio = targetSlide.querySelector(".yt-short-audio");
@@ -1266,6 +1597,7 @@ export async function mountShortsPlayer(root, deps = {}) {
         session.warmed.delete(item.id);
         targetVideo = warmed;
         targetSlide.classList.add("has-frame");
+        targetSlide.dataset.frameGate = "open";
         targetSlide.classList.remove("loading");
       }
       targetVideo.dataset.directSrc = entry.directSrc;
@@ -1276,7 +1608,7 @@ export async function mountShortsPlayer(root, deps = {}) {
       else targetVideo.removeAttribute("crossorigin");
       targetVideo.preload = "auto";
       if (targetVideo.getAttribute("src") !== entry.videoUrl) targetVideo.src = entry.videoUrl;
-      targetVideo.muted = muted;
+      targetVideo.muted = muted || targetSlide.dataset.frameGate !== "open";
       if (entry.audioUrl && entry.kind === "dash_pair") {
         targetAudio.dataset.directSrc = entry.directAudioSrc;
         if (targetAudio.getAttribute("src") !== entry.audioUrl) targetAudio.src = entry.audioUrl;
@@ -1306,6 +1638,57 @@ export async function mountShortsPlayer(root, deps = {}) {
     }
   }
 
+  /** First-frame audio gate: the separate <audio> used to play
+   *  before the video (playSlide started it first), then the
+   *  drift correction seeked it back to the video's ~0 position
+   *  when the picture arrived — audio first, then a restart.
+   *  Now the audio stays paused at the start timestamp and the
+   *  video's own audio stays muted until a frame is presented;
+   *  opening aligns the held audio to the video timestamp once
+   *  (silent until now, so no restart is heard) and starts both
+   *  together. */
+  function openShortAudio(slide) {
+    if (!slide || destroyed) return;
+    slide.dataset.frameGate = "open";
+    const video = slide.querySelector(".yt-short-video");
+    const audio = slide.querySelector(".yt-short-audio");
+    if (!video) return;
+    video.muted = muted;
+    if (!slide.classList.contains("active") || video.paused || video.ended) return;
+    if (audio?.getAttribute("src")) {
+      audio.muted = muted;
+      if (Math.abs((audio.currentTime || 0) - (video.currentTime || 0)) > 0.05) {
+        try { audio.currentTime = video.currentTime || 0; } catch { /* ignore */ }
+      }
+      audio.play().catch(() => {});
+    }
+  }
+
+  /** Seed poster upgrade, after the first presented frame only:
+   *  the clicked-card thumb painted first (already decoded), the
+   *  real feed/detail poster swaps in underneath the playing
+   *  video once it has loaded, so there is no visible swap and
+   *  a return to the slide shows the sharp poster, not the
+   *  small card variant. No-op before has-frame. */
+  function upgradeSeedPoster(slide, item) {
+    if (!slide || !item?.posterUpgradeThumbnails?.length) return;
+    if (!slide.classList.contains("has-frame")) return;
+    const upgraded = { ...item, thumbnails: item.posterUpgradeThumbnails };
+    const url = posterUrl(upgraded);
+    const poster = slide.querySelector(".yt-short-poster");
+    if (!url || !poster || poster.getAttribute("src") === url) return;
+    warmPoster(url, "low").then((ok) => {
+      if (!ok || destroyed || slide.dataset.shortId !== item.id) return;
+      if (!slide.classList.contains("has-frame")) return;
+      poster.dataset.posterChain = posterCandidates(upgraded).slice(1).join("|");
+      poster.src = url;
+      const vid = slide.querySelector(".yt-short-video");
+      if (vid) vid.poster = url;
+      item.thumbnails = item.posterUpgradeThumbnails;
+      item.posterUpgradeThumbnails = [];
+    });
+  }
+
   /** Crossfade poster -> video on the first presented frame, same
    *  box, same crop transform. rVFC where available, else the
    *  `playing` handler below. */
@@ -1315,7 +1698,9 @@ export async function mountShortsPlayer(root, deps = {}) {
       if (destroyed || slide.dataset.shortId !== id) return;
       slide.classList.add("has-frame");
       slide.classList.remove("loading");
+      openShortAudio(slide);
       const item = items.find((x) => x.id === id);
+      upgradeSeedPoster(slide, item);
       const crop = analyzeVideoCrop(item, video);
       if (crop) applyCrop(slide, item, crop);
     });
@@ -1333,13 +1718,23 @@ export async function mountShortsPlayer(root, deps = {}) {
     if (!video || !video.getAttribute("src")) return;
     claimAudio("shorts");
     if (video.readyState < 3) slide.classList.add("loading");
-    video.muted = muted;
+    const gateOpen = slide.dataset.frameGate === "open";
+    video.muted = muted || !gateOpen;
     if (audio?.getAttribute("src")) {
       audio.muted = muted;
-      if (Math.abs((audio.currentTime || 0) - (video.currentTime || 0)) > 0.35) {
-        audio.currentTime = video.currentTime || 0;
+      if (gateOpen) {
+        if (Math.abs((audio.currentTime || 0) - (video.currentTime || 0)) > 0.35) {
+          audio.currentTime = video.currentTime || 0;
+        }
+        audio.play().catch(() => {});
+      } else {
+        // Held silent at the video's timestamp until the first
+        // presented frame opens the gate (openShortAudio).
+        audio.pause();
+        if (Math.abs((audio.currentTime || 0) - (video.currentTime || 0)) > 0.05) {
+          try { audio.currentTime = video.currentTime || 0; } catch { /* ignore */ }
+        }
       }
-      audio.play().catch(() => {});
     }
     try {
       await video.play();
@@ -1351,7 +1746,7 @@ export async function mountShortsPlayer(root, deps = {}) {
         paintMute();
         try {
           await video.play();
-          audio?.play().catch(() => {});
+          if (slide.dataset.frameGate === "open") audio?.play().catch(() => {});
         } catch {
           slide.classList.remove("loading");
         }
@@ -1362,7 +1757,10 @@ export async function mountShortsPlayer(root, deps = {}) {
   }
 
   function analyzeAround(i) {
-    for (const k of [i, i + 1]) {
+    // Prev through i+2: scrolling back must land on an already
+    // crop-analysed slide, and i+2 is preloaded, so its crop
+    // should be known before it can become active.
+    for (const k of analyzeIndices(i, items.length)) {
       const item = items[k];
       if (!item?.id) continue;
       const known = session.crops.get(item.id);
@@ -1381,7 +1779,10 @@ export async function mountShortsPlayer(root, deps = {}) {
   }
 
   function preloadAround(i) {
-    for (const k of [i + 1, i + 2]) {
+    // Prev as well as next two: a scroll back (or a jump/feed
+    // merge that left prev unattached) must land on a warm
+    // poster with its stream already attached, not a cold slide.
+    for (const k of preloadIndices(i, items.length)) {
       if (!items[k]?.id) continue;
       const nextPoster = slideAt(k)?.querySelector(".yt-short-poster");
       if (nextPoster) { nextPoster.loading = "eager"; nextPoster.fetchPriority = "high"; }
@@ -1406,51 +1807,51 @@ export async function mountShortsPlayer(root, deps = {}) {
     return out;
   }
 
-  async function loadMore() {
+  async function loadMore({ advance = false } = {}) {
     if (loadingMore || destroyed || feedPending) return;
-    if (!continuation && !homeToken && homeTried) {
-      if (endEl) {
-        endEl.hidden = false;
-        endEl.textContent = "You are all caught up";
-      }
-      paintNav();
-      return;
-    }
     loadingMore = true;
+    if (endEl) endEl.hidden = true;
     try {
-      let incoming = [];
-      if (continuation && typeof api.shortsFeed === "function") {
-        const page = await api.shortsFeed(null, continuation);
-        incoming = page?.items || [];
-        continuation = page?.continuation || null;
-        if (!incoming.length) continuation = null;
-      } else {
-        incoming = await homeShorts();
-      }
-      const added = dedupeAppend(items, incoming);
-      if (added.length) {
+      const result = await fetchMoreShorts(api, items, {
+        continuation, homeToken, homeTried, homeFreshTried, triedSeeds, reseedCount,
+      });
+      ({ continuation, homeToken, homeTried, homeFreshTried, triedSeeds, reseedCount } = result.state);
+      if (result.added.length) {
         const firstNew = items.length;
-        items = [...items, ...added];
-        appendSlides(added, firstNew);
+        items = [...items, ...result.added];
+        appendSlides(result.added, firstNew);
         syncFeedCache();
-      } else if (!continuation) {
-        // Sequence exhausted: one home-feed sweep, then the end.
-        if (!homeTried || homeToken) {
-          const more = dedupeAppend(items, await homeShorts());
-          if (more.length) {
-            const firstNew = items.length;
-            items = [...items, ...more];
-            appendSlides(more, firstNew);
-            syncFeedCache();
-          }
-        }
+        preloadAround(activeIndex);
+        if (advance && activeIndex < items.length - 1) goTo(activeIndex + 1);
+      } else if (!destroyed && endEl) {
+        // Every source came back duplicate/empty this round. Not
+        // the end of Shorts: a retry button (fresh seeds), never
+        // "You are all caught up".
+        endEl.hidden = false;
+        endEl.innerHTML = `<button type="button" class="yt-shorts-more">Load more Shorts</button>`;
+        endEl.querySelector(".yt-shorts-more")?.addEventListener("click", () => {
+          triedSeeds = new Set();
+          homeFreshTried = false;
+          loadMore({ advance: true });
+        }, { once: true });
       }
     } catch {
-      // Keep the token: scrolling again retries. Say so once here.
+      // Keep tokens/seeds: scrolling or the button retries.
       toast("More Shorts could not load — scroll to retry");
+      if (!destroyed && endEl) {
+        endEl.hidden = false;
+        endEl.innerHTML = `<button type="button" class="yt-shorts-more">Load more Shorts</button>`;
+        endEl.querySelector(".yt-shorts-more")?.addEventListener("click", () => loadMore({ advance: true }), { once: true });
+      }
     } finally {
       loadingMore = false;
       paintNav();
+      // Prefetch earlier + chain while still near the tail, so the
+      // next snap never waits on the network.
+      if (!destroyed && !feedPending && activeIndex >= items.length - SHORTS_PREFETCH_AHEAD
+          && items.length > 1 && !endEl?.querySelector(".yt-shorts-more")) {
+        loadMore();
+      }
     }
   }
 
@@ -1483,11 +1884,19 @@ export async function mountShortsPlayer(root, deps = {}) {
     attach(next);
     playSlide(next);
     preloadAround(next);
-    if (!feedPending && next >= items.length - 3) loadMore();
+    // Ambient: paint this Short, pre-sample prev + next so the
+    // snap either way crossfades from cache, no flicker.
+    ambient.show(items[next]);
+    ambient.preload(items[next - 1]);
+    ambient.preload(items[next + 1]);
+    if (!feedPending && next >= items.length - SHORTS_PREFETCH_AHEAD) loadMore();
     if (commentsOpen && changed) openComments();
   }
 
-  const goTo = (i) => setActive(i, { scroll: true });
+  const goTo = (i) => {
+    if (i > items.length - 1) { loadMore({ advance: true }); return; }
+    setActive(i, { scroll: true });
+  };
 
   /* ------------------------- feed resolution ----------------------- */
   /* Runs beside attach(), never before first paint. Merges into
@@ -1579,7 +1988,7 @@ export async function mountShortsPlayer(root, deps = {}) {
     if (seedAt >= 0 && feedSeed) {
       const thumbs = items[seedAt].thumbnails;
       items[seedAt] = mergeShortDetail(items[seedAt], feedSeed, null);
-      if (thumbs?.length) items[seedAt].thumbnails = thumbs;
+      if (thumbs?.length) items[seedAt] = withSeedPoster(items[seedAt], thumbs);
       paintSlideMeta(seedAt);
     }
     const added = dedupeAppend(items, feedItems);
@@ -1591,7 +2000,12 @@ export async function mountShortsPlayer(root, deps = {}) {
     syncFeedCache();
     paintNav();
     preloadAround(activeIndex);
-    if (activeIndex >= items.length - 3) loadMore();
+    // Same retry as attach(): the feed merge may have given the
+    // active (seed) Short its real thumbnail after a tint-only
+    // first paint. Deduped when ambient already painted.
+    ambient.show(items[activeIndex]);
+    ambient.preload(items[activeIndex + 1]);
+    if (activeIndex >= items.length - SHORTS_PREFETCH_AHEAD) loadMore();
   }
 
   /* ---------------------------- comments --------------------------- */
@@ -1795,11 +2209,29 @@ export async function mountShortsPlayer(root, deps = {}) {
     if (e.type === "playing") {
       slide.classList.add("has-frame");
       slide.classList.remove("loading");
+      // Audio gate: rVFC opens it on the presented frame; this is
+      // the bounded fallback (no rVFC, or it never fires), and the
+      // stall-resume path (audio held on `waiting`).
+      if (slide.dataset.frameGate !== "open") {
+        if (typeof video.requestVideoFrameCallback === "function") {
+          setTimeout(() => { if (!video.paused) openShortAudio(slide); }, 350);
+        } else {
+          openShortAudio(slide);
+        }
+      } else if (slide.classList.contains("active")) {
+        openShortAudio(slide);
+      }
       const item = items[slides().indexOf(slide)];
+      upgradeSeedPoster(slide, item);
       const crop = analyzeVideoCrop(item, video);
       if (crop) applyCrop(slide, item, crop);
     } else if (e.type === "waiting" || e.type === "stalled") {
-      if (slide.classList.contains("active") && !video.paused) slide.classList.add("loading");
+      if (slide.classList.contains("active") && !video.paused) {
+        slide.classList.add("loading");
+        // Hold the audio for the stall instead of letting it run
+        // ahead and then seeking it back over heard seconds.
+        slide.querySelector(".yt-short-audio")?.pause();
+      }
     } else if (e.type === "pause") {
       slide.classList.remove("loading");
     }
@@ -1823,7 +2255,16 @@ export async function mountShortsPlayer(root, deps = {}) {
         progress?.setAttribute("aria-valuenow", String(Math.round(pct)));
       }
       const audio = slide?.querySelector(".yt-short-audio");
-      if (audio?.getAttribute("src") && !video.paused && Math.abs(audio.currentTime - video.currentTime) > 0.4) {
+      // Corrective seeks are rate-limited and never chase a
+      // still-loading audio element: seeking it on every
+      // timeupdate restarts its range request each time, so the
+      // audio stutters/restarts instead of buffering (watch
+      // player's seekAudioToVideo rule).
+      if (audio?.getAttribute("src") && slide.dataset.frameGate === "open" &&
+          !video.paused && (audio.readyState || 0) >= 2 &&
+          Math.abs(audio.currentTime - video.currentTime) > 0.4 &&
+          Date.now() - Number(slide.dataset.lastAudioSeekAt || 0) >= 2000) {
+        slide.dataset.lastAudioSeekAt = String(Date.now());
         audio.currentTime = video.currentTime;
         if (audio.paused) audio.play().catch(() => {});
       }
@@ -1873,7 +2314,12 @@ export async function mountShortsPlayer(root, deps = {}) {
       const direct = el.dataset.directSrc;
       if (direct && el.getAttribute("src") !== direct) {
         // Proxy URL failed: direct URL, and direct must not carry
-        // crossOrigin (googlevideo has no CORS).
+        // crossOrigin (googlevideo has no CORS). Re-close the
+        // audio gate: the new source has presented no frame yet.
+        if (slide) {
+          slide.dataset.frameGate = "closed";
+          slide.querySelector(".yt-short-audio")?.pause();
+        }
         el.removeAttribute("crossorigin");
         el.src = direct;
         if (slide?.classList.contains("active")) playSlide(slides().indexOf(slide));
@@ -1970,6 +2416,7 @@ export async function mountShortsPlayer(root, deps = {}) {
     if (tornDown) return;
     tornDown = true;
     destroyed = true;
+    ambient.dispose(); // a late palette must not recolour the next page
     window.removeEventListener("keydown", onKey);
     window.removeEventListener(AUDIO_OWNER_EVENT, onAudioOwner);
     observer?.disconnect();

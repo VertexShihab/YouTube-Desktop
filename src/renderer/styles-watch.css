@@ -257,6 +257,34 @@
 [data-theme="dark"] .wp-pill.on { background: var(--solid); border-color: transparent; }
 [data-theme="light"] .wp-pill { background: var(--ov-2); border-color: var(--line); }
 [data-theme="light"] .wp-pill.on { background: var(--solid); color: var(--solid-ink); border-color: transparent; }
+/* Like/dislike: filled thumb when on, spring pop + glass dot burst
+   on activation (YouTube feel, AniFam glass colours). */
+#yt-like, #yt-dislike { position: relative; overflow: visible; }
+#yt-like.on .wp-pill-ico svg, #yt-dislike.on .wp-pill-ico svg { fill: currentColor; }
+#yt-like .wp-pill-ico, #yt-dislike .wp-pill-ico { transition: transform 160ms var(--ease); }
+#yt-like.yt-pop .wp-pill-ico, #yt-dislike.yt-pop .wp-pill-ico {
+  animation: yt-thumb-pop 480ms cubic-bezier(0.2, 1.6, 0.36, 1);
+}
+@keyframes yt-thumb-pop {
+  0% { transform: scale(1) rotate(0deg); }
+  35% { transform: scale(1.45) rotate(-12deg); }
+  65% { transform: scale(0.92) rotate(4deg); }
+  100% { transform: scale(1) rotate(0deg); }
+}
+.yt-burst { position: absolute; left: 22px; top: 50%; width: 0; height: 0; pointer-events: none; }
+.yt-burst i {
+  position: absolute; width: 5px; height: 5px; border-radius: 50%;
+  background: var(--accent); opacity: 0;
+  animation: yt-burst-dot 560ms var(--ease) forwards;
+}
+@keyframes yt-burst-dot {
+  0% { opacity: 0.95; transform: rotate(var(--a)) translateY(0) scale(1); }
+  100% { opacity: 0; transform: rotate(var(--a)) translateY(-26px) scale(0.35); }
+}
+@media (prefers-reduced-motion: reduce) {
+  #yt-like.yt-pop .wp-pill-ico, #yt-dislike.yt-pop .wp-pill-ico,
+  .yt-burst i { animation: none; }
+}
 .wp-pill:focus-visible, .wp-chip:focus-visible, .wp-range:focus-visible, .wp-rec:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
@@ -888,3 +916,23 @@ body.reduce-motion .yt-watch-load { transition: none; }
 .yt-comments-root { min-height: 187px; }
 .yt-comments-reserve .sk-line { margin: 10px 0; }
 .yt-comments-reserve .sk-line.short { max-width: 220px; }
+
+/* AniFam picture click (2026-12-26): click-hide takes ALL chrome —
+   top row, back chip, title, seekbar and every button. This is
+   separate from the idle timer, which keeps AniFam's back chip as
+   the way out, and from right-click clean mode, which mouse move
+   does not wake. Mouse move or another click wakes this. */
+#player-root.chrome-hidden .player-top,
+#player-root.chrome-hidden .player-sub,
+#player-root.chrome-hidden .player-bottom,
+#player-root.chrome-hidden #p-skip {
+  opacity: 0;
+  pointer-events: none;
+}
+#player-root.chrome-hidden .player-sub .p-back { pointer-events: none; }
+#player-root.chrome-hidden { cursor: none; }
+
+/* Like count beside the "Like" label ("Like 342K"): tabular so the
+   +/- tick on toggle does not shift the pill width. */
+.yt-like-count { font-variant-numeric: tabular-nums; }
+.yt-like-count[hidden] { display: none; }

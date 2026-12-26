@@ -65,31 +65,52 @@ jobs:
         with:
           name: YouTube ${{ github.ref_name }}
           body: |
-            ## What's new in 1.3.4
-            - Normal video playback no longer flickers: the poster
-              stays until the first presented frame, the page fills
-              in place instead of re-rendering, and there is no
-              black flash or layout slide before the video starts.
-            - First load and first install no longer flicker: the
-              splash, cached home and fresh home share one layout,
-              and refresh merges in place without thumbnail flashes
-              or items swapping order.
-            - Shorts now opens on a different reel each app launch,
-              like youtube.com, instead of the same first reel every
-              time. Reopening Shorts within the same session is
-              still instant from cache.
-            - Home feed audited end to end: no hero overlap, the
-              feed never ends, scrolling stays smooth, and refresh
-              no longer recreates thumbnails.
+            ## What's new in 1.3.5
+            - Player click now matches AniFam: clicking the video
+              hides or shows all controls and never pauses. Pause
+              and resume are Space or the play button only.
+            - Light theme shell fixed: sidebar, title bar and
+              content share one tint, and the Shorts empty space
+              now fills with ambient colour from the thumbnail in
+              both themes. Featured thumbnails use the widest
+              high-resolution source available.
+            - Channel logos show on home and Continue watching,
+              search preload uses exact row skeletons, and search
+              results load real thumbnails and avatars.
+            - Replay after a video ends works with a transparent
+              Replay button, Space replays, Enter goes next, and
+              Continue watching updates with what you just watched.
+            - Audio no longer starts before the video or restarts
+              when the picture arrives, in normal videos and
+              Shorts. Autoplay next, queue and mini were live
+              tested, with silent-next and dead-Space bugs fixed.
+            - Subtitle delay moved to VLC-style G and H keys with
+              a toast. SponsorBlock skip categories live in an
+              expandable Skip box. Auto-generated captions are
+              fetched, so subtitle on and off works on videos
+              that only have auto captions, and subtitle size
+              now follows the player size, centred above the
+              seekbar.
+            - Like count shows with a like animation, and liked
+              or subscribed state opens correctly.
+            - Quality menu shows the actual playing stream with a
+              truth line (resolution, bitrate, codec, dropped
+              frames), 1440p and above are listed when offered,
+              and glitch fallback no longer leaves timeline gaps.
+            - Shorts scroll is unlimited like home, previous and
+              next Shorts preload, and the native right-click
+              menu no longer appears anywhere in the app.
 
             ## Honest notes
             - Sign-in uses YouTube's unofficial web API. It may
               break when YouTube changes it, and Google may ask
               you to sign in again.
-            - Flicker fixes were measured in a local harness with
-              slow simulated streams; they still need testing on a
-              real PC, account and network, especially first
-              install and normal video playback.
+            - The main stream path still serves H.264, so 720p
+              sharpness may not match youtube.com VP9 yet. The
+              quality truth line shows what is actually playing.
+            - Fixes were measured in a local harness with mock
+              streams and data; they still need testing on a real
+              PC, account and network.
             - The installers are unsigned, so Windows SmartScreen
               may warn on first run. Choose "More info" then
               "Run anyway" if you trust this build.

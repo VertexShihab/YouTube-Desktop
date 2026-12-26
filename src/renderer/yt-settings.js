@@ -381,6 +381,7 @@ const SHORTCUTS = [
   ["Ctrl+W", "Close the top layer (menu, settings, dialog)"],
   ["Esc", "Close the top layer, then search"],
   ["F11", "Whole-window fullscreen"],
+  ["G / H", "Subtitle delay -100 ms / +100 ms (Shift for 500 ms)"],
 ];
 
 function renderShortcutsPage() {

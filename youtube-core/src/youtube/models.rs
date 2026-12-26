@@ -57,6 +57,13 @@ pub struct VideoDetails {
     pub subscriber_count: String,
     pub view_count: u64,
     pub like_count: Option<u64>,
+    /// Signed-in toggle state from the /next response (false signed out).
+    #[serde(default)]
+    pub is_liked: bool,
+    #[serde(default)]
+    pub is_disliked: bool,
+    #[serde(default)]
+    pub is_subscribed: bool,
     pub published_time: String,
     pub thumbnails: Vec<Thumbnail>,
     pub duration_secs: u64,
@@ -72,6 +79,12 @@ pub struct Subtitle {
     pub language_code: String,
     pub name: String,
     pub is_default: bool,
+    /// "" for a manual track, "asr" for auto-generated captions,
+    /// "asr-translated" for an auto-translated ASR track.
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub is_auto_generated: bool,
 }
 
 /// Inclusive byte range `[start, end]` inside a stream file, as the

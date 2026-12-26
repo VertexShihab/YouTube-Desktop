@@ -393,11 +393,22 @@ body.reduce-motion .yt-card:hover { transform: none; }
 .yt-dl-progress { display: block; min-height: 0; margin-top: 6px; }
 .yt-dl-progress:empty { display: none; }
 
-/* Description panel: clamped until opened, links + timestamp seeks. */
+/* Description panel: clamped to 3 lines until opened (…more /
+   Show less, youtube.com shape), links + timestamp seeks.
+   Script fallbacks after the app face: Bengali/Devanagari conjuncts
+   need a shaping font (Nirmala UI on Windows, Noto on Linux) or
+   they render as tofu/broken clusters; line-height 1.65 leaves
+   room for above/below marks; word-break stays normal so clusters
+   are never split mid-conjunct. */
 .yt-description { margin-top: 16px; }
+.yt-description.clamped { cursor: pointer; }
 .yt-description-text {
-  white-space: pre-wrap; word-break: break-word;
-  font-size: 13.5px; line-height: 1.55; color: var(--text-2);
+  white-space: pre-wrap; overflow-wrap: break-word; word-break: normal;
+  font-family: var(--app-font, "DM Sans"), "Segoe UI", "Nirmala UI",
+    "Noto Sans Bengali", "Hind Siliguri", "Noto Sans Devanagari",
+    "Leelawadee UI", "Noto Sans Thai", "Microsoft YaHei", "Malgun Gothic",
+    "Yu Gothic UI", system-ui, sans-serif;
+  font-size: 14px; line-height: 1.65; color: var(--text-2);
   display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden;
 }
 .yt-description.open .yt-description-text { display: block; -webkit-line-clamp: unset; }
@@ -826,6 +837,25 @@ body.is-scrolling #topbar {
 }
 body.is-scrolling .yt-card,
 body.is-scrolling .yt-card-thumb img { transition: none; }
+
+/* Integrated shell, light (AniFam Round 90/96 values, user report
+   2026-12-26: sidebar + title bar read as a separate L-shaped band
+   from the content). AniFam's sidebar/topbar are already transparent
+   over the shared backdrop (styles-glass.css Round 90), but the
+   Round 96 pastel tint wash sits on #view only, so the content is
+   tinted and the sidebar/title bar are not — a sharp edge at both
+   boundaries, worst with a strong red/pink thumbnail backdrop.
+   Move the same 12% radial wash onto the whole-window backdrop
+   scrim so sidebar, title bar and content share one wash and no
+   boundary exists. Dark has no #view wash and is untouched. */
+html[data-theme="light"][data-tinted="1"] #view { background: none; }
+html[data-theme="light"][data-tinted="1"] #bg-scrim::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: radial-gradient(120% 90% at 50% 22%, color-mix(in srgb, rgb(var(--tint-rgb)) 12%, transparent), transparent 72%);
+}
 .yt-card-text { padding-right: 30px; }
 .yt-short-title, .yt-short-card .yt-card-meta { padding-right: 30px; }
 
@@ -974,7 +1004,44 @@ body.reduce-motion .yt-profile-stat:hover { transform: none; }
   background: linear-gradient(100deg, rgb(255 255 255 / 0.06) 30%, rgb(255 255 255 / 0.14) 50%, rgb(255 255 255 / 0.06) 70%);
   background-size: 200% 100%;
 }
-[data-theme="dark"] .yt-feed-skeleton .sk-line { background: rgb(255 255 255 / 0.13); }
+/* Skeleton text lines: --card on --bg was near-invisible in
+   both themes (light #fcfbfd on #f6f4f8; dark line at 0.13
+   white, halved again by the breathe opacity). Lines get a
+   real ink wash with the thumb shimmer instead — clearly
+   readable as placeholder text, still quieter than the thumb. */
+.yt-home .sk-line,
+.yt-feed-skeleton .sk-line,
+.yt-boot-splash .sk-line {
+  background: linear-gradient(100deg, rgb(24 18 34 / 0.17) 30%, rgb(24 18 34 / 0.10) 50%, rgb(24 18 34 / 0.17) 70%);
+  background-size: 200% 100%;
+  animation: yt-sk-shimmer-bg 1.4s ease-in-out infinite;
+}
+[data-theme="dark"] .yt-home .sk-line,
+[data-theme="dark"] .yt-feed-skeleton .sk-line,
+[data-theme="dark"] .yt-boot-splash .sk-line {
+  background: linear-gradient(100deg, rgb(255 255 255 / 0.26) 30%, rgb(255 255 255 / 0.16) 50%, rgb(255 255 255 / 0.26) 70%);
+  background-size: 200% 100%;
+}
+@media (prefers-reduced-motion: reduce) {
+  .yt-home .sk-line, .yt-feed-skeleton .sk-line, .yt-boot-splash .sk-line { animation: none; }
+}
+body.reduce-motion .yt-home .sk-line,
+body.reduce-motion .yt-feed-skeleton .sk-line,
+body.reduce-motion .yt-boot-splash .sk-line { animation: none; }
+/* Empty lines have no content width: inside the flex card-text
+   column (and the fit-content hero info) they collapsed to
+   0px wide — the other half of "near-invisible". Give the
+   skeleton text column the card width and lines real widths. */
+.yt-card.sk .yt-card-text { flex: 1 1 auto; }
+.hero.sk .hero-info { width: min(720px, calc(100% - 190px)); }
+.yt-home .sk-line, .yt-feed-skeleton .sk-line, .yt-boot-splash .sk-line { width: 100%; }
+.yt-home .sk-line.short, .yt-feed-skeleton .sk-line.short, .yt-boot-splash .sk-line.short { width: 55%; }
+.yt-home .sk-line.wide, .yt-boot-splash .sk-line.wide { width: 70%; }
+.yt-sk-ava {
+  flex: 0 0 36px; width: 36px; height: 36px; border-radius: 50%;
+  background: rgb(24 18 34 / 0.17);
+}
+[data-theme="dark"] .yt-sk-ava { background: rgb(255 255 255 / 0.26); }
 
 @keyframes yt-sk-shimmer-bg {
   from { background-position: 120% 0; }
@@ -1026,4 +1093,156 @@ html[data-boot-route="home"] #view > .loader { display: none; }
 .yt-card-text { min-height: 79px; }
 @container (min-width: 1101px) and (max-width: 1400px) {
   .yt-card { contain-intrinsic-size: auto 252px; }
+}
+
+/* ---------- light theme: AniFam exact values (2026-12-26) ----------
+   Audit vs AniFam: the copied sheets (styles*.css, themes.js,
+   theme.js, accent.js) carry identical light tokens; every light
+   mismatch was a YouTube-only element here using a token that
+   coincides with AniFam's in dark but splits in light — above all
+   --card (#1c1820 dark ≈ white 8% over --bg, but #fcfbfd light,
+   near-white on the #f6f4f8 page) where AniFam fills with the
+   black-alpha overlays (--ov-1/--ov-2/--ov-3), and --text-strong
+   (pure black light) where AniFam titles inherit --text.
+   Each rule below is AniFam's final light cascade for the
+   equivalent element, scoped light-only so dark is untouched. */
+
+/* Chips = AniFam .opt-pill light (styles-glass.css pre-R41 block):
+   transparent, hairline, muted; hover text + line-2; chosen is
+   the accent-dim wash, not the dark solid fill. */
+[data-theme="light"] .yt-chip {
+  background: transparent; border-color: var(--line);
+  color: var(--muted); font-weight: 600;
+}
+[data-theme="light"] .yt-chip:hover {
+  background: transparent; color: var(--text); border-color: var(--line-2);
+}
+[data-theme="light"] .yt-chip.active {
+  background: var(--accent-dim); border-color: var(--accent-edge);
+  color: var(--text-strong);
+}
+
+/* Buttons = AniFam .btn light: ov-1 fill, hairline, ov-3 hover.
+   Subscribe keeps the solid primary fill (.btn.primary). */
+[data-theme="light"] .yt-btn:not(.yt-subscribe),
+[data-theme="light"] .yt-more {
+  background: var(--ov-1); border-color: var(--line);
+}
+[data-theme="light"] .yt-btn:not(.yt-subscribe):hover,
+[data-theme="light"] .yt-more:hover {
+  background: var(--ov-3); border-color: var(--line);
+}
+
+/* Library tabs = AniFam .tab light: muted, chosen accent wash. */
+[data-theme="light"] .yt-tab { color: var(--muted); }
+[data-theme="light"] .yt-tab.active {
+  background: var(--accent-dim); border-color: var(--accent-edge);
+  color: var(--text-strong);
+}
+
+/* Titles inherit --text in AniFam (.card .t, .section h2, .wp-title
+   carry no colour); channel/meta lines are --muted (.card .s). */
+[data-theme="light"] .yt-page-title,
+[data-theme="light"] .yt-shelf-title,
+[data-theme="light"] .yt-shelf-head h2,
+[data-theme="light"] .yt-card-title,
+[data-theme="light"] .yt-short-title,
+[data-theme="light"] .yt-related-title,
+[data-theme="light"] .yt-watch-title,
+[data-theme="light"] .yt-channel-name,
+[data-theme="light"] .yt-comments-count,
+[data-theme="light"] .yt-menu-head-name,
+[data-theme="light"] .yt-history-group-title,
+[data-theme="light"] .yt-playlist-box-title { color: var(--text); }
+[data-theme="light"] .yt-card-channel,
+[data-theme="light"] .yt-row-channel { color: var(--muted); }
+
+/* Thumb/avatar placeholders = AniFam .card .art: raised + hairline,
+   so the frame edge reads on the light page before art lands. */
+[data-theme="light"] .yt-card-thumb,
+[data-theme="light"] .yt-related-thumb,
+[data-theme="light"] .yt-short-thumb,
+[data-theme="light"] .yt-playlist-cover {
+  background: var(--raised); border: 1px solid var(--line);
+}
+[data-theme="light"] .yt-avatar,
+[data-theme="light"] .yt-chan-ava,
+[data-theme="light"] .yt-comment-avatar { background: var(--raised); }
+
+/* Row hovers = AniFam menu/suggest hover (ov-1), not a white card. */
+[data-theme="light"] .yt-row-item:hover,
+[data-theme="light"] .yt-channel-card:hover,
+[data-theme="light"] .yt-playlist-card:hover,
+[data-theme="light"] .yt-related:hover,
+[data-theme="light"] .yt-video-line:hover,
+[data-theme="light"] #suggest .yt-suggest-item:hover { background: var(--ov-1); }
+
+/* Accent-as-text = AniFam --accent-soft (.cmt-rank, .cmt-viewreplies). */
+[data-theme="light"] .yt-badge,
+[data-theme="light"] .yt-suggest-clear { color: var(--accent-soft); }
+
+/* Inputs/selects: search pill = AniFam #searchform.open light
+   (ov-1, focus ov-2 + accent-edge); select = .filters select. */
+[data-theme="light"] .yt-history-search { background: var(--ov-1); }
+[data-theme="light"] .yt-history-search:focus-within {
+  background: var(--ov-2); border-color: var(--accent-edge);
+}
+[data-theme="light"] .yt-watch-controls select { background: var(--bg-2); }
+
+/* Filter sheet = AniFam modal/popover surface (bg-2 + line-2). */
+[data-theme="light"] .yt-filter-sheet {
+  background: var(--bg-2); border-color: var(--line-2);
+}
+
+/* ---------- search preload: exact-geometry skeleton ---------- */
+/* .sk-thumb carries AniFam's 58x82 poster size from styles-auth;
+   a search row thumb is 246px 16:9 like the result it preloads. */
+.sk-row-thumb { width: 246px; flex: 0 0 246px; height: auto; aspect-ratio: 16 / 9; border-radius: 12px; align-self: flex-start; }
+.yt-search-sk-row { pointer-events: none; }
+.yt-search-sk-info { flex: 1; gap: 0; padding-top: 2px; }
+.yt-search-sk-info .sk-line { margin-top: 0; }
+.yt-sk-title { width: min(560px, 72%); height: 15px; }
+.yt-sk-title2 { width: min(380px, 48%); height: 15px; margin-top: 7px !important; }
+.yt-sk-meta { width: 180px; height: 12px; margin-top: 10px !important; }
+.yt-search-sk-channel { display: flex; align-items: center; gap: 8px; margin-top: 10px; }
+.sk-avatar { width: 24px; height: 24px; flex: 0 0 24px; border-radius: 50%; background: var(--card); animation: sk-breathe 1.5s ease-in-out infinite; }
+.yt-sk-channel { width: 130px; height: 12px; }
+.yt-sk-desc { width: min(640px, 82%); height: 12px; margin-top: 12px !important; }
+.yt-sk-desc2 { width: min(460px, 58%); height: 12px; margin-top: 7px !important; }
+.yt-sk-filter { width: 92px; height: 34px; }
+.yt-sk-quick { width: 64px; height: 34px; }
+/* Shimmer, not flat near-white: visible in light theme too
+   (AniFam feed-skeleton gradient, both themes). */
+.yt-search-page .sk-thumb, .yt-search-page .sk-line,
+.yt-search-page .sk-chip, .yt-search-page .sk-avatar {
+  background: linear-gradient(100deg, rgb(0 0 0 / 0.07) 30%, rgb(0 0 0 / 0.14) 50%, rgb(0 0 0 / 0.07) 70%);
+  background-size: 200% 100%;
+  animation: yt-sk-shimmer-bg 1.4s ease-in-out infinite;
+}
+[data-theme="dark"] .yt-search-page .sk-thumb,
+[data-theme="dark"] .yt-search-page .sk-line,
+[data-theme="dark"] .yt-search-page .sk-chip,
+[data-theme="dark"] .yt-search-page .sk-avatar {
+  background: linear-gradient(100deg, rgb(255 255 255 / 0.06) 30%, rgb(255 255 255 / 0.14) 50%, rgb(255 255 255 / 0.06) 70%);
+  background-size: 200% 100%;
+}
+body.reduce-motion .yt-search-page .sk-thumb, body.reduce-motion .yt-search-page .sk-line,
+body.reduce-motion .yt-search-page .sk-chip, body.reduce-motion .yt-search-page .sk-avatar { animation: none; }
+/* Result thumb frame while art loads: same shimmer, never a
+   blank white box; the img covers it once decoded. */
+.yt-search-results .yt-card-thumb {
+  background: linear-gradient(100deg, rgb(0 0 0 / 0.07) 30%, rgb(0 0 0 / 0.13) 50%, rgb(0 0 0 / 0.07) 70%);
+  background-size: 200% 100%;
+  animation: yt-sk-shimmer-bg 1.4s ease-in-out infinite;
+}
+[data-theme="dark"] .yt-search-results .yt-card-thumb {
+  background: linear-gradient(100deg, rgb(255 255 255 / 0.06) 30%, rgb(255 255 255 / 0.13) 50%, rgb(255 255 255 / 0.06) 70%);
+  background-size: 200% 100%;
+}
+body.reduce-motion .yt-search-results .yt-card-thumb { animation: none; }
+/* Row channel avatar at the initial-disc size it replaces. */
+.yt-row-channel .yt-row-ava { flex-basis: 24px; width: 24px; height: 24px; }
+.yt-avatar .yt-avatar-img { width: 100%; height: 100%; flex: none; border-radius: 50%; }
+@media (max-width: 820px) {
+  .sk-row-thumb { width: 160px; flex-basis: 160px; }
 }

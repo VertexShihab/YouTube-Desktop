@@ -369,3 +369,70 @@ test("bandwidthSampleKbps ignores buffer-capped samples", () => {
   assert.equal(player.bandwidthSampleKbps({ gainedSecs: 0.1, wallSecs: 2, height: 720 }), 0);
   assert.equal(player.bandwidthSampleKbps({}), 0);
 });
+
+test("firstFrameAudioSync aligns held audio to the video timestamp once", () => {
+  // Audio held silent at 0 while the video reached 1.4s behind the
+  // poster: align to 1.4 at gate open (never heard, no restart).
+  assert.equal(player.firstFrameAudioSync(1.4, 0), 1.4);
+  assert.equal(player.firstFrameAudioSync(0, 0), null);
+  assert.equal(player.firstFrameAudioSync(12.02, 12.0), null);
+  assert.equal(player.firstFrameAudioSync(12.2, 12.0), 12.2);
+  assert.equal(player.firstFrameAudioSync(undefined, undefined), null);
+});
+
+test("pickQuality same-height tie: MSE-ready, then bitrate, wins", () => {
+  const dup = [
+    { kind: "dash_pair", url: "v720-low", audioUrl: "a", height: 720, width: 1280, bitrate: 900000, mime: 'video/mp4; codecs="avc1.4D401F"' },
+    { kind: "dash_pair", url: "v720-full", audioUrl: "a", height: 720, width: 1280, bitrate: 2400000, mime: 'video/mp4; codecs="avc1.4D401F"',
+      contentLength: 1000, initRange: { start: 0, end: 9 }, indexRange: { start: 10, end: 99 } },
+    { kind: "dash_pair", url: "v480", audioUrl: "a", height: 480, bitrate: 800000 },
+  ];
+  assert.equal(player.pickQuality(dup, 720).url, "v720-full");
+  const noMse = dup.map(({ initRange, indexRange, contentLength, ...rest }) => rest);
+  assert.equal(player.pickQuality(noMse, 720).url, "v720-full"); // bitrate decides
+  assert.equal(player.streamBitrateKbps(dup[1]), 2400);
+  // Codec beats MSE-readiness: VP9 720 (youtube.com's encode) wins
+  // over the fuller-bitrate MSE-ready avc1 720.
+  const codecs = [
+    ...dup,
+    { kind: "dash_pair", url: "v720-vp9", audioUrl: "a", height: 720, width: 1280, bitrate: 1500000, mime: 'video/webm; codecs="vp09.00.31.08"' },
+  ];
+  assert.equal(player.pickQuality(codecs, 720).url, "v720-vp9");
+});
+
+test("qualityOptions label follows height, not a lying backend label", () => {
+  const opts = player.qualityOptions([
+    { kind: "dash_pair", url: "a", height: 480, label: "720p", bitrate: 800000 },
+    { kind: "dash_pair", url: "b", height: 720, label: "720p60", bitrate: 2400000 },
+    { kind: "dash_pair", url: "c", height: 1080, label: "1080p Premium", bitrate: 5000000 },
+  ]);
+  assert.deepEqual(opts.map((o) => [o.value, o.label]),
+    [[1080, "1080p Premium"], [720, "720p60"], [480, "480p"]]);
+});
+
+test("playbackTruth flags a 720 claim decoding at 480", () => {
+  const stream = { height: 720, width: 1280, bitrate: 2400000, mime: 'video/mp4; codecs="avc1.4D401F"' };
+  const ok = player.playbackTruth({ stream, videoWidth: 1280, videoHeight: 720, droppedFrames: 3, totalFrames: 1200, mode: "mse" });
+  assert.equal(ok.mismatch, false);
+  assert.equal(player.formatTruthLine(ok), "1280×720 · 2.4 Mbps · avc1.4D401F · dropped 3/1200");
+  const lying = player.playbackTruth({ stream, videoWidth: 854, videoHeight: 480 });
+  assert.equal(lying.mismatch, true);
+  assert.ok(player.formatTruthLine(lying).includes("stream claims 720p, picture is 480p"));
+  // Vertical video: short side is the label basis, no false alarm.
+  const vert = player.playbackTruth({ stream, videoWidth: 720, videoHeight: 1280 });
+  assert.equal(vert.mismatch, false);
+  assert.equal(player.formatTruthLine(player.playbackTruth({})), "");
+});
+
+test("audioDriftAction nudges small drift, seeks only large", () => {
+  assert.deepEqual(player.audioDriftAction(0.05), { action: "none", rateFactor: 1 });
+  assert.deepEqual(player.audioDriftAction(0.4), { action: "nudge", rateFactor: 0.97 });
+  assert.deepEqual(player.audioDriftAction(-0.4), { action: "nudge", rateFactor: 1.03 });
+  assert.deepEqual(player.audioDriftAction(1.2), { action: "seek", rateFactor: 1 });
+});
+
+test("stallAction never downshifts with healthy buffer ahead", () => {
+  const base = { mode: "proxy", currentHeight: 720, lowerHeight: 480, firstFrameSeen: true, stallMs: 9000 };
+  assert.equal(player.stallAction({ ...base, bufferedAhead: 6 }), null);
+  assert.equal(player.stallAction({ ...base, bufferedAhead: 0.5 }), "downshift");
+});

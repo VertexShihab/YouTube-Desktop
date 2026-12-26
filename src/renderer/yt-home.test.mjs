@@ -160,7 +160,7 @@ test("shorts shelf renders portrait cards with views, one row capped at 7", () =
   assert.ok(html.includes("2.5M views"));
 });
 
-test("mergeContinue: account history first, local wins, finished excluded", () => {
+test("mergeContinue: local newest first, history after, finished excluded", () => {
   const history = [
     { id: "a", title: "A", durationSecs: 600, resumeProgress: 0.5 },
     { id: "b", title: "B", durationSecs: 600, resumeProgress: 0.99 },
@@ -171,19 +171,96 @@ test("mergeContinue: account history first, local wins, finished excluded", () =
     { id: "d", title: "D", t: 60, durationSecs: 300, progress: 0.2, thumb: "https://i/d.jpg" },
   ];
   const merged = home.mergeContinue(history, local);
-  assert.deepEqual(merged.map((e) => e.video.id), ["a", "c", "d"]);
+  // Local (just watched in-app) first in recency order, then
+  // history-only; finished b (99%) excluded.
+  assert.deepEqual(merged.map((e) => e.video.id), ["a", "d", "c"]);
   assert.equal(merged[0].t, 120); // local position wins over account progress
-  assert.equal(merged[1].t, 150); // 25% of 600 from account history
+  assert.equal(merged[2].t, 150); // 25% of 600 from account history
   const html = home.renderContinueShelf(merged);
   assert.ok(html.includes("Continue watching"));
   assert.ok(html.includes('href="#/watch/c?t=150"'));
 });
 
-test("heroThumbCandidates prefers maxres chain over small feed thumb", () => {
-  const c = home.heroThumbCandidates({ id: "abc123XYZ_-", thumbnails: [{ url: "https://i/small.jpg", width: 360, height: 202 }] });
-  assert.equal(c[0], "https://i.ytimg.com/vi/abc123XYZ_-/maxresdefault.jpg");
-  assert.equal(c[1], "https://i.ytimg.com/vi/abc123XYZ_-/sddefault.jpg");
-  assert.equal(c[c.length - 1], "https://i/small.jpg");
+test("heroThumbPlan orders rungs by real width, backend interleaved", () => {
+  const plan = home.heroThumbPlan({ id: "abc123XYZ_-", thumbnails: [{ url: "https://i/small.jpg", width: 360, height: 202 }] });
+  // hq720 (720x404, true 16:9) outranks sddefault (640x480
+  // letterboxed); hqdefault then mqdefault close the chain, and
+  // the 360 backend variant slots in ahead of mqdefault.
+  assert.deepEqual(plan.map((p) => p.source), ["maxresdefault", "hq720", "sddefault", "hqdefault", "backend", "mqdefault"]);
+  assert.deepEqual(plan.map((p) => p.width), [1280, 720, 640, 480, 360, 320]);
+  assert.equal(home.heroThumbCandidates({ id: "abc123XYZ_-", thumbnails: [] })[0],
+    "https://i.ytimg.com/vi/abc123XYZ_-/maxresdefault.jpg");
+  // A backend variant wider than maxres leads; only the widest
+  // backend variant is probed, and a rung repeated with sqp
+  // params is not probed twice.
+  const wide = home.heroThumbPlan({
+    id: "abc123XYZ_-",
+    thumbnails: [
+      { url: "https://i.ytimg.com/vi/abc123XYZ_-/maxresdefault.jpg?sqp=x", width: 1280, height: 720 },
+      { url: "https://i/1080.jpg", width: 1920, height: 1080 },
+    ],
+  });
+  assert.equal(wide[0].url, "https://i/1080.jpg");
+  assert.equal(wide.filter((p) => p.url.includes("maxresdefault")).length, 1);
+  // No usable id: backend only. Prefixed shorts ids normalise.
+  assert.deepEqual(home.heroThumbPlan({ thumbnails: [{ url: "https://i/a.jpg", width: 720, height: 404 }] }).map((p) => p.source), ["backend"]);
+  assert.ok(home.heroThumbCandidates({ id: "shortsshelfitemabc123XYZ_-", thumbnails: [] })[0].includes("/vi/abc123XYZ_-/"));
+});
+
+test("resolveHeroThumb rejects 120px placeholders and stops early", async () => {
+  const plan = home.heroThumbPlan({ id: "abc123XYZ_-", thumbnails: [{ url: "https://i/small.jpg", width: 360, height: 202 }] });
+  const probed = [];
+  const sizes = {
+    maxresdefault: { width: 120, height: 90 }, // missing-rung placeholder
+    hq720: { width: 720, height: 404 },
+  };
+  const best = await home.resolveHeroThumb(plan, async (e) => { probed.push(e.source); return sizes[e.source] || null; });
+  assert.equal(best.source, "hq720");
+  assert.equal(best.width, 720);
+  assert.deepEqual(probed, ["maxresdefault", "hq720"], "sd and below cannot beat 720, never probed");
+  // Maxres hit: one probe total.
+  const one = [];
+  const hit = await home.resolveHeroThumb(plan, async (e) => { one.push(e.source); return { width: 1280, height: 720 }; });
+  assert.equal(hit.source, "maxresdefault");
+  assert.deepEqual(one, ["maxresdefault"]);
+});
+
+test("resolveHeroThumb prefers widest natural over rung order", async () => {
+  const plan = home.heroThumbPlan({ id: "abc123XYZ_-", thumbnails: [] });
+  // Downgraded maxres (640) must not stop the walk: hq720's real
+  // 720 wins. Errors are skipped; all-placeholder resolves null
+  // so the caller keeps the quick thumb instead of painting 120px.
+  const sizes = {
+    maxresdefault: { width: 640, height: 360 },
+    hq720: { width: 720, height: 404 },
+  };
+  const best = await home.resolveHeroThumb(plan, async (e) => sizes[e.source] || null);
+  assert.equal(best.source, "hq720");
+  assert.equal(await home.resolveHeroThumb(plan, async () => ({ width: 120, height: 90 })), null);
+  assert.equal(await home.resolveHeroThumb(plan, async () => { throw new Error("net"); }), null);
+  // Tie on width: true 16:9 beats letterboxed 4:3.
+  const tie = home.pickHeroThumb([
+    { url: "sd", width: 640, height: 480 },
+    { url: "backend", width: 640, height: 360 },
+  ]);
+  assert.equal(tie.url, "backend");
+});
+
+test("heroThumbCrop frames 16:9, letterboxed 4:3 and portrait apart", () => {
+  const y = (c) => Number(c.backgroundPosition.match(/(\d+)%$/)[1]);
+  const wide = home.heroThumbCrop(1280, 720);
+  assert.equal(wide.backgroundSize, "cover"); // never stretched
+  assert.equal(wide.letterboxed, false);
+  assert.ok(y(wide) >= 20 && y(wide) <= 26, `16:9 near AniFam 25%, got ${wide.backgroundPosition}`);
+  const sd = home.heroThumbCrop(640, 480);
+  assert.equal(sd.letterboxed, true);
+  assert.ok(y(sd) > y(wide) + 5, `letterboxed slice sits lower, got ${sd.backgroundPosition}`);
+  assert.equal(home.heroThumbCrop(480, 360).letterboxed, true);
+  assert.ok(y(home.heroThumbCrop(405, 720)) < y(wide), "portrait focal line is higher");
+  assert.equal(home.heroThumbCrop(0, 0).backgroundPosition, "50% 25%");
+  // Narrow hero (little vertical crop): position stays in range.
+  const narrow = home.heroThumbCrop(1280, 720, 2.0);
+  assert.ok(y(narrow) >= 12 && y(narrow) <= 45);
 });
 
 test("renderVideoCard uses real channel avatar and resume progress", () => {
@@ -234,16 +311,17 @@ test("cards: srcset+sizes, first two rows eager (first row priority), rest lazy 
   assert.ok(!lazy.includes("fetchpriority"));
 
   const shelf = home.renderShelf({ title: "S", videos: Array(10).fill(v) }, 0, { eagerFirstRow: true });
-  assert.equal((shelf.match(/loading="eager"/g) || []).length, 8);
+  // Thumb + channel avatar per card follow the same eager rule.
+  assert.equal((shelf.match(/loading="eager"/g) || []).length, 16);
   assert.equal((shelf.match(/fetchpriority="high"/g) || []).length, 4);
-  assert.equal((shelf.match(/loading="lazy"/g) || []).length, 2);
+  assert.equal((shelf.match(/loading="lazy"/g) || []).length, 4);
 
   // Appended pages (no eagerFirstShelf) stay fully lazy.
   const v2 = { ...v, id: "def456XYZ_-" };
   const appended = home.renderFeedShelves([{ title: "S", videos: [v, v2] }]);
   assert.ok(!appended.includes('loading="eager"'));
   const firstPage = home.renderFeedShelves([{ title: "S", videos: [v, v2] }], { eagerFirstShelf: true });
-  assert.equal((firstPage.match(/loading="eager"/g) || []).length, 2);
+  assert.equal((firstPage.match(/loading="eager"/g) || []).length, 4); // 2 thumbs + 2 avatars
 });
 
 // --- speed/feature round ---
@@ -930,7 +1008,15 @@ test("fix4 continue disk: epoch-stamped round trip", () => {
 
 test("fix4 hero: first backdrop paints inline with the title", () => {
   const html = home.renderHero([video]);
-  assert.ok(html.includes('class="hero-bg on" style="background-image:url(&quot;https://i/2.jpg&quot;)"'));
+  assert.ok(html.includes('class="hero-bg on" style="background-image:url(&quot;https://i/2.jpg&quot;);background-size:cover;background-position:50% 22%"'));
+  // Bottom shade + title text-shadow ride inline (hero CSS files
+  // are owned elsewhere); shade must not eat clicks.
+  assert.ok(html.includes('class="hero-shade"'));
+  assert.ok(html.includes("pointer-events:none"));
+  assert.ok(html.includes("text-shadow:0 1px 14px"));
+  // A letterboxed quick thumb is framed lower than a 16:9 one.
+  const sd = home.renderHero([{ ...video, thumbnails: [{ url: "https://i/sd.jpg", width: 640, height: 480 }] }]);
+  assert.ok(sd.includes("background-position:50% 33%"));
 });
 
 test("first-load skeleton: final geometry sections, continue only when reserved", () => {
@@ -983,4 +1069,208 @@ test("first viewport thumbs eager, first row priority, appends eagerAll", () => 
   assert.ok(!appended.includes('loading="lazy"'), "append block decoded before scroll arrival");
   const cont = home.renderContinueShelf([{ video, progress: 0.5, t: 60 }]);
   assert.ok(cont.includes('loading="eager"') && cont.includes('fetchpriority="high"'));
+});
+
+test("channelAvatar: own avatar, cached borrow, disc last", () => {
+  const withAva = {
+    id: "a1", channelId: "UCava", channelName: "Ava Chan",
+    channelThumbnails: [{ url: "https://yt3.googleusercontent.com/abc=s176-c-k-c0x00ffffff-no-rj", width: 176, height: 176 }],
+  };
+  const html = home.channelAvatar(withAva);
+  assert.ok(html.includes("yt-chan-ava"));
+  assert.ok(html.includes("s176"), "backend size first");
+  assert.ok(html.includes('data-avatar-retry="https://yt3.googleusercontent.com/abc=s88-c-k-c0x00ffffff-no-rj"'));
+  // Same channel without its own avatar (history/continue shape)
+  // borrows the cached one instead of the initial disc.
+  const borrowed = home.channelAvatar({ id: "a2", channelId: "UCava", channelName: "Ava Chan" });
+  assert.ok(borrowed.includes("yt-chan-ava") && borrowed.includes("s176"));
+  const byName = home.channelAvatar({ id: "a3", channelName: "ava chan" });
+  assert.ok(byName.includes("yt-chan-ava"), "name key borrows too");
+  // Unknown channel: initial disc.
+  const disc = home.channelAvatar({ id: "a4", channelId: "UCnone", channelName: "Nobody" });
+  assert.ok(disc.includes("yt-initial") && disc.includes(">N<"));
+});
+
+test("continue merge/disk keep channel avatar", () => {
+  const ava = [{ url: "https://yt3/a.jpg", width: 68, height: 68 }];
+  const merged = home.mergeContinue(
+    [{ id: "h1", title: "H", channelName: "Chan", durationSecs: 600, resumeProgress: 0.5 }],
+    [{ id: "h1", title: "H", channelName: "Chan", channelId: "UC1", channelThumbnails: ava, t: 300, durationSecs: 600, progress: 0.5 }],
+  );
+  assert.deepEqual(merged[0].video.channelThumbnails, ava, "history borrows local avatar");
+  const localOnly = home.mergeContinue([], [
+    { id: "l1", title: "L", channelName: "Chan", channelId: "UC1", channelThumbnails: ava, t: 60, durationSecs: 600, progress: 0.1 },
+  ]);
+  assert.deepEqual(localOnly[0].video.channelThumbnails, ava);
+  const map = new Map();
+  const store = { getItem: (k) => map.get(k) ?? null, setItem: (k, v) => map.set(k, String(v)) };
+  home.writeContinueDisk(store, 3, localOnly);
+  assert.deepEqual(home.readContinueDisk(store, 3)[0].video.channelThumbnails, ava, "disk copy keeps avatar");
+  const shelf = home.renderContinueShelf(localOnly);
+  assert.ok(shelf.includes("yt-chan-ava") && shelf.includes("https://yt3/a.jpg"));
+});
+
+test("mergeContinueRecency: home return puts just-watched first", () => {
+  const existing = home.mergeContinue([], [
+    { id: "old1", title: "Old 1", t: 100, durationSecs: 600, progress: 0.17 },
+    { id: "old2", title: "Old 2", t: 100, durationSecs: 600, progress: 0.17 },
+    { id: "old3", title: "Old 3", t: 100, durationSecs: 600, progress: 0.17 },
+    { id: "old4", title: "Old 4", t: 100, durationSecs: 600, progress: 0.17 },
+  ]);
+  const local = [
+    { id: "music", title: "Music", t: 170, durationSecs: 180, progress: 0.94 },
+    { id: "old2", title: "Old 2", t: 300, durationSecs: 600, progress: 0.5 },
+  ];
+  const merged = home.mergeContinueRecency(existing, local);
+  assert.deepEqual(merged.map((e) => e.video.id), ["music", "old2", "old1", "old3", "old4"]);
+  assert.equal(merged[1].t, 300); // fresh local position, not the stale row copy
+});
+
+test("mergeContinueRecency: local entry borrows avatar from disk copy", () => {
+  const ava = [{ url: "https://yt3/a.jpg", width: 68, height: 68 }];
+  const existing = home.mergeContinue([], [
+    { id: "c0", title: "C0", channelName: "Chan", channelId: "UC1", channelThumbnails: ava, t: 120, durationSecs: 400, progress: 0.3 },
+  ]);
+  // Watch-position local entry: no avatar, no channel id.
+  const merged = home.mergeContinueRecency(existing, [
+    { id: "c0", title: "C0", channelName: "Chan", thumb: "https://i.ytimg.com/vi/c0/hqdefault.jpg", t: 200, durationSecs: 400, progress: 0.5 },
+  ]);
+  assert.deepEqual(merged[0].video.channelThumbnails, ava, "avatar borrowed, not initial disc");
+  assert.equal(merged[0].video.channelId, "UC1");
+  assert.equal(merged[0].t, 200, "fresh local position still wins");
+  assert.ok(home.renderContinueShelf(merged).includes("yt-chan-ava"));
+});
+
+test("search preload: exact-geometry skeleton, real avatar, eager thumbs", () => {
+  const sk = search.skeletonSearchPage("yt dlp");
+  assert.ok(sk.includes("Results for “yt dlp”"));
+  assert.ok(sk.includes("yt-sk-filter") && sk.includes("yt-sk-quick")); // filter + chips reserve
+  assert.equal((sk.match(/yt-search-sk-row/g) || []).length, 6);
+  assert.ok(sk.includes("sk-row-thumb") && sk.includes("sk-avatar"));
+  assert.ok(sk.includes("yt-sk-title") && sk.includes("yt-sk-meta") && sk.includes("yt-sk-desc"));
+  const v = { ...video, channelThumbnails: [{ url: "https://yt3.ggpht.com/abc=s88", width: 88, height: 88 }] };
+  const row = search.renderVideoRow(v, { eager: true, priority: true });
+  assert.ok(row.includes("yt-chan-ava") && row.includes("yt-row-ava"), "real channel avatar, not initial disc");
+  assert.ok(row.includes('loading="eager"') && row.includes('fetchpriority="high"'));
+  assert.ok(row.includes("data-thumb-fallback"), "ytimg fallback chain present");
+  const noThumb = search.renderVideoRow({ ...video, thumbnails: [] }, { eager: true });
+  assert.ok(noThumb.includes("https://i.ytimg.com/vi/abc123/hqdefault.jpg"), "derived ytimg when backend thumb missing");
+  const page = search.renderSearchPage({ videos: Array.from({ length: 10 }, (_, i) => ({ ...v, id: `sv${i}` })), channels: [], playlists: [] }, "q");
+  assert.equal((page.match(/loading="eager"/g) || []).length >= 8, true);
+});
+
+test("search cache: instant repeat, prefetch dedupe, signature", async () => {
+  const page = { videos: [{ id: "a" }], channels: [], playlists: [], continuation: null };
+  search.rememberSearchPage("Hostel", {}, page, 1000);
+  assert.equal(search.cachedSearchPage("hostel", {}, 2000), page);
+  assert.equal(search.cachedSearchPage("hostel", {}, 1000 + search.SEARCH_CACHE_TTL_MS + 1), null);
+  let calls = 0;
+  const api = { search: async () => { calls++; return page; } };
+  await Promise.all([search.prefetchSearch(api, "prefetch-q"), search.prefetchSearch(api, "prefetch-q")]);
+  assert.equal(calls, 1);
+  assert.equal(search.cachedSearchPage("prefetch-q", {}), page);
+  assert.equal(search.searchPageSignature(page), search.searchPageSignature({ ...page }));
+  assert.notEqual(search.searchPageSignature(page), search.searchPageSignature({ videos: [{ id: "b" }] }));
+});
+
+// --- audit fix: reseed duplicates, chain-cap stall, skeleton lines ---
+test("audit reseed: ids still in DOM are never repainted, fresh seed instead", () => {
+  const domIds = mkVideos("top-", 39).map((v) => v.id);
+  const state = {
+    seen: new Set(domIds), continuation: null,
+    rhythm: home.createFeedRhythm(), usedTokens: new Set(["F6"]),
+  };
+  home.markSeen(state.rhythm, state, domIds);
+  // Whole seed (39 ids) still in the DOM, token already used:
+  // the old relax repainted all 39 as visible duplicates.
+  const suppressed = home.mergeReseedPage(
+    state,
+    { shelves: [{ title: "", videos: mkVideos("top-", 39) }], continuation: "F6" },
+    domIds,
+  );
+  assert.equal(suppressed.added, 0);
+  assert.equal(suppressed.relaxed, false);
+  assert.equal(suppressed.needsFreshSeed, true);
+  assert.equal(suppressed.suppressedDom, 39);
+  assert.equal(state.continuation, null);
+  // Seen/rhythm/usedTokens untouched: the next fresh fetch
+  // dedupes against the same history.
+  assert.equal(state.seen.size, 39);
+  assert.ok(state.usedTokens.has("F6"));
+  // Anti-starvation is a fresh-seed fetch, bounded, then button.
+  assert.equal(home.nextLoadAction({
+    painted: false, continuation: null, emptyStreak: 1,
+    sentinelNear: true, reseedStreak: home.MAX_RESEED_STREAK, suppressedStreak: 1,
+  }), "reseed");
+  assert.equal(home.nextLoadAction({
+    painted: false, continuation: null, emptyStreak: 1,
+    sentinelNear: true, suppressedStreak: home.MAX_SUPPRESSED_RESEEDS,
+  }), "button");
+  // The fresh fetch rotates: new ids paint, DOM ids still suppressed.
+  const fresh = home.mergeReseedPage(
+    state,
+    { shelves: [{ title: "", videos: [...mkVideos("top-", 4), ...mkVideos("new-", 8)] }], continuation: "F7" },
+    domIds,
+  );
+  assert.deepEqual(fresh.shelves[0].videos.map((v) => v.id), mkVideos("new-", 8).map((v) => v.id));
+  assert.equal(state.continuation, "F7");
+});
+
+test("audit reseed: relaxed epoch paints only ids no longer in DOM", () => {
+  const domIds = mkVideos("top-", 10).map((v) => v.id);
+  const seenIds = [...domIds, ...mkVideos("gone-", 6).map((v) => v.id)];
+  const state = {
+    seen: new Set(seenIds), continuation: null,
+    rhythm: home.createFeedRhythm(), usedTokens: new Set(["F6"]),
+  };
+  const relaxed = home.mergeReseedPage(
+    state,
+    { shelves: [{ title: "", videos: [...mkVideos("top-", 10), ...mkVideos("gone-", 6)] }], continuation: "F6" },
+    domIds,
+  );
+  assert.equal(relaxed.relaxed, true);
+  assert.equal(relaxed.added, 6);
+  assert.deepEqual(relaxed.shelves[0].videos.map((v) => v.id), mkVideos("gone-", 6).map((v) => v.id));
+  // New epoch still dedupes DOM ids on later pages.
+  const again = home.mergeHomePage(
+    state,
+    { shelves: [{ title: "", videos: mkVideos("top-", 10) }], continuation: "F8" },
+    "F6",
+  );
+  assert.equal(again.added, 0);
+});
+
+test("audit chain cap: user scroll resets streak and auto-continues", () => {
+  const state = { chainStreak: home.MAX_CHAIN_PAGES, chainCapped: false, emptyStreak: 2, reseedStreak: 1, suppressedStreak: 1 };
+  // Scrolling during the chain: fresh budget, no cap stall.
+  assert.equal(home.noteUserScroll(state), false);
+  assert.equal(state.chainStreak, 0);
+  assert.equal(home.nextLoadAction({
+    painted: true, continuation: "T", emptyStreak: 0,
+    sentinelNear: true, chainStreak: state.chainStreak,
+  }), "chain");
+  // Cap already stalled (button showing): scroll clears every
+  // streak like the button click and reports auto-continue.
+  state.chainStreak = home.MAX_CHAIN_PAGES;
+  state.chainCapped = true;
+  assert.equal(home.noteUserScroll(state), true);
+  assert.deepEqual(
+    [state.chainStreak, state.emptyStreak, state.reseedStreak, state.suppressedStreak, state.chainCapped],
+    [0, 0, 0, 0, false],
+  );
+  assert.equal(home.noteUserScroll(null), false);
+});
+
+test("audit skeleton: text lines carry a visible wash in both themes", async () => {
+  const { readFileSync } = await import("node:fs");
+  const css = readFileSync(new URL("./yt.css", import.meta.url), "utf8");
+  assert.match(css, /\.yt-home \.sk-line,\s*\.yt-feed-skeleton \.sk-line,\s*\.yt-boot-splash \.sk-line \{\s*background: linear-gradient\(100deg, rgb\(24 18 34 \/ 0\.17\)/);
+  assert.match(css, /\[data-theme="dark"\] \.yt-home \.sk-line,[\s\S]*?rgb\(255 255 255 \/ 0\.26\)/);
+  // The near-invisible dark-only 0.13 line rule is gone.
+  assert.doesNotMatch(css, /\.yt-feed-skeleton \.sk-line \{ background: rgb\(255 255 255 \/ 0\.13\)/);
+  // Empty lines collapsed to 0px in the flex card-text column:
+  // skeleton text takes the card width, lines get real widths.
+  assert.match(css, /\.yt-card\.sk \.yt-card-text \{ flex: 1 1 auto; \}/);
+  assert.match(css, /\.yt-home \.sk-line, \.yt-feed-skeleton \.sk-line, \.yt-boot-splash \.sk-line \{ width: 100%; \}/);
+  assert.match(css, /\.hero\.sk \.hero-info \{ width: min\(720px, calc\(100% - 190px\)\); \}/);
 });

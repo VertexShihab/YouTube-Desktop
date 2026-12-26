@@ -6,7 +6,6 @@
 import { escapeHtml, isIncognito, setIncognito, youtubeQueue } from "./yt-state.js";
 import {
   initialDisc,
-  skeletonProfile,
   emptyState,
   errorState,
   wireStateActions,
@@ -49,7 +48,7 @@ export function renderProfilePage(account, counts = {}, opts = {}) {
             (ch, i) =>
               `<button type="button" class="menu-item" data-switch-channel="${i}" ${ch.selected ? "disabled" : ""}>` +
               (ch.photo
-                ? `<img class="yt-chan-ava" src="${escapeHtml(ch.photo)}" alt="" />`
+                ? `<img class="yt-chan-ava" src="${escapeHtml(ch.photo)}" alt="" decoding="async" referrerpolicy="no-referrer" data-ava-name="${escapeHtml(ch.name || "?")}" />`
                 : initialDisc(ch.name)) +
               `<span class="mi-body"><span class="mi-label">${escapeHtml(ch.name)}</span>` +
               `<span class="mi-hint">${escapeHtml(ch.selected ? "Current channel" : ch.handle || (ch.hasChannel ? "" : "No channel"))}</span></span>` +
@@ -81,7 +80,7 @@ export function renderProfilePage(account, counts = {}, opts = {}) {
     `<div class="yt-page yt-profile">` +
     `<div class="yt-profile-hero">` +
     (s.photo
-      ? `<img class="yt-profile-photo" src="${escapeHtml(s.photo)}" alt="" />`
+      ? `<img class="yt-profile-photo" src="${escapeHtml(s.photo)}" alt="" decoding="async" referrerpolicy="no-referrer" data-ava-name="${escapeHtml(name)}" data-ava-hero="1" />`
       : initialDisc(name, "yt-initial yt-initial-hero")) +
     `<div class="yt-profile-info"><h1 class="yt-page-title yt-profile-name">${escapeHtml(name)}</h1>` +
     `<div class="yt-watch-meta">${escapeHtml(sub)}</div>` +
@@ -114,10 +113,65 @@ export function renderProfilePage(account, counts = {}, opts = {}) {
   );
 }
 
+/* ----------------------------- skeleton ----------------------------- */
+// Exact-geometry skeleton (audit 2026-12-26): the shared
+// skeletonProfile was three generic blocks (684px) vs the real
+// 1139px page, hero block 220px vs the 150px hero. This mirrors
+// hero / stats / menu groups at final heights; the grey-alpha
+// shimmer reads in both themes. Switch-channel group is omitted
+// (only multi-channel accounts have it).
+const SK_BG = "background:linear-gradient(100deg,rgb(128 128 128/.16) 30%,rgb(128 128 128/.30) 50%,rgb(128 128 128/.16) 70%);background-size:200% 100%";
+const skLine = (w, h = 12, mt = 8) =>
+  `<div class="sk-line" style="width:${w};height:${h}px;margin-top:${mt}px;${SK_BG}"></div>`;
+const skMenuGroup = (rows) =>
+  `<div class="yt-profile-group"><div class="yt-profile-group-title">${skLine("110px", 11, 0)}</div>` +
+  `<div class="menu yt-profile-menu">` +
+  Array.from({ length: rows }, () =>
+    `<div class="menu-item sk" aria-hidden="true"><span class="mi-ico" style="${SK_BG}"></span>` +
+    `<span class="mi-body" style="flex:1">${skLine("150px", 13, 0)}${skLine("210px", 11, 7)}</span></div>`).join("") +
+  `</div></div>`;
+
+export function skeletonProfilePage() {
+  return (
+    `<div class="yt-page yt-profile" aria-busy="true">` +
+    `<div class="yt-profile-hero">` +
+    `<div style="width:96px;height:96px;flex:none;border-radius:50%;${SK_BG}"></div>` +
+    `<div class="yt-profile-info">${skLine("260px", 26, 0)}${skLine("320px", 13, 10)}</div>` +
+    `<div style="width:92px;height:38px;border-radius:999px;${SK_BG}"></div></div>` +
+    `<div class="yt-profile-stats">` +
+    Array.from({ length: 4 }, () =>
+      `<div class="yt-profile-stat sk" aria-hidden="true" style="min-height:86px;box-sizing:border-box;justify-content:center">${skLine("34px", 22, 0)}${skLine("64px", 12, 8)}</div>`).join("") +
+    `</div>` +
+    skMenuGroup(7) +
+    skMenuGroup(2) +
+    `</div>`
+  );
+}
+
+/** A served photo URL can still 404: swap for the initial disc
+ *  instead of a blank circle. Inline onerror is CSP-blocked. */
+export function wireProfileAvatarFallback(root) {
+  root?.querySelectorAll?.("img[data-ava-name]:not([data-ava-wired])").forEach((img) => {
+    img.dataset.avaWired = "1";
+    const swap = () => {
+      const holder = document.createElement("span");
+      holder.innerHTML = img.dataset.avaHero
+        ? initialDisc(img.dataset.avaName || "?", "yt-initial yt-initial-hero")
+        : initialDisc(img.dataset.avaName || "?");
+      img.replaceWith(holder.firstElementChild);
+    };
+    if (img.complete && img.naturalWidth === 0 && img.src) swap();
+    else img.addEventListener("error", swap, { once: true });
+  });
+}
+
 /** Mounts the profile page. deps: {youtube, onSignIn, onSignOut} */
 export async function mountProfile(root, deps = {}) {
   const api = deps.youtube || window.youtube;
-  root.innerHTML = skeletonProfile();
+  // Incognito/queue/sign-out/switch re-mount in place: keep the
+  // painted profile until the fresh one lands, no skeleton flash.
+  const keepPainted = !!root.querySelector?.(".yt-profile-hero");
+  if (!keepPainted) root.innerHTML = skeletonProfilePage();
   let status;
   try {
     status = await api.status();
@@ -137,10 +191,15 @@ export async function mountProfile(root, deps = {}) {
     return;
   }
   // Counts are a nicety; the page renders without them if the
-  // library fetch fails.
+  // library fetch fails. Counts and account fetch in parallel
+  // (they were serial, holding the skeleton for both round trips).
+  const [libResult, accountResult] = await Promise.allSettled([
+    api.library(),
+    api.account ? api.account() : Promise.resolve(null),
+  ]);
   let counts = {};
-  try {
-    const lib = await api.library();
+  if (libResult.status === "fulfilled") {
+    const lib = libResult.value || {};
     counts = {
       history: (lib.history || []).length,
       playlists: (lib.playlists || []).length,
@@ -148,13 +207,12 @@ export async function mountProfile(root, deps = {}) {
       watchLater: (lib.watchLater || []).length,
       yourVideos: (lib.yourVideos || []).length,
     };
-  } catch { /* counts stay empty */ }
-  let account = null;
-  try {
-    account = api.account ? await api.account() : null;
-  } catch { /* hero falls back to the initial disc */ }
+  }
+  const account = accountResult.status === "fulfilled" ? accountResult.value : null;
   root.innerHTML = renderProfilePage(account?.signedIn ? account : status, counts, { incognito: isIncognito(), queueCount: youtubeQueue.length });
+  if (keepPainted && root.firstElementChild) root.firstElementChild.dataset.pageEntered = "1";
   paintPage(root);
+  wireProfileAvatarFallback(root);
   root.querySelectorAll("[data-switch-channel]").forEach((btn) => {
     btn.addEventListener("click", async () => {
       const ch = (account?.channels || [])[Number(btn.dataset.switchChannel)];

@@ -7,6 +7,22 @@
 // again when they load — identical, so no second paint. Keep the
 // keys and font map in step with those modules.
 (function () {
+  // Native-app surface, not a web page (user reports 2026-12-26/27:
+  // WebView2 menu — Loop/Save video as on a Short, Back/Refresh/
+  // Save as/Print on the home hero). Registered here, in the
+  // render-blocking classic script, so it covers every surface
+  // from first paint and cannot be lost to a module import error
+  // in yt-app.js (where it lived before, late in bootstrap).
+  // Bubble phase + preventDefault only: handlers that own a
+  // right-click still run first (watch clean-mode, home card
+  // menu). Text fields keep theirs for paste.
+  document.addEventListener("contextmenu", function (e) {
+    var t = e.target;
+    var textField = t && t.closest && (t.isContentEditable || t.closest(
+      'textarea, [contenteditable="true"], input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="color"]):not([type="file"]):not([type="button"]):not([type="submit"]):not([type="reset"])'
+    ));
+    if (!textField) e.preventDefault();
+  });
   var root = document.documentElement;
   try {
     var pref = localStorage.getItem("youtube.theme");

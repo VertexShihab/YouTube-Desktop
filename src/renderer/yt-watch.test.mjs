@@ -540,3 +540,99 @@ test("fix5 overlay fade fallback fires if rVFC never presents", async () => {
   await new Promise((r) => setTimeout(r, 60));
   assert.equal(classes.has("yt-watch-load-out"), true);
 });
+
+test("renderWatchActions shows like count and toggle states", () => {
+  const html = watch.renderWatchActions({
+    id: "v1", channelId: "UC1", likeCount: 17123456,
+    isLiked: true, isDisliked: false, isSubscribed: true,
+  });
+  assert.ok(html.includes(">Like<")); // label stays
+  assert.ok(html.includes('class="yt-like-count">17.1M<')); // compact count beside it
+  assert.ok(html.includes('data-like-count="17123456"'));
+  assert.ok(html.includes('id="yt-like"'));
+  assert.ok(/id="yt-like"[^>]*aria-pressed="true"/.test(html) || /class="wp-pill on" id="yt-like"/.test(html));
+  assert.ok(html.includes("Subscribed"));
+  const bare = watch.renderWatchActions({ id: "v2", channelId: "UC2", likeCount: null });
+  assert.ok(bare.includes(">Like<"));
+  assert.ok(bare.includes('class="yt-like-count" hidden></span>')); // unknown: no invented number
+  const zero = watch.renderWatchActions({ id: "v3", channelId: "UC3", likeCount: 0 });
+  assert.ok(zero.includes('class="yt-like-count">0<')); // known zero still shows
+  assert.ok(bare.includes(">Dislike<")); // YouTube serves no dislike count
+  assert.ok(bare.includes(">Subscribe<"));
+});
+
+test("wireActions like toggle ticks the count +/- and keeps unknown unknown", async () => {
+  globalThis.document = {
+    createElement: () => ({
+      className: "", style: { setProperty() {} }, appendChild() {}, remove() {},
+      setAttribute() {},
+    }),
+  };
+  const fakeBtn = () => {
+    const classes = new Set();
+    const countEl = { hidden: false, textContent: "" };
+    const labelEl = { textContent: "Like" };
+    const btn = {
+      dataset: {}, offsetWidth: 10, listeners: {}, attrs: {},
+      classList: {
+        toggle: (c, on) => (on ? classes.add(c) : classes.delete(c)),
+        contains: (c) => classes.has(c),
+        add: (c) => classes.add(c), remove: (c) => classes.delete(c),
+      },
+      setAttribute(k, v) { btn.attrs[k] = v; },
+      querySelector: (sel) => (sel === ".yt-like-count" ? countEl : labelEl),
+      addEventListener(ev, fn) { btn.listeners[ev] = fn; },
+      appendChild() {},
+    };
+    btn.countEl = countEl;
+    return btn;
+  };
+  const run = async (details) => {
+    const like = fakeBtn(), dislike = fakeBtn();
+    const root = { querySelector: (sel) => (sel === "#yt-like" ? like : sel === "#yt-dislike" ? dislike : null) };
+    const actions = [];
+    watch.wireActions(root, {
+      api: { action: async (a) => { actions.push(a.kind); } },
+      details, videoId: "v1", streams: [],
+    });
+    return { like, dislike, actions };
+  };
+
+  const known = await run({ likeCount: 999, isLiked: false, isDisliked: false });
+  await known.like.listeners.click();
+  assert.equal(known.like.countEl.textContent, "1K"); // 999 + 1, compact
+  assert.equal(known.like.dataset.likeCount, "1000");
+  assert.ok(known.like.classList.contains("on"));
+  assert.equal(known.like.attrs["aria-pressed"], "true");
+  await known.dislike.listeners.click(); // switching to dislike un-likes: -1
+  assert.equal(known.like.countEl.textContent, "999");
+  assert.ok(!known.like.classList.contains("on"));
+  assert.ok(known.dislike.classList.contains("on"));
+  assert.deepEqual(known.actions, ["like", "dislike"]);
+
+  const unknown = await run({ likeCount: null, isLiked: false, isDisliked: false });
+  await unknown.like.listeners.click();
+  assert.equal(unknown.like.countEl.hidden, true); // never invents "1"
+  assert.equal(unknown.like.countEl.textContent, "");
+  assert.ok(unknown.like.classList.contains("on"));
+});
+
+test("audit-watch play intent: paused fresh mount replays, cancel stops it", async () => {
+  const listeners = {};
+  let plays = 0;
+  const video = {
+    readyState: 3, paused: true, ended: false,
+    play: () => { plays++; video.paused = false; return Promise.resolve(); },
+    addEventListener: (ev, fn) => { listeners[ev] = fn; },
+    removeEventListener: (ev) => { delete listeners[ev]; },
+  };
+  const cancel = watch.armWatchPlayIntent(video, { windowMs: 60000 });
+  assert.equal(plays, 1, "paused with data ready plays at once");
+  video.paused = true;
+  listeners.pause();
+  await new Promise((r) => setTimeout(r, 320));
+  assert.equal(plays, 2, "an early stray pause is retried");
+  cancel();
+  video.paused = true;
+  assert.equal(listeners.pause, undefined, "cancel removes the watchdog");
+});

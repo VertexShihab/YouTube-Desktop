@@ -31,13 +31,31 @@ pub fn parse_watch_details(resp: &Value, video_id: &str) -> VideoDetails {
     for item in &contents {
         if let Some(p) = item.get("videoPrimaryInfoRenderer") {
             details.title = parse::runs_text(&p["title"]);
+            // Views: exact viewCount, else the compact
+            // shortViewCount ("349M views") some shapes serve alone.
             let view = parse::runs_text(&p["viewCount"]["videoViewCountRenderer"]["viewCount"]);
+            let view = if view.is_empty() {
+                parse::runs_text(&p["viewCount"]["videoViewCountRenderer"]["shortViewCount"])
+            } else {
+                view
+            };
             if let Some(n) = parse::parse_count(&view) {
                 details.view_count = n;
             }
+            // Date: dateText ("Premiered Sep 18, 2026"), else the
+            // relative spelling.
             let date = parse::runs_text(&p["dateText"]);
+            let date = if date.is_empty() { parse::runs_text(&p["relativeDateText"]) } else { date };
             if !date.is_empty() {
                 details.published_time = date;
+            }
+            // Like count + toggle state live in videoActions, in one
+            // of several renderer generations. Dislike counts are not
+            // served by YouTube any more, so only the state is read.
+            if let Some((count, liked, disliked)) = parse_like_state(p) {
+                details.like_count = count;
+                details.is_liked = liked;
+                details.is_disliked = disliked;
             }
         }
         if let Some(s) = item.get("videoSecondaryInfoRenderer") {
@@ -50,11 +68,205 @@ pub fn parse_watch_details(resp: &Value, video_id: &str) -> VideoDetails {
             details.channel_name = parse::runs_text(&owner["title"]);
             details.channel_thumbnails = parse::thumbnails_of(owner);
             details.subscriber_count = parse::runs_text(&owner["subscriberCountText"]);
+            if details.subscriber_count.is_empty() {
+                details.subscriber_count = parse::runs_text(&owner["subscriberCount"]);
+            }
             let desc = parse::runs_text(&s["attributedDescription"]);
             details.description = if desc.is_empty() { parse::runs_text(&s["description"]) } else { desc };
+            details.is_subscribed = parse_subscribed_state(s);
         }
     }
     details
+}
+
+/// Deep-searches `v` for the first object stored under any of `keys`.
+fn find_key<'a>(v: &'a Value, keys: &[&str]) -> Option<&'a Value> {
+    match v {
+        Value::Object(map) => {
+            for key in keys {
+                if let Some(child) = map.get(*key) {
+                    return Some(child);
+                }
+            }
+            map.values().find_map(|child| find_key(child, keys))
+        }
+        Value::Array(items) => items.iter().find_map(|child| find_key(child, keys)),
+        _ => None,
+    }
+}
+
+/// Every node stored under `key`, depth-first.
+fn collect_key<'a>(v: &'a Value, key: &str, out: &mut Vec<&'a Value>) {
+    match v {
+        Value::Object(map) => {
+            if let Some(child) = map.get(key) {
+                out.push(child);
+            }
+            for child in map.values() {
+                collect_key(child, key, out);
+            }
+        }
+        Value::Array(items) => items.iter().for_each(|x| collect_key(x, key, out)),
+        _ => {}
+    }
+}
+
+/// `isToggled` of a toggleButtonViewModel / toggleButtonRenderer node,
+/// searching through the double-wrapped view-model layers.
+fn toggle_state(v: &Value) -> bool {
+    find_key(v, &["isToggled"]).and_then(Value::as_bool).unwrap_or(false)
+}
+
+/// Like count from a like-button node (never a whole segmented
+/// node: its dislike branch must not be read). Shapes, in order:
+/// numeric/string `likeCount`, the exact accessibility number
+/// ("…along with 1,234,567 other people", in `accessibilityText`
+/// or `accessibility.label`), `likeCountText`, then a compact
+/// title/default/toggled text ("342K"). Exact beats compact.
+fn like_count_of(v: &Value) -> Option<u64> {
+    if let Some(n) = find_key(v, &["likeCount"]) {
+        if let Some(n) = n.as_u64() {
+            return Some(n);
+        }
+        if let Some(n) = n.as_str().and_then(parse::parse_count) {
+            return Some(n);
+        }
+        let text = parse::runs_text(n);
+        if let Some(n) = parse::parse_count(&text) {
+            return Some(n);
+        }
+    }
+    for key in ["accessibilityText", "accessibilityLabel", "label"] {
+        if let Some(text) = find_key(v, &[key]).and_then(Value::as_str) {
+            // Only trust an accessibility string that is about
+            // liking; a bare label elsewhere could name anything.
+            let lower = text.to_lowercase();
+            if lower.contains("like") {
+                if let Some(n) = parse::parse_count(text) {
+                    return Some(n);
+                }
+            }
+        }
+    }
+    for key in ["likeCountText", "title", "defaultText", "toggledText", "text"] {
+        if let Some(node) = find_key(v, &[key]) {
+            let text = node.as_str().map(str::to_owned).unwrap_or_else(|| parse::runs_text(node));
+            // Count labels only ("342K", "1,086"): a title like
+            // "Like" or a sentence must not yield a number.
+            let t = text.trim();
+            if t.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+                if let Some(n) = parse::parse_count(t) {
+                    return Some(n);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// `likeStatus: "LIKE" | "DISLIKE" | "INDIFFERENT"` (classic
+/// likeButtonRenderer), when present.
+fn like_status(v: &Value) -> Option<(bool, bool)> {
+    match find_key(v, &["likeStatus"]).and_then(Value::as_str) {
+        Some(s) if s.eq_ignore_ascii_case("LIKE") => Some((true, false)),
+        Some(s) if s.eq_ignore_ascii_case("DISLIKE") => Some((false, true)),
+        Some(_) => Some((false, false)),
+        None => None,
+    }
+}
+
+/// (like count, is liked, is disliked) from videoPrimaryInfoRenderer.
+fn parse_like_state(primary: &Value) -> Option<(Option<u64>, bool, bool)> {
+    let actions = primary.get("videoActions").unwrap_or(primary);
+    // Current WEB: segmentedLikeDislikeButtonViewModel with separate
+    // like/dislike toggle view models.
+    if let Some(seg) = find_key(actions, &["segmentedLikeDislikeButtonViewModel"]) {
+        let like = find_key(seg, &["likeButtonViewModel"]);
+        let dislike = find_key(seg, &["dislikeButtonViewModel"]);
+        return Some((
+            like.and_then(like_count_of),
+            like.map(toggle_state).unwrap_or(false),
+            dislike.map(toggle_state).unwrap_or(false),
+        ));
+    }
+    // Older segmented renderer: like/dislike branches each wrap a
+    // toggleButtonRenderer. Scope every read to its own branch —
+    // a whole-node search can land on the dislike side first.
+    if let Some(seg) = find_key(actions, &["segmentedLikeDislikeButtonRenderer"]) {
+        let like = find_key(seg, &["likeButton"]);
+        let dislike = find_key(seg, &["dislikeButton"]);
+        let (liked, disliked) = like_status(seg).unwrap_or((
+            like.map(toggle_state).unwrap_or(false),
+            dislike.map(toggle_state).unwrap_or(false),
+        ));
+        return Some((like.and_then(like_count_of), liked, disliked));
+    }
+    // Classic likeButtonRenderer: numeric count + liked flag /
+    // likeStatus.
+    if let Some(btn) = find_key(actions, &["likeButtonRenderer"]) {
+        let (liked, disliked) = like_status(btn).unwrap_or((
+            btn.get("isLiked")
+                .or_else(|| btn.get("liked"))
+                .and_then(Value::as_bool)
+                .unwrap_or_else(|| toggle_state(btn)),
+            btn.get("isDisliked").and_then(Value::as_bool).unwrap_or(false),
+        ));
+        return Some((like_count_of(btn), liked, disliked));
+    }
+    // Bare likeButtonViewModel / likeButton wrapper.
+    if let Some(like) = find_key(actions, &["likeButtonViewModel", "likeButton"]) {
+        let dislike = find_key(actions, &["dislikeButtonViewModel", "dislikeButton"]);
+        return Some((
+            like_count_of(like),
+            toggle_state(like),
+            dislike.map(toggle_state).unwrap_or(false),
+        ));
+    }
+    // Bare toggleButtonViewModel(s): tell like from dislike by the
+    // accessibility/title wording, never by position alone. A
+    // toggle carrying likeCount/likeCountText is the like side.
+    let mut toggles = Vec::new();
+    collect_key(actions, "toggleButtonViewModel", &mut toggles);
+    let mut found: Option<(Option<u64>, bool, bool)> = None;
+    for t in toggles {
+        let label = ["accessibilityText", "accessibilityLabel", "label", "title"]
+            .iter()
+            .filter_map(|k| find_key(t, &[k]).and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase();
+        let has_count = find_key(t, &["likeCount", "likeCountText"]).is_some();
+        if label.contains("dislike") {
+            let entry = found.get_or_insert((None, false, false));
+            entry.2 = toggle_state(t);
+        } else if has_count || label.contains("like") {
+            let entry = found.get_or_insert((None, false, false));
+            entry.0 = like_count_of(t);
+            entry.1 = toggle_state(t);
+        }
+    }
+    found
+}
+
+/// Subscribed state from videoSecondaryInfoRenderer's subscribe button.
+fn parse_subscribed_state(secondary: &Value) -> bool {
+    if let Some(btn) = find_key(secondary, &["subscribeButtonRenderer"]) {
+        if let Some(b) = btn.get("subscribed").and_then(Value::as_bool) {
+            return b;
+        }
+    }
+    if let Some(btn) = find_key(secondary, &["subscribeButtonViewModel"]) {
+        for key in ["subscribed", "isSubscribed"] {
+            if let Some(b) = find_key(btn, &[key]).and_then(Value::as_bool) {
+                return b;
+            }
+        }
+        // The view model names its state in the button title.
+        if let Some(title) = find_key(btn, &["title"]).and_then(Value::as_str) {
+            return title.eq_ignore_ascii_case("subscribed");
+        }
+    }
+    false
 }
 
 /// Parses related videos from a `/next` response. The secondary
@@ -319,7 +531,19 @@ mod tests {
                     {"videoPrimaryInfoRenderer": {
                         "title": {"runs": [{"text": "Rick Astley - Never Gonna Give You Up"}]},
                         "viewCount": {"videoViewCountRenderer": {"viewCount": {"simpleText": "1,849,770,595 views"}}},
-                        "dateText": {"simpleText": "Oct 24, 2009"}
+                        "dateText": {"simpleText": "Oct 24, 2009"},
+                        "videoActions": {"menuRenderer": {"topLevelButtons": [
+                            {"segmentedLikeDislikeButtonViewModel": {
+                                "likeButtonViewModel": {"likeButtonViewModel": {"toggleButtonViewModel": {"toggleButtonViewModel": {
+                                    "defaultButtonViewModel": {"buttonViewModel": {"title": "17M", "accessibilityText": "like this video along with 17,123,456 other people"}},
+                                    "isToggled": true
+                                }}}},
+                                "dislikeButtonViewModel": {"dislikeButtonViewModel": {"toggleButtonViewModel": {"toggleButtonViewModel": {
+                                    "defaultButtonViewModel": {"buttonViewModel": {"title": "Dislike"}},
+                                    "isToggled": false
+                                }}}}
+                            }}
+                        ]}}
                     }},
                     {"videoSecondaryInfoRenderer": {
                         "owner": {"videoOwnerRenderer": {
@@ -327,7 +551,8 @@ mod tests {
                             "subscriberCountText": {"simpleText": "4.57M subscribers"},
                             "thumbnail": {"thumbnails": [{"url": "https://yt3/avatar.jpg", "width": 88, "height": 88}]}
                         }},
-                        "attributedDescription": {"content": "The official video for Rick Astley."}
+                        "attributedDescription": {"content": "The official video for Rick Astley."},
+                        "subscribeButton": {"subscribeButtonRenderer": {"subscribed": true}}
                     }},
                     {"itemSectionRenderer": {"contents": []}}
                 ]}},
@@ -356,6 +581,99 @@ mod tests {
         assert_eq!(d.published_time, "Oct 24, 2009");
         assert_eq!(d.description, "The official video for Rick Astley.");
         assert_eq!(d.channel_thumbnails[0].url, "https://yt3/avatar.jpg");
+        // Exact count from the accessibility text beats compact "17M".
+        assert_eq!(d.like_count, Some(17_123_456));
+        assert!(d.is_liked);
+        assert!(!d.is_disliked);
+        assert!(d.is_subscribed);
+    }
+
+    #[test]
+    fn parses_like_state_older_shapes() {
+        let wrap = |primary: Value| json!({"contents": {"twoColumnWatchNextResults": {"results": {"results": {"contents": [
+            {"videoPrimaryInfoRenderer": primary}
+        ]}}}}});
+        // Numeric likeButtonRenderer.
+        let d = parse_watch_details(&wrap(json!({"videoActions": {"menuRenderer": {"topLevelButtons": [
+            {"likeButtonRenderer": {"likeCount": 342000, "isLiked": false, "isDisliked": true}}
+        ]}}})), "x");
+        assert_eq!(d.like_count, Some(342000));
+        assert!(!d.is_liked);
+        assert!(d.is_disliked);
+        // Compact title only, no accessibility text.
+        let d = parse_watch_details(&wrap(json!({"videoActions": {"menuRenderer": {"topLevelButtons": [
+            {"segmentedLikeDislikeButtonViewModel": {
+                "likeButtonViewModel": {"likeButtonViewModel": {"toggleButtonViewModel": {"toggleButtonViewModel": {
+                    "defaultButtonViewModel": {"buttonViewModel": {"title": "1.2K"}},
+                    "isToggled": false
+                }}}},
+                "dislikeButtonViewModel": {"dislikeButtonViewModel": {"toggleButtonViewModel": {"toggleButtonViewModel": {"isToggled": true}}}}
+            }}
+        ]}}})), "x");
+        assert_eq!(d.like_count, Some(1200));
+        assert!(d.is_disliked);
+        // No actions at all: count stays unknown, never invented.
+        let d = parse_watch_details(&wrap(json!({"title": {"runs": [{"text": "T"}]}})), "x");
+        assert_eq!(d.like_count, None);
+        assert!(!d.is_liked && !d.is_disliked && !d.is_subscribed);
+    }
+
+    #[test]
+    fn parses_like_state_toggle_and_segmented_renderer_shapes() {
+        let wrap = |primary: Value| json!({"contents": {"twoColumnWatchNextResults": {"results": {"results": {"contents": [
+            {"videoPrimaryInfoRenderer": primary}
+        ]}}}}});
+        // Bare toggleButtonViewModels carrying likeCountText; the
+        // dislike toggle is told apart by its accessibility text.
+        let d = parse_watch_details(&wrap(json!({"videoActions": {"menuRenderer": {"topLevelButtons": [
+            {"toggleButtonViewModel": {"toggleButtonViewModel": {
+                "likeCountText": {"simpleText": "342K"}, "isToggled": true,
+                "defaultButtonViewModel": {"buttonViewModel": {"title": "342K", "accessibilityText": "like this video"}}
+            }}},
+            {"toggleButtonViewModel": {"toggleButtonViewModel": {
+                "isToggled": false,
+                "defaultButtonViewModel": {"buttonViewModel": {"title": "Dislike", "accessibilityText": "dislike this video"}}
+            }}}
+        ]}}})), "x");
+        assert_eq!(d.like_count, Some(342_000));
+        assert!(d.is_liked && !d.is_disliked);
+        // toggleButtonViewModel with numeric likeCount.
+        let d = parse_watch_details(&wrap(json!({"videoActions": {"menuRenderer": {"topLevelButtons": [
+            {"toggleButtonViewModel": {"toggleButtonViewModel": {"likeCount": 1086, "isToggled": false}}}
+        ]}}})), "x");
+        assert_eq!(d.like_count, Some(1086));
+        // Segmented renderer: counts/state scoped per branch, exact
+        // number from accessibility.label; dislike branch first in
+        // the object must not leak into the like side.
+        let d = parse_watch_details(&wrap(json!({"videoActions": {"menuRenderer": {"topLevelButtons": [
+            {"segmentedLikeDislikeButtonRenderer": {
+                "dislikeButton": {"toggleButtonRenderer": {
+                    "isToggled": true,
+                    "defaultText": {"simpleText": "Dislike"},
+                    "accessibility": {"label": "dislike this video along with 999 other people"}
+                }},
+                "likeButton": {"toggleButtonRenderer": {
+                    "isToggled": false,
+                    "defaultText": {"simpleText": "342K"},
+                    "accessibility": {"label": "like this video along with 342,123 other people"}
+                }}
+            }}
+        ]}}})), "x");
+        assert_eq!(d.like_count, Some(342_123));
+        assert!(!d.is_liked && d.is_disliked);
+        // likeStatus on the classic renderer.
+        let d = parse_watch_details(&wrap(json!({"videoActions": {"menuRenderer": {"topLevelButtons": [
+            {"likeButtonRenderer": {"likeCount": "12,345", "likeStatus": "LIKE"}}
+        ]}}})), "x");
+        assert_eq!(d.like_count, Some(12_345));
+        assert!(d.is_liked && !d.is_disliked);
+        // Meta fallbacks: shortViewCount + relativeDateText.
+        let d = parse_watch_details(&wrap(json!({
+            "viewCount": {"videoViewCountRenderer": {"shortViewCount": {"simpleText": "349M views"}}},
+            "relativeDateText": {"simpleText": "2 days ago"}
+        })), "x");
+        assert_eq!(d.view_count, 349_000_000);
+        assert_eq!(d.published_time, "2 days ago");
     }
 
     #[test]

@@ -17,8 +17,6 @@ import { offlineBannerHtml, applyDeArrow } from "./yt-home.js";
 import { renderVideoRow } from "./yt-search.js";
 import { renderVideoCard, renderShortCard, wireHoverPreview } from "./yt-home.js";
 import {
-  skeletonGridPage,
-  skeletonRowsPage,
   skeletonShorts,
   emptyState,
   errorState,
@@ -80,7 +78,7 @@ export function renderLibraryBox(library, section) {
   return (
     `<a class="yt-cat-box" style="--box-tint:${s.tint}" href="#/library?tab=${s.key}" data-library-section="${s.key}">` +
     (cover
-      ? `<span class="yt-cat-box-cover"><img src="${escapeHtml(cover)}" alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer" /><span class="yt-cat-box-badge">${icon(s.iconName, 14)}</span></span>`
+      ? `<span class="yt-cat-box-cover"><img src="${escapeHtml(cover)}" alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer" data-cover-icon="${s.iconName}" /><span class="yt-cat-box-badge">${icon(s.iconName, 14)}</span></span>`
       : `<span class="yt-cat-box-cover yt-cat-box-icon">${icon(s.iconName, 26)}</span>`) +
     `<span class="yt-cat-box-main"><span class="yt-cat-box-name">${escapeHtml(s.label)}</span>` +
     `<span class="yt-cat-box-sub">${escapeHtml(countLabel(n, noun))} · ${escapeHtml(s.hint)}</span></span>` +
@@ -108,7 +106,7 @@ export function renderPlaylistBox(playlist) {
     `<a class="yt-playlist-box" href="#/playlist/${escapeHtml(p.id)}" data-playlist-id="${escapeHtml(p.id)}">` +
     `<span class="yt-playlist-cover">` +
     (thumb
-      ? `<img src="${escapeHtml(thumb)}" alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer" />`
+      ? `<img src="${escapeHtml(thumb)}" alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer" data-cover-empty="1" />`
       : `<span class="yt-card-thumb-empty"></span>`) +
     `<span class="yt-playlist-count">${icon("listView", 14)} ${n ? escapeHtml(countLabel(n, "video")) : "Playlist"}</span>` +
     `</span>` +
@@ -286,7 +284,7 @@ export function renderPlaylistPage(page) {
     `<a class="yt-back-link" href="#/library?tab=playlists">${icon("arrowLeft", 16)} Playlists</a>` +
     `<div class="yt-playlist-head">` +
     (cover
-      ? `<span class="yt-playlist-cover yt-playlist-cover-lg"><img src="${escapeHtml(cover)}" alt="" decoding="async" referrerpolicy="no-referrer" />` +
+      ? `<span class="yt-playlist-cover yt-playlist-cover-lg"><img src="${escapeHtml(cover)}" alt="" decoding="async" referrerpolicy="no-referrer" data-cover-empty="1" />` +
         `<span class="yt-playlist-count">${icon("listView", 14)} ${escapeHtml(countLabel(total, "video"))}</span></span>`
       : "") +
     `<div class="yt-playlist-info"><h1 class="yt-page-title">${escapeHtml(pl.title || "Playlist")}</h1>` +
@@ -417,6 +415,107 @@ export function renderShortsPage(shorts) {
 }
 
 
+
+/* ----------------------------- skeletons ---------------------------- */
+// Exact-geometry page skeletons (audit 2026-12-26): the shared
+// skeletonGridPage thumb renders 277x82 (styles-auth fixed height
+// beats yt.css aspect-ratio) vs the real 277x156, and a grid of
+// cards is the wrong shape for the category boxes / history head
+// anyway, so every page jumped when content landed. Inline
+// geometry keeps title / boxes / search / first row in place; the
+// grey-alpha shimmer reads in both themes.
+const SK_BG = "background:linear-gradient(100deg,rgb(128 128 128/.16) 30%,rgb(128 128 128/.30) 50%,rgb(128 128 128/.16) 70%);background-size:200% 100%";
+const skLine = (w, h = 12, mt = 8) =>
+  `<div class="sk-line" style="width:${w};height:${h}px;margin-top:${mt}px;${SK_BG}"></div>`;
+const skCard = () =>
+  `<div class="yt-card sk" aria-hidden="true">` +
+  `<div class="sk-thumb" style="width:100%;height:auto;aspect-ratio:16/9;border-radius:12px;${SK_BG}"></div>` +
+  `<div style="display:flex;gap:10px;min-height:85px">` +
+  `<div style="width:36px;height:36px;flex:none;border-radius:50%;${SK_BG}"></div>` +
+  `<div style="flex:1;min-width:0">${skLine("92%", 14, 2)}${skLine("70%", 14, 7)}${skLine("45%", 12, 10)}${skLine("55%", 12, 7)}</div>` +
+  `</div></div>`;
+const skGrid = (n = 12) => `<div class="yt-grid">${Array.from({ length: n }, skCard).join("")}</div>`;
+
+/** Library landing skeleton: the five category boxes (90px each). */
+export function skeletonLibraryBoxes() {
+  const box = () =>
+    `<div class="yt-cat-box sk" aria-hidden="true">` +
+    `<span class="yt-cat-box-cover" style="${SK_BG}"></span>` +
+    `<span class="yt-cat-box-main">${skLine("42%", 15, 0)}${skLine("68%", 13, 8)}</span></div>`;
+  return (
+    `<div class="yt-page yt-library" aria-busy="true">` +
+    `<h1 class="yt-page-title">Library</h1>` +
+    `<div class="yt-cat-box-grid">${Array.from({ length: 5 }, box).join("")}</div></div>`
+  );
+}
+
+/** Section skeleton: back link, title, hint, card grid. */
+export function skeletonLibrarySection(sectionKey) {
+  const s = sectionMeta(sectionKey) || LIBRARY_SECTIONS[0];
+  return (
+    `<div class="yt-page yt-library yt-library-section-page" aria-busy="true">` +
+    `<div class="yt-section-head"><a class="yt-back-link" href="#/library">${icon("arrowLeft", 16)} Library</a>` +
+    `<h1 class="yt-page-title">${escapeHtml(s.label)}</h1>` +
+    `<div class="yt-section-hint">${escapeHtml(s.hint)}</div></div>` +
+    skGrid() +
+    `</div>`
+  );
+}
+
+/** History skeleton: title, hint, search pill, group title, grid. */
+export function skeletonHistoryPage() {
+  return (
+    `<div class="yt-page yt-history" aria-busy="true">` +
+    `<div class="yt-section-head"><h1 class="yt-page-title">History</h1>` +
+    `<div class="yt-section-hint">Videos you watched</div></div>` +
+    `<div class="yt-history-search" aria-hidden="true">${icon("search", 16)}${skLine("180px", 12, 0)}</div>` +
+    `<h2 class="yt-history-group-title" aria-hidden="true">${skLine("90px", 21, 0)}</h2>` +
+    skGrid(8) +
+    `</div>`
+  );
+}
+
+/** Playlist skeleton: back link, 320px cover head, numbered rows. */
+export function skeletonPlaylistPage() {
+  const row = (i) =>
+    `<div class="yt-playlist-row sk" aria-hidden="true"><span class="yt-playlist-num">${i + 1}</span>` +
+    `<div class="yt-row-item" style="flex:1;min-width:0">` +
+    `<div class="sk-thumb sk-row-thumb" style="height:auto;${SK_BG}"></div>` +
+    `<div class="yt-row-info" style="flex:1;min-width:0">${skLine("62%", 15, 2)}${skLine("38%", 12, 9)}${skLine("48%", 12, 8)}</div>` +
+    `</div></div>`;
+  return (
+    `<div class="yt-page yt-playlist-page" aria-busy="true">` +
+    `<a class="yt-back-link" href="#/library?tab=playlists">${icon("arrowLeft", 16)} Playlists</a>` +
+    `<div class="yt-playlist-head">` +
+    `<span class="yt-playlist-cover yt-playlist-cover-lg"><span class="yt-card-thumb-empty" style="display:block;${SK_BG}"></span></span>` +
+    `<div class="yt-playlist-info">${skLine("280px", 26, 0)}${skLine("160px", 13, 12)}${skLine("90px", 13, 9)}</div></div>` +
+    `<div class="yt-search-results">${Array.from({ length: 6 }, (_, i) => row(i)).join("")}</div></div>`
+  );
+}
+
+/** A served cover URL can still 404: swap it for the section icon
+ *  (category box) or the empty-thumb plate (playlist), never a
+ *  blank disc/box. Inline onerror is CSP-blocked; mounts wire it. */
+export function wireCoverFallback(root) {
+  root?.querySelectorAll?.("img[data-cover-icon]:not([data-cover-wired]), img[data-cover-empty]:not([data-cover-wired])")
+    .forEach((img) => {
+      img.dataset.coverWired = "1";
+      const swap = () => {
+        if (img.dataset.coverIcon) {
+          const holder = document.createElement("span");
+          holder.innerHTML = icon(img.dataset.coverIcon, 26);
+          img.replaceWith(holder.firstElementChild);
+        } else {
+          const empty = document.createElement("span");
+          empty.className = "yt-card-thumb-empty";
+          img.replaceWith(empty);
+        }
+      };
+      if (img.complete && img.naturalWidth === 0 && img.src) swap();
+      else img.addEventListener("error", swap, { once: true });
+    });
+}
+
 /* ------------------------------- mounts ----------------------------- */
 
 function diskStore() {
@@ -443,6 +542,21 @@ function paintLibraryOffline(root, tab) {
     root.innerHTML = offlineBannerHtml() + renderLibraryPage(lib, tab || "");
   }
   paintPage(root);
+  wireCoverFallback(root);
+  return true;
+}
+/** Cache-first paint from the disk library copy (no skeleton flash
+ *  on revisit). Boxes and section pages only: history's cached
+ *  copy has no dated groups, so its geometry would shift. */
+function paintLibraryCached(root, section) {
+  if (isIncognito()) return false;
+  const lib = readDiskCache(diskStore(), LIBRARY_DISK_KEY);
+  if (!lib) return false;
+  root.innerHTML = section
+    ? renderLibrarySectionPage(section, renderLibraryTab(lib, section))
+    : renderLibraryBoxes(lib);
+  paintPage(root);
+  wireCoverFallback(root);
   return true;
 }
 function paintSubscriptionsOffline(root) {
@@ -513,19 +627,25 @@ export async function mountLibrary(root, deps = {}, tab = "") {
     wireHoverPreview(root, { api, onSave: deps.onSave });
     return;
   }
-  root.innerHTML = skeletonGridPage(section ? sectionMeta(section).label : "Library");
+  const cachedPainted = paintLibraryCached(root, section);
+  if (cachedPainted) wireHoverPreview(root, { api, onSave: deps.onSave });
+  else root.innerHTML = section ? skeletonLibrarySection(section) : skeletonLibraryBoxes();
   try {
     if (!section) {
       const lib = await api.library();
       if (Array.isArray(lib?.playlists)) saveLocalPlaylists(lib.playlists);
       root.innerHTML = renderLibraryBoxes(lib);
+      if (cachedPainted && root.firstElementChild) root.firstElementChild.dataset.pageEntered = "1";
       paintPage(root);
+      wireCoverFallback(root);
       return;
     }
     const page = await fetchSection(api, section);
     if (section === "playlists" && Array.isArray(page.playlists)) saveLocalPlaylists(page.playlists);
     root.innerHTML = renderLibrarySectionPage(section, sectionBody(section, page), { continuation: page.continuation });
+    if (cachedPainted && root.firstElementChild) root.firstElementChild.dataset.pageEntered = "1";
     paintPage(root);
+    wireCoverFallback(root);
     wireHoverPreview(root, { api, onSave: deps.onSave });
     applyDeArrow(root);
     const firstItems = section === "playlists" ? page.playlists || [] : page.videos || [];
@@ -543,11 +663,13 @@ export async function mountLibrary(root, deps = {}, tab = "") {
         section === "playlists" ? renderPlaylistBoxes(items) : items.map((v) => renderVideoCard(v)).join("")
       );
       paintPage(root);
+      wireCoverFallback(root);
       wireHoverPreview(root, { api, onSave: deps.onSave });
       applyDeArrow(root);
     });
   } catch (e) {
     if (isNotSignedIn(e)) signInGate(root, "Sign in to see your library", deps);
+    else if (cachedPainted) toast("Library could not refresh");
     else if (isOfflineError(e) && paintLibraryOffline(root, section)) {
       wireHoverPreview(root, { api, onSave: deps.onSave });
     } else mountError(root, e, () => mountLibrary(root, deps, tab));
@@ -567,7 +689,7 @@ export async function mountHistory(root, deps = {}) {
     wireHoverPreview(root, { api, onSave: deps.onSave });
     return;
   }
-  root.innerHTML = skeletonGridPage("History");
+  root.innerHTML = skeletonHistoryPage();
   try {
     const page = await fetchSection(api, "history");
     let groups = historyGroupsOf(page);
@@ -612,6 +734,11 @@ export async function mountHistory(root, deps = {}) {
             const groupEl = btn.closest(".yt-history-group");
             item?.remove();
             if (groupEl && !groupEl.querySelector(".yt-history-item")) groupEl.remove();
+            if (!root.querySelector(".yt-history-item")) {
+              const holder = root.querySelector("#yt-history-groups");
+              if (holder) holder.innerHTML = emptyState({ iconName: "clock", title: "No watch history yet", sub: "Videos you watch while signed in will show up here." });
+              root.querySelector(".yt-history-search")?.remove();
+            }
             toast("Removed from watch history");
           } catch (e) {
             btn.disabled = false;
@@ -631,8 +758,29 @@ export async function mountHistory(root, deps = {}) {
     wireInfinite(root, pager, (_items, nextPage) => {
       removeTokens = { ...removeTokens, ...(nextPage?.removeTokens || {}) };
       groups = mergeHistoryGroups(groups, historyGroupsOf(nextPage));
+      // Append-only: re-rendering every group replaced every
+      // thumbnail img on each page (flicker + reload). New videos
+      // join their existing group grid; new groups append whole.
       const holder = root.querySelector("#yt-history-groups");
-      if (holder) holder.innerHTML = renderHistoryGroups(groups, removeTokens);
+      if (holder) {
+        const present = new Set([...holder.querySelectorAll("[data-history-id]")].map((el) => el.dataset.historyId));
+        for (const group of historyGroupsOf(nextPage)) {
+          const fresh = (group.videos || []).filter((v) => v?.id && !present.has(v.id));
+          if (!fresh.length) continue;
+          fresh.forEach((v) => present.add(v.id));
+          const section = [...holder.querySelectorAll(".yt-history-group")]
+            .find((el) => el.dataset.historyGroup === (group.title || ""));
+          if (section) {
+            section.querySelector(".yt-grid")?.insertAdjacentHTML(
+              "beforeend", fresh.map((v) => renderHistoryItem(v, removeTokens, false)).join(""));
+          } else {
+            holder.insertAdjacentHTML("beforeend", renderHistoryGroups([{ ...group, videos: fresh }], removeTokens));
+          }
+        }
+        const total = groups.reduce((n, g) => n + g.videos.length, 0);
+        const hint = root.querySelector(".yt-section-hint");
+        if (hint) hint.textContent = `Videos you watched · ${countLabel(total, "video")} loaded`;
+      }
       paintPage(root);
       wireHoverPreview(root, { api, onSave: deps.onSave });
       applyDeArrow(root);
@@ -650,11 +798,12 @@ export async function mountHistory(root, deps = {}) {
 /** Mounts a playlist page with infinite scroll through its items. */
 export async function mountPlaylist(root, playlistId, deps = {}) {
   const api = deps.youtube || window.youtube;
-  root.innerHTML = skeletonRowsPage("Playlist");
+  root.innerHTML = skeletonPlaylistPage();
   try {
     const page = await api.playlist(playlistId);
     root.innerHTML = renderPlaylistPage(page);
     paintPage(root);
+    wireCoverFallback(root);
     let count = (page.videos || []).length;
     const pager = createPager({
       continuation: page.continuation,
@@ -683,7 +832,7 @@ export async function mountSubscriptions(root, deps = {}) {
     wireHoverPreview(root, { api, onSave: deps.onSave });
     return;
   }
-  root.innerHTML = skeletonGridPage("Subscriptions");
+  root.innerHTML = skeletonLibrarySection("history").replace("History", "Subscriptions");
   try {
     const videos = await api.subscriptions();
     // Local channel list for data export (deduped by channel id).

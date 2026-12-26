@@ -15,11 +15,41 @@
 
 import { icon } from "./icons.js";
 import { escapeHtml, formatDuration, state, setSponsorBlock, isIncognito, onIncognitoChange, youtubeQueue } from "./yt-state.js";
-import { attachPlayer, pickQuality, qualityOptions } from "./yt-player.js";
+import { attachPlayer, qualityOptions } from "./yt-player.js";
 
 /* ------------------------------ pure helpers ------------------------------ */
 
 export const IDLE_MS = 1800;
+/* AniFam picture-click delay (player.js): a single click waits this
+   long so a double-click can mean fullscreen instead. */
+export const CLICK_MS = 200;
+
+/* AniFam picture-click rule, with Shihab's 2026-12-26 tightening:
+   a left click on the video NEVER pauses or resumes — pause/resume
+   is Space (and K, AniFam's other key) plus the play button only.
+   The click is the clean-view switch: chrome shown -> hide every
+   control, chrome hidden -> bring it back. AniFam's own code resumes
+   a paused frame on click; that branch is deliberately not ported.
+   Mini keeps AniFam's mini rule: click is play/pause there, the card
+   has no chrome to hide. */
+export function pictureClickAction({ mini = false, chromeHidden = false, ended = false } = {}) {
+  if (mini) return "toggle-play";
+  // Ended is the one exception to AniFam's click rule: there is no
+  // chrome worth toggling over a finished video, the click means
+  // "play it again" (YouTube's replay click).
+  if (ended) return "replay";
+  return chromeHidden ? "show-chrome" : "hide-chrome";
+}
+/** What Space/K means while the auto-next countdown is up. Space is
+ *  pause/resume everywhere else in this player, so at the end it
+ *  replays the finished video; only Enter accepts the next one.
+ *  (Before: Space advanced to the next video — replaying with the
+ *  keyboard was impossible whenever autoplay had a next.) */
+export function countdownKeyAction(code) {
+  if (code === "Enter") return "advance";
+  if (code === "Space" || code === "KeyK") return "replay";
+  return null;
+}
 export const SPEEDS = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2];
 export const ASPECTS = [
   ["fit", "Fit Screen", null],
@@ -56,6 +86,19 @@ export function sponsorCategories(segments) {
   return out;
 }
 
+/** Every SponsorBlock category the Skip box can toggle, in display
+ *  order. Mirrors the fetch list in youtube-core sponsorblock.rs. */
+export const SKIP_CATEGORIES = [
+  ["sponsor", "Sponsor"],
+  ["selfpromo", "Self-promotion"],
+  ["interaction", "Interaction"],
+  ["intro", "Intro"],
+  ["outro", "Outro"],
+  ["preview", "Preview"],
+  ["music_offtopic", "Music off-topic"],
+  ["filler", "Filler"],
+];
+
 /** A segment is skipped when SponsorBlock is on and its category is not muted. */
 export function segmentEnabled(seg, mutedCategories) {
   if (!seg) return false;
@@ -74,18 +117,67 @@ export function queueStep(queue, currentId, dir = 1) {
   return list[at + dir] || null;
 }
 
-const TIMING = /^\s*(?:\d{1,2}:)?\d{2}:\d{2}[.,]\d{3}\s+-->/;
-/** Lifts plain dialogue above the control bar (AniFam liftCues). */
+const TIMING = /^(\s*(?:\d{1,2}:)?\d{2}:\d{2}[.,]\d{3}\s+-->\s*(?:\d{1,2}:)?\d{2}:\d{2}[.,]\d{3})(.*)$/;
+/**
+ * Normalises every cue to centred dialogue above the control bar.
+ * YouTube VTT carries position/align:start/size/region settings
+ * that pin cues bottom-left at the file's own width; keeping them
+ * (the old liftCues only touched setting-free cues) left huge
+ * left-aligned text over the seekbar. All placement settings are
+ * stripped and replaced with one centred placement, and payloads
+ * longer than two lines fold into the second line so a cue never
+ * grows past two lines.
+ */
 export function liftCues(vtt, line = 84) {
-  return String(vtt || "")
-    .split("\n")
-    .map((l) =>
-      TIMING.test(l) && !/\b(?:line|position|region)\s*:/.test(l) ? `${l.trimEnd()} line:${line}%` : l
-    )
-    .join("\n");
+  const at = Math.max(8, Math.min(92, Number(line) || 84));
+  // ",end" anchors the cue box's BOTTOM at the line: top-anchored,
+  // a two-line cue at 84% runs down over the seekbar (measured in
+  // the harness screenshot); bottom-anchored it sits above it.
+  const placement = ` line:${at}%,end position:50% align:center size:84%`;
+  const out = [];
+  let payload = null; // payload lines of the cue being read
+  const flush = () => {
+    if (!payload) return;
+    const lines = payload.filter((l) => l.trim() !== "");
+    if (lines.length > 2) {
+      out.push(lines[0], lines.slice(1).join(" ").replace(/\s+/g, " ").trim());
+    } else {
+      out.push(...payload);
+    }
+    payload = null;
+  };
+  for (const raw of String(vtt || "").split("\n")) {
+    const m = TIMING.exec(raw);
+    if (m) {
+      flush();
+      const kept = (m[2] || "").trim().split(/\s+/).filter(Boolean)
+        .filter((set) => !/^(?:align|position|size|line|region|vertical)\s*:/i.test(set));
+      out.push(m[1].trimEnd() + (kept.length ? ` ${kept.join(" ")}` : "") + placement);
+      payload = [];
+    } else if (payload && raw.trim() !== "") {
+      payload.push(raw);
+    } else {
+      flush();
+      out.push(raw);
+    }
+  }
+  flush();
+  return out.join("\n");
 }
 
-export const SUB_SIZES = [["s", "S", 1.9], ["m", "M", 2.4], ["l", "L", 3], ["xl", "XL", 3.7]];
+/** Subtitle sizes as % of PLAYER height (not viewport: in the
+ *  watch page the player is far shorter than the window, so vh
+ *  sizing doubled the text). M = 3.6% of player height. */
+export const SUB_SIZES = [["s", "S", 3], ["m", "M", 3.6], ["l", "L", 4.4], ["xl", "XL", 5.4]];
+
+/** Cue font size in px for a player `playerHeight` px tall, clamped
+ *  so mini/small players stay readable and fullscreen XL bounded. */
+export function cueFontPx(sizeKey, playerHeight) {
+  const pct = (SUB_SIZES.find((s) => s[0] === sizeKey) || SUB_SIZES[1])[2];
+  const h = Number(playerHeight) || 0;
+  if (!(h > 0)) return 0;
+  return Math.round(Math.max(12, Math.min(64, (h * pct) / 100)) * 10) / 10;
+}
 export const SUB_COLORS = [
   ["white", "White", "#ffffff"], ["yellow", "Yellow", "#ffe14d"],
   ["cyan", "Cyan", "#7ee8ff"], ["green", "Green", "#a6f28f"],
@@ -97,13 +189,19 @@ export const SUB_EDGES = [
 ];
 export const SUB_BGS = [["off", "Off", "transparent"], ["soft", "Box", "rgba(0, 0, 0, 0.55)"], ["solid", "Solid", "#000"]];
 
-export function cueStyleCss(style) {
+export function cueStyleCss(style, playerHeight = 0) {
   const st = style || {};
-  const size = (SUB_SIZES.find((s) => s[0] === st.size) || SUB_SIZES[1])[2];
+  const pct = (SUB_SIZES.find((s) => s[0] === st.size) || SUB_SIZES[1])[2];
+  const px = cueFontPx(st.size, playerHeight);
+  // Measured player height wins; before the first measure, cqh
+  // (the shell is a size container) keeps the same proportion.
+  const size = px > 0 ? `${px}px` : `clamp(12px,${pct}cqh,64px)`;
   const color = (SUB_COLORS.find((s) => s[0] === st.color) || SUB_COLORS[0])[2];
   const edge = (SUB_EDGES.find((s) => s[0] === st.edge) || SUB_EDGES[1])[2];
   const bg = (SUB_BGS.find((s) => s[0] === st.bg) || SUB_BGS[1])[2];
-  return `#video::cue{font-size:${size}vh;color:${color};text-shadow:${edge};background:${bg};}` +
+  return `#video::cue{font-size:${size};color:${color};text-shadow:${edge};background:${bg};` +
+    `font-family:var(--app-font,"DM Sans"),"Segoe UI","Nirmala UI","Noto Sans Bengali","Hind Siliguri","Noto Sans Devanagari",system-ui,sans-serif;` +
+    `line-height:1.35;padding:0.1em 0.45em;border-radius:0.32em;}` +
     `#player-root.mini #video::cue{font-size:12px;}`;
 }
 
@@ -194,7 +292,7 @@ function build() {
   const p = {
     root, video, shell,
     session: null, engine: null, mini: false, pipOut: false,
-    menuOpen: false, openSelect: null, keysOpen: false, subStyleOpen: false,
+    menuOpen: false, openSelect: null, keysOpen: false, subStyleOpen: false, skipOpen: false,
     aspect: ASPECTS.some((a) => a[0] === prefs().aspect) ? prefs().aspect : "fit",
     speed: SPEEDS.includes(prefs().speed) ? prefs().speed : 1,
     ambient: prefs().ambient === true,
@@ -285,6 +383,15 @@ function build() {
       el("button", { class: "p-next-btn", type: "button", onclick: () => cancelAutoNext() }, "Cancel"),
       el("button", { class: "p-next-btn primary", type: "button", onclick: () => advanceAutoNext() }, "Play now")));
   shell.append(p.nextCard);
+  // Ended overlay: one clean Replay button over the finished frame.
+  // Shows whenever the video has ended (countdown or not); any play
+  // or seek away hides it again (paintPlay).
+  p.replayBtn = el("button", { id: "p-replay", class: "p-replay", type: "button",
+    title: "Replay (Space)", "aria-label": "Replay video", hidden: true,
+    onclick: () => replay() },
+    el("span", { class: "p-replay-icon", html: icon("rewind10", 30) }),
+    el("span", { class: "p-replay-label" }, "Replay"));
+  shell.append(p.replayBtn);
 
   p.miniPlayBtn = el("button", { id: "p-mini-play", class: "pbtn", type: "button", title: "Play/Pause (Space)", "aria-label": "Play or pause", html: icon("play", 17), onclick: () => togglePlay() });
   p.miniTitleEl = el("span", { id: "p-mini-title", class: "p-mini-title" });
@@ -311,6 +418,12 @@ function build() {
   p.cueStyle = document.createElement("style");
   document.head.append(p.cueStyle);
   paintCueStyle();
+  // Cue size follows the PLAYER height: re-measure on every player
+  // resize (watch <-> fullscreen <-> mini), never the viewport.
+  if (typeof ResizeObserver !== "undefined" && !p._cueResizeObs) {
+    p._cueResizeObs = new ResizeObserver(() => paintCueStyle());
+    p._cueResizeObs.observe(root);
+  }
   paintAspect();
   root.classList.toggle("ambient-on", p.ambient);
 
@@ -371,19 +484,30 @@ function wireChrome() {
   v.addEventListener("loadedmetadata", () => { $("p-dur").textContent = formatDuration(v.duration); paintMarks(); paintTime(); });
   v.addEventListener("timeupdate", () => { paintTime(); updateSkipPill(); });
   v.addEventListener("progress", () => paintBuffer());
-  v.addEventListener("seeked", () => paintTime());
+  v.addEventListener("seeked", () => { paintTime(); paintPlay(); });
   v.addEventListener("ratechange", () => { p.speed = v.playbackRate; });
   v.addEventListener("ended", () => onEnded());
   v.addEventListener("volumechange", () => paintMute());
 
-  // Click = play/pause, double-click = fullscreen (task rule; mini:
-  // click toggles, double-click restores). Single click waits 200ms
-  // so a double-click never flashes a pause.
+  // AniFam picture click: one click drops every control, the next
+  // brings them back; it never pauses (Space / play button only).
+  // Double-click still means fullscreen, so a single click waits
+  // CLICK_MS to find out. Mini: click is play/pause, double-click
+  // restores — AniFam's mini scope, unchanged.
   let clickTimer = null;
   v.addEventListener("click", () => {
     if (p.mini) { togglePlay(); return; }
     clearTimeout(clickTimer);
-    clickTimer = setTimeout(() => togglePlay(), 200);
+    clickTimer = setTimeout(() => {
+      const action = pictureClickAction({
+        mini: p.mini,
+        ended: v.ended,
+        chromeHidden: root.classList.contains("idle") || root.classList.contains("chrome-hidden"),
+      });
+      if (action === "replay") replay();
+      else if (action === "show-chrome") wake(true);
+      else if (action === "hide-chrome") hideChrome();
+    }, CLICK_MS);
   });
   v.addEventListener("dblclick", () => {
     clearTimeout(clickTimer);
@@ -412,7 +536,11 @@ function wireChrome() {
     if (!p.scrubbing) return;
     p.scrubbing = false;
     track.classList.remove("drag");
+    // Scrubbing after the end means "stay here": the auto-next
+    // countdown must not fire over the position just chosen.
+    if (p.countdown) cancelAutoNext();
     seekTo((seek.value / 1000) * (v.duration || 0));
+    paintPlay();
   };
   seek.addEventListener("change", endScrub);
   seek.addEventListener("pointerup", endScrub);
@@ -476,10 +604,11 @@ function onKey(e) {
     else { sessionBack(); e.preventDefault(); }
     return;
   }
-  if (p.countdown && (e.code === "Space" || e.code === "Enter") &&
+  if (p.countdown && countdownKeyAction(e.code) &&
       !e.ctrlKey && !e.metaKey && !e.altKey && !p.nextCard.contains(e.target) && !isField(e.target)) {
     e.preventDefault();
-    advanceAutoNext();
+    if (countdownKeyAction(e.code) === "advance") advanceAutoNext();
+    else replay();
     return;
   }
   if (isField(e.target) || e.ctrlKey || e.metaKey || e.altKey) return;
@@ -501,6 +630,10 @@ function onKey(e) {
   }
 }
 function isField(t) {
+  // Range inputs (seekbar #p-seek, volume #p-vol) keep focus after
+  // a click; they are player controls, not text fields — treating
+  // them as fields killed Space/arrows/J/L until clicking away.
+  if (t && t.tagName === "INPUT" && t.type === "range") return false;
   return t && (t.tagName === "INPUT" || t.tagName === "SELECT" || t.tagName === "TEXTAREA" || t.isContentEditable);
 }
 
@@ -508,8 +641,23 @@ function isField(t) {
 
 function togglePlay() {
   const v = P.video;
-  if (v.paused || v.ended) v.play().catch(() => {});
+  if (v.ended) { replay(); return; }
+  if (v.paused) v.play().catch(() => {});
   else v.pause();
+}
+/** Replay the finished video from 0, cleanly: the auto-next
+ *  countdown is cancelled first (queue current restored), the
+ *  engine seeks video AND separate audio together (a bare
+ *  video.play() after ended leaves the audio element at the end
+ *  fighting the sync loop), chrome wakes, no second stream. */
+function replay() {
+  const p = P;
+  if (!p?.video) return;
+  if (p.countdown) cancelAutoNext();
+  seekTo(0);
+  paintPlay();
+  wake(true);
+  p.video.play().catch(() => {});
 }
 function seekTo(t) {
   if (!Number.isFinite(t)) return;
@@ -519,7 +667,9 @@ function seekTo(t) {
 }
 function nudge(delta) {
   const v = P.video;
+  if (P.countdown) cancelAutoNext(); // seeking = staying on this video
   seekTo(Math.max(0, Math.min(v.duration || Infinity, (v.currentTime || 0) + delta)));
+  paintPlay();
   const flash = delta < 0 ? $("p-flash-l") : $("p-flash-r");
   flash.textContent = delta < 0 ? "-10s" : "+10s";
   flash.classList.remove("go");
@@ -561,6 +711,10 @@ function paintPlay() {
   $("p-play").innerHTML = icon(paused ? "play" : "pause", 17);
   P.miniPlayBtn.innerHTML = icon(paused ? "play" : "pause", 17);
   P.root.classList.toggle("playing", !paused);
+  // Ended overlay follows the element, not a flag: play, replay and
+  // seek-away all clear `ended`, so the button can never stick.
+  P.root.classList.toggle("ended", !!P.video.ended);
+  if (P.replayBtn) P.replayBtn.hidden = !P.video.ended || P.mini;
 }
 function paintMute() {
   const v = P.video;
@@ -577,7 +731,7 @@ function toast(msg, ms = 3200) {
 }
 function wake(hold) {
   const p = P;
-  p.root.classList.remove("idle");
+  p.root.classList.remove("idle", "chrome-hidden");
   p._lastWake = performance.now();
   if (p.mini || hold || p._overChrome || p.video.paused) {
     clearTimeout(p._idle);
@@ -592,6 +746,17 @@ function wake(hold) {
     if (!p.video.paused && !p.menuOpen && !p._overChrome && !p.mini) p.root.classList.add("idle");
   };
   p._idle = setTimeout(tick, IDLE_MS);
+}
+/* AniFam _hideChrome: clear the idle timer and drop the chrome now.
+   chrome-hidden rides along so a click-hide takes ALL chrome (top
+   row, back chip, seekbar, buttons) — the idle timer alone keeps
+   the back chip as the way out. Any wake (mouse move, click, pause)
+   removes both classes. */
+function hideChrome() {
+  const p = P;
+  clearTimeout(p._idle);
+  p._idle = null;
+  p.root.classList.add("idle", "chrome-hidden");
 }
 function shellSwitching(on) { P.shell.classList.toggle("switching", !!on); }
 
@@ -787,14 +952,22 @@ function updateSkipPill() {
 
 /* ------------------------------ captions ------------------------------ */
 
-function paintCueStyle() { P.cueStyle.textContent = cueStyleCss(P.subStyle); }
+function paintCueStyle() {
+  const h = P.root?.clientHeight || P.video?.clientHeight || 0;
+  P.cueStyle.textContent = cueStyleCss(P.subStyle, h);
+}
 function paintCc() {
-  const on = P.captionsOn && P.captionIndex >= 0;
+  const has = !!P.session?.subtitles?.length;
+  const on = has && P.captionsOn && P.captionIndex >= 0;
   $("p-subs").innerHTML = CC_SVG(on);
   $("p-subs").classList.toggle("on", on);
-  $("p-subs").title = P.session?.subtitles?.length ? "Subtitles (C)" : "No subtitles for this video";
+  $("p-subs").classList.toggle("unavailable", !has);
+  $("p-subs").setAttribute("aria-pressed", String(on));
+  $("p-subs").setAttribute("aria-disabled", String(!has));
+  $("p-subs").title = has ? "Subtitles (C)" : "No subtitles for this video";
 }
 async function applyCaptions() {
+  paintCc(); // CC button syncs with the toggle at once, not after fetch
   const subs = P.session?.subtitles || [];
   const gen = (P._captionGen = (P._captionGen || 0) + 1);
   if (!P.captionsOn || P.captionIndex < 0 || !subs[P.captionIndex]) {
@@ -836,7 +1009,16 @@ async function applyCaptions() {
   track.label = sub.name || sub.languageCode || "Subtitles";
   track.srclang = sub.languageCode || "en";
   track.dataset.ytCc = "1";
-  track.addEventListener("error", () => toast("Subtitles could not be loaded for this video", 3600));
+  track.addEventListener("error", () => {
+    toast("Subtitles could not be loaded for this video", 3600);
+    if (P.captionTrack === track) {
+      P.captionsOn = false;
+      P._captionKey = null;
+      savePrefs({ captionsOn: false });
+      paintCc();
+      if (P.menuOpen) paintMenu();
+    }
+  });
   track.src = src;
   P.video.append(track);
   P.captionTrack = track;
@@ -846,10 +1028,19 @@ async function applyCaptions() {
 }
 function pickCaptionIndex(subs) {
   if (!subs?.length) return -1;
-  const byLang = subs.findIndex((s) => s.languageCode === P.captionLang);
+  // Remembered language, but never an auto-translated variant of it
+  // when the original track exists.
+  const byLang = subs.findIndex(
+    (s) => s.languageCode === P.captionLang && s.kind !== "asr-translated");
   if (byLang >= 0) return byLang;
   const def = subs.findIndex((s) => s.isDefault);
-  return def >= 0 ? def : 0;
+  if (def >= 0) return def;
+  // Manual first, then auto-generated (ASR-only is the common
+  // case), translations only when nothing else exists.
+  const manual = subs.findIndex((s) => !s.isAutoGenerated && s.kind !== "asr");
+  if (manual >= 0) return manual;
+  const asr = subs.findIndex((s) => s.kind === "asr");
+  return asr >= 0 ? asr : 0;
 }
 function toggleCaptions() {
   const subs = P.session?.subtitles || [];
@@ -862,6 +1053,14 @@ function toggleCaptions() {
   if (P.menuOpen) paintMenu();
 }
 function selectCaption(index) {
+  const subs = P.session?.subtitles || [];
+  if (index >= 0 && !subs[index]) {
+    // No such track (e.g. this video has no subtitles): say so,
+    // never flip into a fake "on" state.
+    toast("No subtitles for this video", 2400);
+    paintCc();
+    return;
+  }
   P.captionIndex = index;
   P.captionsOn = index >= 0;
   if (index >= 0) P.captionLang = P.session.subtitles[index]?.languageCode || "";
@@ -917,7 +1116,7 @@ function sampleAmbient() {
 function openMenu() {
   P.menuOpen = true;
   $("p-menu").hidden = false;
-  P.root.classList.remove("idle");
+  P.root.classList.remove("idle", "chrome-hidden");
   paintMenu();
 }
 function closeMenu() {
@@ -940,7 +1139,7 @@ function field(label, chips) {
     el("span", { class: "pm-field-label" }, label),
     el("div", { class: "pm-chips" }, chips));
 }
-function selectField(label, key, options) {
+function selectField(label, key, options, currentLabel = null) {
   const open = P.openSelect === key;
   const current = options.find((o) => o.active) || options[0];
   const menu = el("div", { class: "pm-list pm-lang-menu pm-select-menu", role: "listbox", hidden: !open },
@@ -957,7 +1156,7 @@ function selectField(label, key, options) {
         class: "pm-lang-btn" + (open ? " on" : ""), type: "button",
         "aria-haspopup": "listbox", "aria-expanded": String(open), title: label,
         onclick: () => { P.openSelect = open ? null : key; paintMenu(); },
-      }, el("span", { class: "pm-lang-name" }, current?.label || ""),
+      }, el("span", { class: "pm-lang-name" }, currentLabel ?? current?.label ?? ""),
          el("span", { class: "pm-lang-chev", html: icon("chevronDown", 14) })),
       menu));
 }
@@ -980,7 +1179,12 @@ function paintMenu() {
   const speedField = selectField("Speed", "speed",
     SPEEDS.map((sp) => ({ label: `${sp}x`, active: P.speed === sp, onclick: () => setSpeed(sp) })));
   const qOpts = qualityOptions(s.streams);
-  const currentHeight = P.engine?.height || (pickQuality(s.streams, state.maxHeight) || {}).height || 0;
+  // The label follows the stream actually playing (engine height),
+  // never the cap pick: Auto starts under the cap and may downshift,
+  // and showing the cap there was the "720p" that looked like 480p.
+  // No engine height yet (attaching / HLS ABR) reads "Auto".
+  const currentHeight = P.engine?.height || 0;
+  const truthLine = P.engine?.truthLine ? P.engine.truthLine() : "";
   const qualityField = qOpts.length
     ? selectField("Quality", "quality", qOpts.map((o) => ({
         label: o.label,
@@ -990,7 +1194,10 @@ function paintMenu() {
           await P.engine?.setQuality(o.value);
           paintMenu();
         },
-      })))
+      })), currentHeight ? null : "Auto")
+    : null;
+  const qualityNote = truthLine
+    ? el("div", { class: "pm-empty pm-quality-note" }, truthLine)
     : null;
 
   const subs = s.subtitles || [];
@@ -1013,10 +1220,15 @@ function paintMenu() {
          el("span", { class: "pm-lang-chev", html: icon("chevronDown", 14) })),
       menu);
   }
-  const subsRow = el("div", { class: "pm-field pm-subs-row", "data-group": "subs" },
+  const subsRow = el("div", {
+      class: "pm-field pm-subs-row" + (subs.length ? "" : " pm-subs-unavailable"),
+      "data-group": "subs",
+      title: subs.length ? null : "No subtitles for this video",
+      "aria-disabled": subs.length ? null : "true",
+    },
     el("span", { class: "pm-field-label" }, "Subtitles"),
     el("div", { class: "pm-chips pm-subs-toggle" },
-      chip("Off", !subsOn, () => { selectCaption(-1); paintMenu(); }),
+      chip("Off", !subsOn, () => { selectCaption(-1); paintMenu(); }, !subs.length),
       chip("On", subsOn, () => { selectCaption(pickCaptionIndex(subs)); paintMenu(); }, !subs.length)),
     langSelect);
   const subsNote = !subs.length ? el("div", { class: "pm-empty pm-subs-note" }, "No subtitles for this video") : null;
@@ -1027,14 +1239,40 @@ function paintMenu() {
     el("div", { class: "pm-chips pm-subs-toggle" },
       chip("Off", !state.sponsorBlock, () => setSponsor(false)),
       chip("On", !!state.sponsorBlock, () => setSponsor(true))));
-  const sbCats = cats.length && state.sponsorBlock
-    ? field("Skip", cats.map((c) => chip(c, !P.mutedCats.includes(c), () => {
-        P.mutedCats = P.mutedCats.includes(c) ? P.mutedCats.filter((x) => x !== c) : [...P.mutedCats, c];
-        savePrefs({ sbMuted: P.mutedCats });
-        paintMenu();
-      })))
+  // Skip box: collapsed like Keyboard shortcuts, expands to one
+  // Off/On row per category. The old single chip row overflowed
+  // the sheet (music_offtopic cut off at the edge).
+  const skipOnCount = SKIP_CATEGORIES.filter(([c]) => !P.mutedCats.includes(c)).length;
+  const sbCats = state.sponsorBlock
+    ? el("div", { class: "pm-skip" },
+        el("button", {
+          class: "pm-more" + (P.skipOpen ? " on" : ""), type: "button",
+          "aria-expanded": String(P.skipOpen),
+          onclick: () => { P.skipOpen = !P.skipOpen; paintMenu(); },
+        }, el("span", {}, "Skip"),
+           el("span", { class: "pm-skip-count" }, `${skipOnCount} of ${SKIP_CATEGORIES.length} on`),
+           el("span", { class: "pm-more-ico", html: icon("chevronDown", 16) })),
+        P.skipOpen
+          ? el("div", { class: "pm-skip-body" },
+              SKIP_CATEGORIES.map(([c, label]) => {
+                const on = !P.mutedCats.includes(c);
+                const set = (want) => {
+                  P.mutedCats = want
+                    ? P.mutedCats.filter((x) => x !== c)
+                    : [...new Set([...P.mutedCats, c])];
+                  savePrefs({ sbMuted: P.mutedCats });
+                  paintMenu();
+                };
+                return el("div", { class: "pm-field pm-skip-row", "data-skip-cat": c },
+                  el("span", { class: "pm-field-label" }, label),
+                  el("div", { class: "pm-chips pm-subs-toggle" },
+                    chip("Off", !on, () => set(false)),
+                    chip("On", on, () => set(true))));
+              }))
+          : null)
     : null;
-  const sbNote = !cats.length ? el("div", { class: "pm-empty pm-subs-note" }, "No sponsor segments on this video") : null;
+  const sbNote = state.sponsorBlock && !cats.length
+    ? el("div", { class: "pm-empty pm-subs-note" }, "No sponsor segments on this video") : null;
 
   const ambientRow = el("div", { class: "pm-ambient-row" },
     el("div", { class: "pm-field" },
@@ -1050,7 +1288,7 @@ function paintMenu() {
         chip("On", P.seekPreview, () => { P.seekPreview = true; savePrefs({ seekPreview: true }); paintMenu(); }))));
 
   const groups = [
-    group("play", null, speedField, qualityField, subsRow, subsNote, sbRow, sbCats, sbNote, ambientRow, previewRow),
+    group("play", null, speedField, qualityField, qualityNote, subsRow, subsNote, sbRow, sbCats, sbNote, ambientRow, previewRow),
     subsOn && subs.length ? subStyleGroup() : null,
     group("keys", null, keysToggle(), P.keysOpen ? keysGuide() : null),
   ].filter(Boolean);
@@ -1162,8 +1400,7 @@ function stepQueue(dir) {
       return;
     }
     if (queued && queued.id === s.videoId && dir > 0) {
-      seekTo(0); // repeat one
-      P.video.play().catch(() => {});
+      replay(); // repeat one
       return;
     }
   }
@@ -1176,6 +1413,8 @@ function onEnded() {
   const s = P.session;
   if (!s) return;
   s.onEnded?.();
+  paintPlay();
+  wake(true);
   const q = youtubeQueue.getState();
   if (q.items.some((i) => i.id === s.videoId)) {
     youtubeQueue.setCurrent(s.videoId);
@@ -1188,8 +1427,7 @@ function onEnded() {
         : youtubeQueue.peekNext();
     if (queued) {
       if (queued.id === s.videoId) {
-        seekTo(0); // repeat one
-        P.video.play().catch(() => {});
+        replay(); // repeat one
       } else if (s.autoplayNext !== false) {
         showAutoNext(queued);
       }
@@ -1264,7 +1502,7 @@ export function enterMini() {
   stopPreview();
   p.mini = true;
   if (p.session) p.session.startAt = p.video.currentTime || p.session.startAt || 0;
-  p.root.classList.remove("idle", "clean", "watch-page");
+  p.root.classList.remove("idle", "chrome-hidden", "clean", "watch-page");
   p.root.classList.add("mini");
   document.body.append(p.root);
   p.root.hidden = false;
@@ -1590,7 +1828,7 @@ export async function openSession(session, slot) {
     p.root.classList.add("watch-page");
     p.root.hidden = false;
   }
-  p.root.classList.remove("idle", "clean");
+  p.root.classList.remove("idle", "chrome-hidden", "clean");
   paintTitles();
   paintCc();
   paintMarks();
@@ -1616,6 +1854,9 @@ export async function openSession(session, slot) {
     onSponsorSkip: (seg) => toast(`Skipped ${seg.category} segment`, 3400),
     onStatus: (text) => { if (text) loadStageShow(text); },
     onEnded: () => { /* chrome's own ended listener runs the queue */ },
+    // Ramp/downshift/resize landed: an open settings menu must not
+    // keep showing the previous quality.
+    onQualityChange: () => { if (p.menuOpen) paintMenu(); },
     onExpired: () => recoverPlayback(session, slot, api, false),
     onError: (e) => recoverPlayback(session, slot, api, false, e),
   });
@@ -1627,7 +1868,13 @@ export async function openSession(session, slot) {
     else p.video.addEventListener("loadedmetadata", seek, { once: true });
   }
   if (session.resumePlay === false) p.video.pause();
-  else if (session.resumePlay === true) p.video.play().catch(() => {});
+  else if (p.video.paused && !p.video.ended) {
+    // A fresh session (incl. auto-next after ended) must actually
+    // play: attachPlayer's own tryPlay rides loadedmetadata / MSE
+    // first-append, and a missed one left the next video sitting
+    // paused on its poster. Explicit play here is idempotent.
+    p.video.play().catch(() => {});
+  }
   applyCaptions();
   paintPlay();
   paintMarks();
@@ -1667,7 +1914,7 @@ export function closeSession() {
   if (p.engine) { p.engine.stop(); p.engine = null; }
   p.session = null;
   p.mini = false;
-  p.root.classList.remove("mini", "idle", "clean", "watch-page", "countdown");
+  p.root.classList.remove("mini", "idle", "chrome-hidden", "clean", "watch-page", "countdown");
   p.miniBar.hidden = true;
   p.miniUpNextEl.hidden = true;
   clearMiniPos();
