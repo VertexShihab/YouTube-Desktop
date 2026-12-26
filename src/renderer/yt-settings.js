@@ -56,7 +56,7 @@ const PAGES = [
   { key: "account", label: "Account", iconName: "user", hint: "Google sign-in" },
   { key: "data", label: "My data", iconName: "download", hint: "Backup and diagnostics" },
   { key: "shortcuts", label: "Shortcuts", iconName: "keyboard", hint: "Keyboard shortcuts" },
-  { key: "about", label: "About", iconName: "info", hint: "Version and diagnostics" },
+  { key: "about", label: "About", iconName: "info", hint: "Version, updates and links" },
 ];
 
 /** Search index over every settings row. */
@@ -85,7 +85,7 @@ export const SETTINGS_INDEX = [
   { page: "data", label: "Export subscriptions and history", hint: "data json queue playlists import" },
   { page: "data", label: "Import subscriptions and history", hint: "data json queue playlists export" },
   { page: "about", label: "Check for updates", hint: "version github release whats new" },
-  { page: "about", label: "About", hint: "version probe diagnostics" },
+  { page: "about", label: "About", hint: "version github releases tauri rust" },
 ];
 
 const row = (title, hint, control, cls = "") =>
@@ -213,23 +213,18 @@ export function renderDownloadsSection(dataDir) {
   );
 }
 
-/** The About section with the APK probe report. */
+/** The About section: this app only — name, version, updates,
+ *  what it does, tech, links, collapsed startup diagnostics. */
 export function renderAboutSection(report, appVersion, extra = {}) {
-  const r = report || {};
-  const lines = [
-    ["App version", appVersion || ""],
-    ["APK probed", `${r.apkFile || ""}`],
-    ["APK package", r.apkPackage || ""],
-    ["APK version", r.apkVersion || ""],
-    ["APK version code", String(r.apkVersionCode || "")],
-    ["Android SDK (min/target/compile)", `${r.apkMinSdk || ""} / ${r.apkTargetSdk || ""} / ${r.apkCompileSdk || ""}`],
-    ["ANDROID client", `${r.androidClientName || ""} (id ${r.androidClientHeaderId || ""}, v${r.androidClientVersion || ""})`],
-    ["ANDROID user agent", r.androidUserAgent || ""],
-    ["VISIONOS client", `${r.visionosClientName || ""} (id ${r.visionosClientHeaderId || ""}, v${r.visionosClientVersion || ""})`],
-    ["WEB / TV client ids", `${r.webClientHeaderId || ""} / ${r.tvClientHeaderId || ""} (v${r.tvClientVersion || ""})`],
-    ["Ad-hiding patches mirrored", (r.adPatchKeys || []).join(", ")],
-    ["Spoof video streams (APK default)", r.spoofClientTypeDefault || ""],
-    ["Probed on", r.probedOn || ""],
+  const features = [
+    ["Home, Shorts, Subscriptions, Library", "Your signed-in feed, unlimited Shorts, playlists, history and downloads."],
+    ["Player", "VP9 quality with H.264 fallback, SponsorBlock, subtitles and auto-captions, chapters, queue, mini player and picture-in-picture."],
+    ["Account", "Google sign-in with channel switching, likes, comments and subscriptions."],
+  ];
+  const info = [
+    ["Built with", "Tauri and Rust"],
+    ["Platform", "Windows"],
+    ["Updates", "GitHub releases, checked on launch"],
   ];
   return (
     `<section class="stg-section"><div class="stg-section-head"><h3>About</h3></div>` +
@@ -238,19 +233,34 @@ export function renderAboutSection(report, appVersion, extra = {}) {
     `<span class="pf-sw-text"><b>YouTube</b><em>Version ${escapeHtml(appVersion || "")}</em></span></div>` +
     `<div class="stg-divider"></div>` +
     row(
-      "Check for updates",
-      "Checks GitHub releases for a newer YouTube. Updates are checked automatically on launch; nothing is installed without you.",
-      `<button type="button" class="btn" id="yt-check-update">Check for updates</button>`
+      "A desktop YouTube client for Windows",
+      "Watch videos and Shorts in a native app shell with your own account, feed and history. Not affiliated with YouTube or Google.",
+      ""
     ) +
     `<div class="stg-divider"></div>` +
+    row(
+      "Check for updates",
+      "Checks GitHub releases for a newer YouTube. Nothing is installed without you.",
+      `<button type="button" class="btn" id="yt-check-update">Check for updates</button>`
+    ) +
+    `</div>` +
+    `<div class="stg-card">` +
+    features.map(([t, h], i) => (i ? `<div class="stg-divider"></div>` : "") + row(t, h, "")).join("") +
+    `</div>` +
+    `<div class="stg-card">` +
     `<table class="yt-probe-table">` +
-    lines.map(([k, v]) => `<tr><th>${escapeHtml(k)}</th><td>${escapeHtml(v)}</td></tr>`).join("") +
-    `</table></div>` +
+    info.map(([k, v]) => `<tr><th>${escapeHtml(k)}</th><td>${escapeHtml(v)}</td></tr>`).join("") +
+    `</table>` +
+    `<div class="stg-divider"></div>` +
+    row("GitHub", "Source code and issues.", `<a class="btn" href="https://github.com/VertexShihab/YouTube" target="_blank" rel="noreferrer">Open GitHub</a>`) +
+    `<div class="stg-divider"></div>` +
+    row("Releases", "Download the latest installer and read what's new.", `<a class="btn" href="https://github.com/VertexShihab/YouTube/releases" target="_blank" rel="noreferrer">Open releases</a>`) +
+    `</div>` +
     ((extra.startupMarks || []).length
-      ? `<div class="stg-card yt-startup-marks"><div class="stg-row"><span class="pf-sw-text"><b>Startup timing</b><em>Milliseconds from launch, for diagnostics.</em></span></div>` +
+      ? `<div class="stg-card yt-startup-marks"><details><summary class="stg-row"><span class="pf-sw-text"><b>Diagnostics</b><em>Startup timing, milliseconds from launch.</em></span></summary>` +
         `<table class="yt-probe-table">` +
         extra.startupMarks.map((m) => `<tr><th>${escapeHtml(m.name)}</th><td>${escapeHtml(String(m.ms))} ms</td></tr>`).join("") +
-        `</table></div>`
+        `</table></details></div>`
       : "") +
     `</section>`
   );
@@ -466,7 +476,6 @@ export async function openSettings(deps = {}, startPage = "appearance") {
   const api = deps.youtube || window.youtube;
   const state = deps.state || {};
   let status = { signedIn: false };
-  let report = {};
   let dataDir = {};
   let appVersion = "";
   try { status = await api.status(); } catch { /* ignore */ }
@@ -474,7 +483,6 @@ export async function openSettings(deps = {}, startPage = "appearance") {
   if (status.signedIn && api.account) {
     try { account = await api.account(); } catch { /* name falls back */ }
   }
-  try { report = await api.probeReport(); } catch { /* ignore */ }
   try { dataDir = await api.dataDir(); } catch { /* ignore */ }
   if (deps.appVersion) {
     try { appVersion = await deps.appVersion(); } catch { /* ignore */ }
@@ -548,7 +556,7 @@ export async function openSettings(deps = {}, startPage = "appearance") {
       case "shortcuts":
         return renderShortcutsPage();
       case "about":
-        return renderAboutSection(report, appVersion, { startupMarks: getStartupMarks() });
+        return renderAboutSection(null, appVersion, { startupMarks: getStartupMarks() });
       default:
         return "";
     }

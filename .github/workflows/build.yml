@@ -78,6 +78,9 @@ jobs:
               resolve from cache.
             - The quality menu truth line now shows the vp9 codec
               when a VP9 stream is actually playing.
+            - About page cleaned up: it now shows this app only
+              (version, updates, features, GitHub links), with
+              startup diagnostics collapsed.
 
             ## Honest notes
             - Sign-in uses YouTube's unofficial web API. It may
