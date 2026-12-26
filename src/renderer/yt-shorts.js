@@ -169,21 +169,72 @@ export function indexForKey(key, current, count) {
 
 /* ----------------------------- render ----------------------------- */
 
-function posterUrl(item) {
-  const thumb = bestThumbnail(item.thumbnails, 720);
-  if (thumb) return thumb;
-  return item.id ? `https://i.ytimg.com/vi/${item.id}/oardefault.jpg` : "";
+/** Poster candidates, best first: a real portrait backend thumb,
+ *  else the derived portrait ytimg chain (sardefault on recent
+ *  Shorts, oardefault on older — each 404s when the other exists),
+ *  then landscape. A landscape backend thumb must not win over
+ *  the portrait chain: cover-cropping it was the blurred-bars /
+ *  black-stage look, and a 404 placeholder left the stage black
+ *  for seconds because only oardefault had a fallback. */
+export function posterCandidates(item) {
+  const it = normalizeShort(item);
+  const out = [];
+  const push = (u) => { if (u && !out.includes(u)) out.push(u); };
+  const portrait = (it.thumbnails || [])
+    .filter((t) => t?.url && (t.height || 0) > (t.width || 0))
+    .sort((a, b) => (b.height || 0) - (a.height || 0));
+  for (const t of portrait) push(t.url);
+  if (/^[\w-]{1,20}$/.test(it.id)) {
+    for (const name of ["sardefault", "oardefault", "hq720", "hqdefault"]) {
+      push(`https://i.ytimg.com/vi/${it.id}/${name}.jpg`);
+    }
+  }
+  push(bestThumbnail(it.thumbnails, 720));
+  return out;
 }
 
-/** oardefault (portrait original) 404s for some ids; hqdefault is
- *  the always-there fallback, then hide rather than show a broken
- *  image over the stage. */
+export function posterUrl(item) {
+  return posterCandidates(item)[0] || "";
+}
+
+/** Advance a poster img through its candidate chain on error or
+ *  on ytimg's 120x90 missing-variant placeholder load. */
 function wirePosterFallback(img, id) {
   if (!img || !id) return;
-  img.addEventListener("error", () => {
-    if (img.src.includes("oardefault")) img.src = `https://i.ytimg.com/vi/${id}/hqdefault.jpg`;
-    else img.style.visibility = "hidden";
+  const advance = () => {
+    const chain = (img.dataset.posterChain || "").split("|").filter(Boolean);
+    const next = chain.shift();
+    if (!next) { img.style.visibility = "hidden"; return; }
+    img.dataset.posterChain = chain.join("|");
+    img.src = next;
+  };
+  img.addEventListener("error", advance);
+  img.addEventListener("load", () => {
+    if (img.naturalWidth > 0 && img.naturalWidth <= 160 && img.naturalHeight <= 120) advance();
   });
+}
+
+/** Baked letterbox bands (blurred red/black bars inside a 9:16
+ *  frame): given per-row luminance variance top-to-bottom, find
+ *  the low-detail band at each edge. Returns the transform scale
+ *  that crops both bands, or 1 when there are none. Pure. */
+export function cropScaleFromRowVariance(variances) {
+  const rows = Array.isArray(variances) ? variances : [];
+  if (rows.length < 16) return 1;
+  const mid = rows.slice(Math.floor(rows.length * 0.35), Math.ceil(rows.length * 0.65));
+  const midVar = mid.reduce((a, b) => a + b, 0) / Math.max(1, mid.length);
+  if (!(midVar > 0)) return 1;
+  const low = (v) => v < midVar * 0.18;
+  let top = 0;
+  while (top < rows.length * 0.3 && low(rows[top])) top++;
+  let bottom = 0;
+  while (bottom < rows.length * 0.3 && low(rows[rows.length - 1 - bottom])) bottom++;
+  const topFrac = top / rows.length;
+  const bottomFrac = bottom / rows.length;
+  if (topFrac < 0.06 && bottomFrac < 0.06) return 1;
+  const keep = 1 - topFrac - bottomFrac;
+  if (keep < 0.55) return 1;
+  return Math.min(1.65, 1 / keep);
 }
 
 export function avatarHtml(item, cls = "yt-short-ava") {
@@ -211,7 +262,7 @@ export function renderShortSlide(item, { active = false, eager = active } = {}) 
     `<section class="yt-short-slide loading${active ? " active" : ""}" data-short-id="${escapeHtml(it.id)}" aria-label="${escapeHtml(it.title || "Short")}">` +
     `<div class="yt-short-stage">` +
     (posterUrl(it)
-      ? `<img class="yt-short-poster" src="${escapeHtml(posterUrl(it))}" alt="" referrerpolicy="no-referrer" decoding="async" loading="${eager ? "eager" : "lazy"}"${eager ? ' fetchpriority="high"' : ""} />`
+      ? `<img class="yt-short-poster" src="${escapeHtml(posterUrl(it))}" data-poster-chain="${escapeHtml(posterCandidates(it).slice(1).join("|"))}" alt="" referrerpolicy="no-referrer" decoding="async" loading="${eager ? "eager" : "lazy"}"${eager ? ' fetchpriority="high"' : ""} />`
       : "") +
     `<video class="yt-short-video" playsinline loop preload="none" ${posterUrl(it) ? `poster="${escapeHtml(posterUrl(it))}"` : ""}></video>` +
     `<div class="yt-short-spinner" role="status" aria-label="Loading Short"></div>` +
@@ -299,7 +350,7 @@ export async function mountShortsPlayer(root, deps = {}) {
   root.innerHTML =
     `<div class="yt-shorts-player yt-shorts-loading"><div class="yt-short-stage">` +
     (seedPoster
-      ? `<img class="yt-short-poster" src="${escapeHtml(seedPoster)}" alt="" referrerpolicy="no-referrer" fetchpriority="high" />`
+      ? `<img class="yt-short-poster" src="${escapeHtml(seedPoster)}" data-poster-chain="${escapeHtml(posterCandidates({ id: seedId }).slice(1).join("|"))}" alt="" referrerpolicy="no-referrer" fetchpriority="high" />`
       : "") +
     `<div class="yt-short-spinner" role="status" aria-label="Loading Shorts"></div></div></div>`;
   wirePosterFallback(root.querySelector(".yt-short-poster"), seedId);
@@ -419,7 +470,13 @@ export async function mountShortsPlayer(root, deps = {}) {
     }
     const poster = slide.querySelector(".yt-short-poster");
     const url = posterUrl(item);
-    if (poster && url && poster.getAttribute("src") !== url) { poster.style.visibility = ""; poster.src = url; }
+    if (poster && url && poster.getAttribute("src") !== url) {
+      poster.style.visibility = "";
+      poster.dataset.posterChain = posterCandidates(item).slice(1).join("|");
+      poster.src = url;
+      const vid = slide.querySelector(".yt-short-video");
+      if (vid) vid.poster = url;
+    }
   }
 
   function ensureWatch(item) {
@@ -618,10 +675,11 @@ export async function mountShortsPlayer(root, deps = {}) {
     // Preload the next Short: payload + stream buffered (preload=
     // auto in attach) + poster eager, so scroll-to-next paints a
     // poster/spinner instantly and usually plays from buffer.
-    if (items[next + 1]) {
-      const nextPoster = slideAt(next + 1)?.querySelector(".yt-short-poster");
+    for (const k of [next + 1, next + 2]) {
+      if (!items[k]) continue;
+      const nextPoster = slideAt(k)?.querySelector(".yt-short-poster");
       if (nextPoster) { nextPoster.loading = "eager"; nextPoster.fetchPriority = "high"; }
-      attach(next + 1, { preloadOnly: true });
+      attach(k, { preloadOnly: true });
     }
     if (next >= items.length - 3) loadMore();
     if (commentsOpen && changed) openComments();
@@ -813,6 +871,36 @@ export async function mountShortsPlayer(root, deps = {}) {
     }
   });
 
+  // Baked letterbox bands: sample one frame's row variance and
+  // scale the stage media to crop low-detail top/bottom bands.
+  // Tainted canvas (direct googlevideo) just keeps scale 1.
+  const bandChecked = new Set();
+  function applyBandCrop(slide, video) {
+    const id = slide?.dataset.shortId || "";
+    if (!id || bandChecked.has(id) || !video.videoWidth) return;
+    bandChecked.add(id);
+    try {
+      const c = document.createElement("canvas");
+      c.width = 36; c.height = 64;
+      const ctx = c.getContext("2d", { willReadFrequently: true });
+      ctx.drawImage(video, 0, 0, 36, 64);
+      const data = ctx.getImageData(0, 0, 36, 64).data;
+      const variances = [];
+      for (let y = 0; y < 64; y++) {
+        let sum = 0, sq = 0;
+        for (let x = 0; x < 36; x++) {
+          const i = (y * 36 + x) * 4;
+          const lum = 0.2126 * data[i] + 0.7152 * data[i + 1] + 0.0722 * data[i + 2];
+          sum += lum; sq += lum * lum;
+        }
+        const mean = sum / 36;
+        variances.push(sq / 36 - mean * mean);
+      }
+      const scale = cropScaleFromRowVariance(variances);
+      if (scale > 1.02) slide.style.setProperty("--short-crop", String(scale));
+    } catch { /* keep uncropped */ }
+  }
+
   // Poster/spinner state: poster covers the black video element
   // until the first `playing`, spinner shows while loading or
   // stalled (waiting), never over a deliberate pause.
@@ -824,6 +912,7 @@ export async function mountShortsPlayer(root, deps = {}) {
     if (e.type === "playing") {
       slide.classList.add("has-frame");
       slide.classList.remove("loading");
+      applyBandCrop(slide, video);
     } else if (e.type === "waiting" || e.type === "stalled") {
       if (slide.classList.contains("active") && !video.paused) slide.classList.add("loading");
     } else if (e.type === "pause") {
@@ -857,16 +946,36 @@ export async function mountShortsPlayer(root, deps = {}) {
     true
   );
   feedEl.addEventListener(
+    "load",
+    (e) => {
+      const el = e.target;
+      if (!el.classList?.contains("yt-short-poster")) return;
+      if (!(el.naturalWidth > 0 && el.naturalWidth <= 160 && el.naturalHeight <= 120)) return;
+      const chain = (el.dataset.posterChain || "").split("|").filter(Boolean);
+      const next = chain.shift();
+      if (next) {
+        el.dataset.posterChain = chain.join("|");
+        el.src = next;
+        const video = el.closest(".yt-short-slide")?.querySelector(".yt-short-video");
+        if (video) video.poster = next;
+      } else {
+        el.style.visibility = "hidden";
+      }
+    },
+    true
+  );
+  feedEl.addEventListener(
     "error",
     (e) => {
       const el = e.target;
       if (el.classList?.contains("yt-short-poster")) {
-        const slide = el.closest(".yt-short-slide");
-        const id = slide?.dataset.shortId || "";
-        if (id && el.src.includes("oardefault")) {
-          el.src = `https://i.ytimg.com/vi/${id}/hqdefault.jpg`;
-          const video = slide.querySelector(".yt-short-video");
-          if (video) video.poster = el.src;
+        const chain = (el.dataset.posterChain || "").split("|").filter(Boolean);
+        const next = chain.shift();
+        if (next) {
+          el.dataset.posterChain = chain.join("|");
+          el.src = next;
+          const video = el.closest(".yt-short-slide")?.querySelector(".yt-short-video");
+          if (video) video.poster = next;
         } else {
           el.style.visibility = "hidden";
         }

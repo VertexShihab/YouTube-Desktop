@@ -383,6 +383,38 @@ fn length_text(node: &Value) -> String {
     String::new()
 }
 
+
+/// Live right now, from the shapes real payloads use: a LIVE badge
+/// (metadataBadgeRenderer label/style, thumbnail overlay time
+/// status LIVE, lockup thumbnail badge text "LIVE") or a
+/// watching-now view text. Substring-matching the whole renderer
+/// for "LIVE" both missed badge-text shapes and could fire on a
+/// title; a live video also carries an elapsed-duration badge,
+/// which is why cards showed LIVE + duration together.
+fn badge_is_live(node: &Value) -> bool {
+    fn text_is_live(t: &str) -> bool {
+        let t = t.trim();
+        t.eq_ignore_ascii_case("live") || t.to_lowercase().contains("watching")
+    }
+    for b in node.get("badges").and_then(Value::as_array).into_iter().flatten() {
+        let m = &b["metadataBadgeRenderer"];
+        if text_is_live(&runs_text(&m["label"]))
+            || m["style"].as_str().is_some_and(|st| st.contains("LIVE"))
+        {
+            return true;
+        }
+    }
+    for o in node.get("thumbnailOverlays").and_then(Value::as_array).into_iter().flatten() {
+        let t = &o["thumbnailOverlayTimeStatusRenderer"];
+        if text_is_live(&runs_text(&t["text"]))
+            || t["style"].as_str().is_some_and(|st| st.eq_ignore_ascii_case("LIVE"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Parses a classic `videoRenderer` (search, home classic) into [`Video`].
 pub fn parse_video_renderer(r: &Value) -> Option<Video> {
     let id = r.get("videoId").and_then(Value::as_str)?.to_owned();
@@ -399,7 +431,7 @@ pub fn parse_video_renderer(r: &Value) -> Option<Video> {
         )
     };
     let view_text = runs_text(&r["viewCountText"]);
-    let is_live = view_text.to_lowercase().contains("watching") || r["badges"].to_string().contains("LIVE");
+    let is_live = view_text.to_lowercase().contains("watching") || badge_is_live(r);
     let snippet = r
         .get("detailedMetadataSnippets")
         .and_then(Value::as_array)
@@ -413,7 +445,7 @@ pub fn parse_video_renderer(r: &Value) -> Option<Video> {
         title: runs_text(&r["title"]),
         channel_id,
         channel_name,
-        duration_secs: duration_secs(&length_text(r)),
+        duration_secs: if is_live { 0 } else { duration_secs(&length_text(r)) },
         view_count: parse_count(&view_text),
         published_time: runs_text(&r["publishedTimeText"]),
         description: snippet,
@@ -439,14 +471,14 @@ pub fn parse_compact_video_renderer(r: &Value) -> Option<Video> {
         )
     };
     let view_text = runs_text(&r["viewCountText"]);
-    let is_live = view_text.to_lowercase().contains("watching") || r["badges"].to_string().contains("LIVE");
+    let is_live = view_text.to_lowercase().contains("watching") || badge_is_live(r);
     Some(Video {
         thumbnails: or_derived(renderer_thumbnails(r), &id, false),
         id,
         title: runs_text(&r["title"]),
         channel_id,
         channel_name,
-        duration_secs: duration_secs(&length_text(r)),
+        duration_secs: if is_live { 0 } else { duration_secs(&length_text(r)) },
         view_count: parse_count(&view_text),
         published_time: runs_text(&r["publishedTimeText"]),
         description: String::new(),
@@ -489,6 +521,7 @@ pub fn parse_lockup_view_model(l: &Value) -> Option<Video> {
     );
     // Duration: a thumbnailBadgeViewModel text that looks like a duration.
     let mut duration = 0u64;
+    let mut badge_live = false;
     let overlays_node = l
         .pointer("/contentImage/thumbnailViewModel/overlays")
         .or_else(|| l.pointer("/contentImage/collectionThumbnailViewModel/primaryThumbnail/thumbnailViewModel/overlays"))
@@ -497,7 +530,9 @@ pub fn parse_lockup_view_model(l: &Value) -> Option<Video> {
         for o in overlays {
             for b in o.pointer("/thumbnailBottomOverlayViewModel/badges").and_then(Value::as_array).into_iter().flatten() {
                 if let Some(t) = b.pointer("/thumbnailBadgeViewModel/text").and_then(Value::as_str) {
-                    if t.contains(':') && t.chars().all(|c| c.is_ascii_digit() || c == ':') {
+                    if t.trim().eq_ignore_ascii_case("live") {
+                        badge_live = true;
+                    } else if t.contains(':') && t.chars().all(|c| c.is_ascii_digit() || c == ':') {
                         duration = duration_secs(t);
                     }
                 }
@@ -524,7 +559,16 @@ pub fn parse_lockup_view_model(l: &Value) -> Option<Video> {
     }
     // Channel id from any browseEndpoint in the metadata.
     let channel_id = first_string(&md["image"], "browseId").unwrap_or_default();
-    let is_live = published_time.to_lowercase().contains("watching") || l.to_string().contains("LIVE");
+    let is_live = badge_live
+        || published_time.to_lowercase().contains("watching")
+        || rows.iter().any(|row| {
+            row.get("metadataParts").and_then(Value::as_array).is_some_and(|parts| {
+                parts.iter().any(|part| text_of(&part["text"]).to_lowercase().contains("watching"))
+            })
+        });
+    if is_live {
+        duration = 0;
+    }
     Some(Video {
         id: content_id.to_owned(),
         title,
@@ -770,6 +814,42 @@ mod tests {
         assert_eq!(runs_text(&json!({"content": "content text"})), "content text");
         assert_eq!(runs_text(&json!({})), "");
         assert_eq!(runs_text(&Value::Null), "");
+    }
+
+
+    #[test]
+    fn live_badge_shapes_zero_duration() {
+        // Classic: LIVE badge + elapsed lengthText together.
+        let v = parse_video_renderer(&json!({
+            "videoId": "live1234567",
+            "title": {"simpleText": "Stream"},
+            "lengthText": {"simpleText": "8:05"},
+            "badges": [{"metadataBadgeRenderer": {"label": "LIVE", "style": "BADGE_STYLE_TYPE_LIVE_NOW"}}]
+        })).unwrap();
+        assert!(v.is_live);
+        assert_eq!(v.duration_secs, 0);
+        // Lockup: LIVE thumbnail badge + duration badge together.
+        let v = parse_lockup_view_model(&json!({
+            "contentId": "live1234567",
+            "contentType": "LOCKUP_CONTENT_TYPE_VIDEO",
+            "metadata": {"lockupMetadataViewModel": {"title": {"content": "Stream"}}},
+            "contentImage": {"thumbnailViewModel": {"overlays": [
+                {"thumbnailBottomOverlayViewModel": {"badges": [
+                    {"thumbnailBadgeViewModel": {"text": "LIVE"}},
+                    {"thumbnailBadgeViewModel": {"text": "8:05"}}
+                ]}}
+            ]}}
+        })).unwrap();
+        assert!(v.is_live);
+        assert_eq!(v.duration_secs, 0);
+        // Title containing LIVE is not a live badge.
+        let v = parse_video_renderer(&json!({
+            "videoId": "vod12345678",
+            "title": {"simpleText": "LIVE concert replay"},
+            "lengthText": {"simpleText": "8:05"}
+        })).unwrap();
+        assert!(!v.is_live);
+        assert_eq!(v.duration_secs, 485);
     }
 
     #[test]

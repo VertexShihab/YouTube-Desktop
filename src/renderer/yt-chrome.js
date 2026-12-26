@@ -711,6 +711,20 @@ function spinnerHide() {
   loadStageHide();
 }
 function loadStageShow(stage) {
+  // One loading stage only: the watch shell already paints
+  // poster + spinner, so initial/buffering shows just the
+  // centred spinner over that poster. The title card is only
+  // for recovery/error messages — showing it on every open was
+  // the second "LOADING VIDEO" stage in the v1.3.1 video.
+  if (!stage || /^(Loading video|Buffering)/.test(stage)) {
+    P.loadEl.hidden = true;
+    P.root.classList.remove("loading-stage");
+    if (P.spinner.parentElement === P.loadStatus) {
+      if (P._spinnerHome) P._spinnerHome.before(P.spinner);
+      else P.shell.append(P.spinner);
+    }
+    return;
+  }
   playbackErrorHide();
   const s = P.session;
   if (stage) P.loadStage.textContent = stage;
@@ -1249,6 +1263,7 @@ export function enterMini() {
   closeMenu();
   stopPreview();
   p.mini = true;
+  if (p.session) p.session.startAt = p.video.currentTime || p.session.startAt || 0;
   p.root.classList.remove("idle", "clean", "watch-page");
   p.root.classList.add("mini");
   document.body.append(p.root);
@@ -1267,9 +1282,16 @@ export function exitMini() {
     return;
   }
   if (!p.mini) return;
-  // Expanding restores the watch page; the router re-slots this same
-  // session (openSession sees the same videoId and keeps the stream).
-  p.session?.onExpand?.(p.session.videoId);
+  // Expanding restores the watch page at the mini position. The
+  // position rides along explicitly: re-slotting alone lost it
+  // whenever the engine had to re-attach (expired stream, paused
+  // mini) and the fresh session started at 0:00 (v1.3.1 video).
+  const startAt = p.video.currentTime || p.session?.startAt || 0;
+  if (p.session) p.session.startAt = startAt;
+  p.session?.onExpand?.(p.session.videoId, {
+    startAt,
+    resumePlay: !p.video.paused,
+  });
 }
 function leaveMiniToSlot(slot) {
   const p = P;
@@ -1518,6 +1540,8 @@ export async function openSession(session, slot) {
     if (session.startAt > 0 && Math.abs((p.video.currentTime || 0) - session.startAt) > 2) {
       seekTo(session.startAt);
     }
+    if (session.resumePlay === true && p.video.paused) p.video.play().catch(() => {});
+    if (session.resumePlay === false && !p.video.paused) p.video.pause();
     paintTitles();
     paintPlay();
     wake();
@@ -1580,6 +1604,7 @@ export async function openSession(session, slot) {
     else p.video.addEventListener("loadedmetadata", seek, { once: true });
   }
   if (session.resumePlay === false) p.video.pause();
+  else if (session.resumePlay === true) p.video.play().catch(() => {});
   applyCaptions();
   paintPlay();
   paintMarks();

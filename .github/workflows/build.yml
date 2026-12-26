@@ -65,40 +65,33 @@ jobs:
         with:
           name: YouTube ${{ github.ref_name }}
           body: |
-            ## What's new in 1.3.1
-            - The home feed no longer ends while scrolling.
-              A cold start paints the saved feed first; the
-              fresh page and its continuation are now adopted
-              even if you scroll before it arrives, and the
-              feed keeps loading instead of stopping silently.
-            - Shorts rows never appear back to back: 3-4 rows
-              of normal videos always sit between Shorts rows,
-              and the same video no longer repeats across
-              home pages and sections.
-            - Opening Shorts pauses the mini player, so two
-              videos never play audio at the same time.
-            - The Shorts player shows its poster and a spinner
-              right away instead of a black screen, and the
-              channel avatar falls back cleanly.
-            - Watch loading shows one message instead of two,
-              and going back restores your exact home scroll
-              position.
-            - View counts use one short format everywhere
-              (342K, 1.6M), Shorts cards show views, and
-              description junk lines are cleaned up.
-            - Subscriptions channel row: the 3-dot menu is
-              visible and channel names stay on one line.
-            - Autoplay toggle uses one colour, and the
-              subtitle delay row in player settings has
-              proper spacing.
+            ## What's new in 1.3.2
+            - Home scrolling no longer stalls on a half-empty
+              screen: normal rows are released without waiting
+              for Shorts, the next page loads earlier, and a
+              skeleton row shows while it arrives.
+            - The same videos no longer repeat across home
+              pages, restores and sections, and the scroll
+              position no longer jumps when a page loads.
+            - The Shorts player shows its poster right away
+              instead of a black screen, preloads the next
+              Shorts, and crops baked-in letterbox bars.
+            - Expanding the mini player keeps your exact
+              position instead of restarting at 0:00.
+            - Watch loading is a single stage, Up next shows
+              a proper skeleton, and empty Chapters no longer
+              leaves a bare heading.
+            - Description junk is cleaned, the featured video
+              no longer duplicates into Continue watching, and
+              live videos show LIVE without a duration.
 
             ## Honest notes
             - Sign-in uses YouTube's unofficial web API. It may
               break when YouTube changes it, and Google may ask
               you to sign in again.
-            - Unlimited home scroll, Shorts playback and the
-              mini-player pause still need testing on a real
-              PC and network.
+            - Real-feed repeat/stall behaviour, Shorts poster
+              and bar cropping, and mini-player position still
+              need testing on a real PC and network.
             - The installers are unsigned, so Windows SmartScreen
               may warn on first run. Choose "More info" then
               "Run anyway" if you trust this build.

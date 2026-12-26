@@ -532,21 +532,21 @@ test("rhythm: titled shelf keeps title and place, Shorts row can follow it", () 
     { title: "Shorts", kind: "shorts", videos: mkVideos("s", 7, true) },
     { title: "", videos: mkVideos("b", 16) },
   ], rhythm);
-  assert.deepEqual(blockShape(blocks), ["videos:4", "videos:8", "shorts:7", "videos:12"]);
+  assert.deepEqual(blockShape(blocks), ["videos:4", "videos:8", "shorts:7", "videos:12", "videos:4"]); // rows release immediately, no blank-bottom hold
   assert.equal(blocks[1].title, "Breaking news");
   const html = home.renderFeedBlocks(blocks);
   assert.ok(html.includes("Breaking news"));
   assert.equal((html.match(/yt-shorts-shelf/g) || []).length, 1);
 });
 
-test("rhythm: no Shorts in feed paints, holds one block, cap emits", () => {
+test("rhythm: no Shorts in feed releases every block immediately", () => {
   const rhythm = home.createFeedRhythm();
   const first = home.planFeedBlocks([{ title: "", videos: mkVideos("a", 40) }], rhythm);
-  assert.deepEqual(blockShape(first), ["videos:12"]); // rest held for a Shorts row
+  assert.deepEqual(blockShape(first), ["videos:12", "videos:16", "videos:12"]); // nothing held waiting for Shorts
   const second = home.planFeedBlocks([{ title: "", videos: mkVideos("b", 20) }], rhythm);
-  assert.deepEqual(blockShape(second), ["videos:16", "videos:12"]); // hold cap reached
+  assert.deepEqual(blockShape(second), ["videos:16", "videos:4"]);
   const end = home.planFeedBlocks([], rhythm, { flush: true });
-  assert.deepEqual(blockShape(end), ["videos:16", "videos:4"]); // nothing hidden at end
+  assert.deepEqual(blockShape(end), []); // nothing hidden at end
 });
 
 test("rhythm: late Shorts shelf in a page still lands between blocks", () => {
@@ -555,7 +555,7 @@ test("rhythm: late Shorts shelf in a page still lands between blocks", () => {
     { title: "", videos: mkVideos("a", 44) },
     { title: "Shorts", kind: "shorts", videos: mkVideos("s", 18, true) },
   ], rhythm);
-  assert.deepEqual(blockShape(blocks), ["videos:12", "shorts:7", "videos:16", "shorts:7", "videos:12"]);
+  assert.deepEqual(blockShape(blocks), ["videos:12", "shorts:7", "videos:16", "shorts:7", "videos:12", "videos:4", "shorts:4"]);
 });
 
 test("continue watching: single row of 4 + See more to History", () => {
@@ -600,7 +600,7 @@ test("continuation chain: 10 pages, rhythm intact, no dup or gap", () => {
     const blocks = home.planFeedBlocks(merged.shelves, state.rhythm, { flush: pageNo === 9 });
     for (const b of blocks) {
       if (b.kind === "shorts") { shortsRows++; assert.equal(b.videos.length, 7); }
-      else assert.ok([12, 16].includes(b.videos.length) || pageNo === 9, `block ${b.videos.length}`);
+      else assert.ok([4, 8, 12, 16].includes(b.videos.length), `block ${b.videos.length}`); // whole rows, released immediately
       emitted.push(...b.videos.map((v) => v.id));
     }
   }
@@ -756,4 +756,49 @@ test("css: short title 2-line clamp reserves both lines", async () => {
   assert.ok(css.includes("-webkit-line-clamp: 2; line-clamp: 2;"));
   assert.ok(css.includes("min-height: calc(1.35em * 2);"));
   assert.ok(css.includes(".yt-short-views {"));
+});
+
+// --- fix3: real-feed regressions (v1.3.1 video) ---
+test("fix3 rhythm: Shorts lag never holds normal rows (blank bottom)", () => {
+  const rhythm = home.createFeedRhythm();
+  // 28 normals, no Shorts at all: everything paints now.
+  const blocks = home.planFeedBlocks([{ title: "", videos: mkVideos("a", 28) }], rhythm);
+  assert.equal(blocks.flatMap((b) => b.videos).length, 28);
+  // Gap met, Shorts supply lagging: partial rows release too.
+  const r2 = home.createFeedRhythm();
+  home.planFeedBlocks([{ title: "", videos: mkVideos("a", 12) }], r2);
+  const more = home.planFeedBlocks([{ title: "", videos: mkVideos("b", 8) }], r2);
+  assert.equal(more.flatMap((b) => b.videos).length, 8);
+});
+
+test("fix3 dedupe: duplicate-heavy pages + persistent seen across repaints", () => {
+  home.clearHomeSeenRegistry();
+  const seen = home.persistentSeenFor("epoch:0:All");
+  const state = { seen, continuation: "T0", rhythm: home.createFeedRhythm() };
+  const emitted = [];
+  // Real feed shape: every page repeats the previous set plus 4 new.
+  for (let p = 0; p < 6; p++) {
+    const videos = Array.from({ length: 20 }, (_, i) => ({ id: `v${Math.max(0, p * 4 + i - 16)}` }));
+    const merged = home.mergeHomePage(state, { shelves: [{ title: "", videos }], continuation: `T${p + 1}` }, `T${p}`);
+    const blocks = home.planFeedBlocks(merged.shelves, state.rhythm, { flush: p === 5 });
+    emitted.push(...blocks.flatMap((b) => b.videos.map((v) => v.id)));
+  }
+  assert.equal(new Set(emitted).size, emitted.length, "no repeats");
+  // Repaint/restore: same registry object, seen survives.
+  assert.equal(home.persistentSeenFor("epoch:0:All"), seen);
+  assert.ok(seen.has("v0"));
+  const again = home.mergeHomePage(
+    { seen: home.persistentSeenFor("epoch:0:All"), continuation: "TX" },
+    { shelves: [{ title: "", videos: [{ id: "v0" }, { id: "v1" }] }], continuation: "TY" }, "TX");
+  assert.equal(again.added, 0);
+  home.clearHomeSeenRegistry();
+});
+
+test("fix3 live card: LIVE only, never LIVE + duration", () => {
+  const html = home.renderVideoCard({ ...video, isLive: true, durationSecs: 485 });
+  assert.ok(html.includes(">LIVE</span>"));
+  assert.ok(!html.includes("8:05"));
+  const watching = home.renderVideoCard({ ...video, isLive: false, publishedTime: "1.2K watching" });
+  assert.ok(watching.includes(">LIVE</span>"));
+  assert.equal(home.isLiveVideo({ title: "LIVE concert" }), false);
 });

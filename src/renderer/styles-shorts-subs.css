@@ -640,3 +640,24 @@
   background: hsl(var(--disc-hue, 350) 62% 46%);
   color: #fff;
 }
+
+/* Baked letterbox crop (yt-shorts band detection) + seedless
+   loading stage shimmer instead of a black box. */
+.yt-short-poster,
+.yt-short-video {
+  transform: scale(var(--short-crop, 1));
+}
+.yt-shorts-loading .yt-short-stage {
+  background: linear-gradient(160deg, #26222c 0%, #17141d 55%, #201b28 100%);
+}
+.yt-shorts-loading .yt-short-stage::after {
+  content: "";
+  position: absolute; inset: 0;
+  background: linear-gradient(100deg, transparent 30%, rgb(255 255 255 / 0.07) 50%, transparent 70%);
+  animation: yt-short-stage-shimmer 1.4s ease-in-out infinite;
+}
+@keyframes yt-short-stage-shimmer {
+  from { transform: translateX(-60%); }
+  to { transform: translateX(60%); }
+}
+body.reduce-motion .yt-shorts-loading .yt-short-stage::after { animation: none; }

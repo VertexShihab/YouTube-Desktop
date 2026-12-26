@@ -302,7 +302,7 @@ test("loading shell paints poster, spinner, title, channel; skeleton only in Up 
   assert.ok(html.includes("yt-watch-load-poster"));
   assert.ok(html.includes("maxres.jpg"));
   assert.ok(html.includes("yt-watch-spinner"));
-  assert.ok(html.includes("Loading video…"));
+  assert.ok(!html.includes("Loading video…")); // single stage: no stage text
   assert.ok(html.includes('<h1 class="wp-title">Song &lt;Title&gt;</h1>'));
   assert.ok(html.includes("Artist"));
   assert.ok(html.includes('href="#/channel/UC1"'));
@@ -321,15 +321,15 @@ test("loading shell without metadata still paints poster fallback + spinner", ()
   assert.ok(!html.includes("undefined"));
 });
 
-test("attach-phase overlay is poster only: chrome card is the one loading indicator", () => {
+test("attach-phase overlay is poster only: chrome spinner is the one indicator", () => {
   const html = watch.renderWatchLoadOverlay({ thumbnails: [] }, "vid1", null);
   assert.ok(html.includes("yt-watch-load-poster"));
   assert.ok(!html.includes("yt-watch-spinner"));
   assert.ok(!html.includes("yt-watch-stage"));
-  assert.ok(!html.includes("Loading"));
-  // The shell phase (no chrome yet) keeps its single stage label.
+  assert.ok(!html.includes("Loading video…"));
+  // The shell phase (no chrome yet): poster + spinner, no text.
   const shell = watch.renderWatchLoadOverlay({ thumbnails: [] }, "vid1");
-  assert.equal(shell.split("Loading video…").length - 1, 1);
+  assert.ok(!shell.includes("Loading video…"));
   assert.ok(shell.includes("yt-watch-spinner"));
 });
 
@@ -369,4 +369,36 @@ test("watchLoadStage escalates so a slow load never looks frozen", () => {
   assert.match(watch.watchLoadStage(6000), /Still loading/);
   assert.match(watch.watchLoadStage(18000), /Taking longer/);
   assert.ok(watch.WATCH_LOAD_TIMEOUT_MS >= 30000);
+});
+
+test("fix3 watch loading: single stage, poster + spinner, no stage text", () => {
+  const html = watch.renderWatchLoadOverlay({ title: "T" }, "abc123XYZ_-", "Loading video…");
+  assert.ok(html.includes("yt-watch-spinner"));
+  assert.ok(!html.includes("Loading video…"));
+  assert.ok(!html.includes("yt-watch-stage"));
+  const shell = watch.renderWatchLoadingShell({ videoId: "abc123XYZ_-", meta: { title: "T" } });
+  assert.ok(!shell.includes("Loading video…"));
+});
+
+test("fix3 description: Another Channel junk stripped, real lines kept", () => {
+  assert.equal(
+    watch.cleanDescription("Another Channel\n\nReal description"),
+    "Real description");
+  assert.equal(
+    watch.cleanDescription("Check out my other channel: https://youtube.com/@x\nBody"),
+    "Body");
+  assert.equal(
+    watch.cleanDescription("Another channel I love is Foo, watch it"),
+    "Another channel I love is Foo, watch it");
+});
+
+test("fix3 related live: LIVE only; chapters empty renders nothing", () => {
+  const html = watch.renderRelatedVideo({
+    id: "live1234567", title: "Stream", channelName: "C",
+    durationSecs: 485, isLive: true, thumbnails: [],
+  });
+  assert.ok(html.includes(">LIVE</span>"));
+  assert.ok(!html.includes("8:05"));
+  assert.equal(watch.renderChapterList([]), "");
+  assert.equal(watch.renderChapterList(null), "");
 });

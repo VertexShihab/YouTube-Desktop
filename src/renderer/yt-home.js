@@ -218,12 +218,21 @@ export function getCardVideo(id) {
 const cardMenuButton = (id) =>
   `<button type="button" class="yt-card-menu" data-card-menu="${escapeHtml(id)}" aria-label="More actions" aria-haspopup="menu">${icon("more", 18)}</button>`;
 
+/** Live right now: backend flag, or the watching-now text real
+ *  lockups carry when the badge parse missed the LIVE badge. */
+export function isLiveVideo(video) {
+  const v = video || {};
+  return !!v.isLive || /\bwatching\b/i.test(String(v.publishedTime || "")) ||
+    /^live$/i.test(String(v.viewCountText || "").trim());
+}
+
 /** One video card (a link to the watch page). */
 export function renderVideoCard(video, opts = {}) {
   registerCardVideo(video);
   const v = video || {};
   const thumb = bestThumbnail(v.thumbnails, 720) || v.thumb || "";
-  const dur = v.isLive ? "LIVE" : v.durationSecs ? formatDuration(v.durationSecs) : "";
+  const live = isLiveVideo(v);
+  const dur = live ? "LIVE" : v.durationSecs ? formatDuration(v.durationSecs) : "";
   const views = formatViews(v.viewCount);
   const meta =
     opts.meta ??
@@ -238,7 +247,7 @@ export function renderVideoCard(video, opts = {}) {
     `<a class="yt-card" href="${href}" data-video-id="${escapeHtml(v.id)}" data-hover-preview>` +
     `<div class="yt-card-thumb">` +
     (thumbImg(v, thumb, { eager: !!opts.eager }) || `<div class="yt-card-thumb-empty"></div>`) +
-    (dur ? `<span class="yt-card-dur${v.isLive ? " live" : ""}">${escapeHtml(dur)}</span>` : "") +
+    (dur ? `<span class="yt-card-dur${live ? " live" : ""}">${escapeHtml(dur)}</span>` : "") +
     bar +
     `</div>` +
     `<div class="yt-card-body">` +
@@ -568,6 +577,24 @@ export function markSeen(rhythm, state, ids) {
   }
 }
 
+/* Persistent seen registry, per auth epoch + chip. The chip
+ * state's seen set used to be rebuilt on every repaint / session
+ * restore / disk adopt, and a restore that dropped the model
+ * HTML (size cap) restarted from page 1 with page 2's token —
+ * the same sets then painted again 4-5 times on the real feed
+ * while mock tests (single mount, no restore) stayed green.
+ * The registry object IS the state's seen set, so every merge
+ * updates it and no repaint can lose it. Bounded. */
+const homeSeenRegistry = new Map();
+export function persistentSeenFor(key) {
+  const k = String(key || "default");
+  if (!homeSeenRegistry.has(k)) homeSeenRegistry.set(k, new Set());
+  const set = homeSeenRegistry.get(k);
+  while (set.size > 6000) set.delete(set.values().next().value);
+  return set;
+}
+export function clearHomeSeenRegistry() { homeSeenRegistry.clear(); }
+
 export function planFeedBlocks(shelves, rhythm, { flush = false } = {}) {
   const r = rhythm || createFeedRhythm();
   r.shortsRows = r.shortsRows || 0;
@@ -607,15 +634,30 @@ export function planFeedBlocks(shelves, rhythm, { flush = false } = {}) {
         continue;
       }
       const size = FEED_VIDEO_BLOCKS[r.block % FEED_VIDEO_BLOCKS.length];
-      // Hold a further video block until a Shorts row is ready to
-      // sit between them, so rows-between-Shorts stays 3-4 even
-      // when Shorts supply lags a page behind. The hold is capped:
-      // two full blocks waiting emit one anyway, so a Shorts-less
-      // feed still paints and scrolls instead of chaining fetches.
-      const held = r.sinceShorts >= MIN_NORMALS_BETWEEN_SHORTS && r.shorts.length < SHORTS_ROW_MAX;
-      if (r.normals.length >= size && (!held || r.normals.length >= size * 2)) {
+      // Release normal rows immediately, Shorts supply or not.
+      // Holding a full block for a Shorts row that lags a page
+      // behind left a half-screen blank at the scroll bottom for
+      // seconds on the real feed (v1.3.1 video); the Shorts row
+      // inserts at the next eligible point instead, so the gap
+      // can exceed 4 rows but the feed never stalls or blanks.
+      if (r.normals.length >= size) {
         emitVideos(r.normals.splice(0, size));
         r.block++;
+        continue;
+      }
+      // Partial pool: release whole rows now rather than holding
+      // them for the next page (same blank-bottom stall). The
+      // remainder (< one row) waits; sinceShorts counts cards,
+      // so the Shorts gate is unaffected.
+      const rows = Math.floor(r.normals.length / 4) * 4;
+      if (rows >= 4 && r.sinceShorts >= MIN_NORMALS_BETWEEN_SHORTS) {
+        emitVideos(r.normals.splice(0, rows));
+        continue;
+      }
+      // Shorts lagging the other way: a near-full Shorts row with
+      // the gap already met paints instead of waiting for 7.
+      if (r.shorts.length >= 4 && r.sinceShorts >= MIN_NORMALS_BETWEEN_SHORTS && r.normals.length < 4) {
+        emitShorts(r.shorts.splice(0, SHORTS_ROW_MAX));
         continue;
       }
       return;
@@ -924,8 +966,8 @@ export function stripPaintClasses(html) {
 // and an all-duplicate page recursed with no cap. The pure pieces
 // below are what mountHome drives, so the chain is testable.
 
-export const MAX_EMPTY_PAGES = 5;
-export const MAX_CHAIN_PAGES = 10;
+export const MAX_EMPTY_PAGES = 12;
+export const MAX_CHAIN_PAGES = 20;
 
 /** Merge one continuation page into a chip state: dedupe against
  *  everything already shown, rotate the token. A backend handing
@@ -1068,6 +1110,9 @@ export async function mountHome(root, deps = {}) {
   // grid below, on this paint or any continuation page.
   const continueIds = () =>
     continueEntries.slice(0, CONTINUE_ROW_MAX).map((e) => e.video?.id || e.id).filter(Boolean);
+  const seenKeyFor = (index) =>
+    `${epoch}:${index}:${page?.chips?.[index]?.label || ""}`;
+  const heroIds = () => heroSlides(page).map((v) => v.id).filter(Boolean);
 
   function captureAnchor() {
     try {
@@ -1109,27 +1154,47 @@ export async function mountHome(root, deps = {}) {
       return false;
     }
   }
+  // Append/virtual-refresh anchor: heights above the viewport can
+  // change when content-visibility estimates resolve or cards
+  // dematerialise, which made the scroll jump on append. Capture
+  // the first visible card before, re-align it after.
+  function restoreToAnchor(anchor) {
+    if (!anchor?.videoId || disposed) return;
+    try {
+      const view = root.closest("#view");
+      const feed = feedEl();
+      if (!view || !feed) return;
+      const el = feed.querySelector(`[data-video-id="${String(anchor.videoId).replace(/["\\]/g, "\\$&")}"]`);
+      if (!el) return;
+      const delta = el.getBoundingClientRect().top - view.getBoundingClientRect().top - anchor.offset;
+      if (Math.abs(delta) > 1) view.scrollTop += delta;
+    } catch { /* anchor is best-effort */ }
+  }
   const setStatus = (html) => {
     const el = statusEl();
     if (el) el.innerHTML = html || "";
   };
 
-  // Sentinel within the observer's 900px margin of the scroller's
+  // Sentinel within the observer's 2400px margin (~2 rows early) of the scroller's
   // bottom edge (or no layout at all, e.g. tests: assume near).
   const sentinelNear = () => {
     const el = root.querySelector("#yt-home-sentinel");
     if (!el?.getBoundingClientRect) return true;
     const view = root.closest("#view");
     const bottom = view?.getBoundingClientRect ? view.getBoundingClientRect().bottom : window.innerHeight;
-    return el.getBoundingClientRect().top <= bottom + 900;
+    return el.getBoundingClientRect().top <= bottom + 2400;
   };
 
   function paintContinue() {
     if (isIncognito() || activeChip !== defaultIndex) return;
+    const anchorBefore = captureAnchor();
     const feed = feedEl();
     if (!feed) return;
+    const hero = new Set(heroIds().map(seenKey));
+    const entries = continueEntries.filter(
+      (e) => !hero.has(seenKey(e.video?.id || e.id)));
     const old = feed.querySelector(".yt-continue");
-    const html = renderContinueShelf(continueEntries);
+    const html = renderContinueShelf(entries);
     if (old && html) old.outerHTML = html;
     else if (old) old.remove();
     else if (html) feed.insertAdjacentHTML("afterbegin", html);
@@ -1138,7 +1203,7 @@ export async function mountHome(root, deps = {}) {
     // later page and remove the painted duplicates (cards and
     // virtual spacers alike); model HTML is re-purged here on
     // every restore/chip return, so a stored copy cannot resurface.
-    const ids = continueIds();
+    const ids = [...continueIds(), ...heroIds()];
     if (ids.length) {
       const st = states.get(defaultIndex);
       if (st) {
@@ -1152,8 +1217,9 @@ export async function mountHome(root, deps = {}) {
     }
     paintPage(root);
     // Inserting/replacing Continue Watching shifts everything
-    // below it; put the restored card back where it was.
+    // below it; put the visible card back where it was.
     if (anchorApplied) applyAnchor();
+    else restoreToAnchor(anchorBefore);
   }
 
   async function loadMore() {
@@ -1162,6 +1228,11 @@ export async function mountHome(root, deps = {}) {
     interacted = true;
     loading = true;
     setStatus(`<span class="yt-feed-loading">Loading more videos…</span>`);
+    // Skeleton row at the feed bottom while the page loads: the
+    // scroll bottom must never be a half-screen blank.
+    if (feedEl() && !feedEl().querySelector(".yt-feed-skeleton")) {
+      feedEl().insertAdjacentHTML("beforeend", skeletonFeedOnly());
+    }
     try {
       const usedToken = st.continuation;
       const next = await api.homeContinue(usedToken);
@@ -1173,13 +1244,18 @@ export async function mountHome(root, deps = {}) {
       st.rhythm = st.rhythm || createFeedRhythm();
       const html = renderFeedShelves(shelves, { rhythm: st.rhythm, flush: !st.continuation });
       if (html && feedEl()) {
+        const anchorBefore = captureAnchor();
         feedEl().querySelector(".yt-feed-skeleton")?.remove();
         feedEl().insertAdjacentHTML("beforeend", html);
         st.html = (st.html || "") + html; // model HTML, never read back from the bounded DOM
         paintPage(root);
         virtual?.refresh(true);
+        restoreToAnchor(anchorBefore);
         applyDeArrow(feedEl());
+      } else {
+        feedEl()?.querySelector(".yt-feed-skeleton")?.remove();
       }
+      for (const k of st.rhythm.seen) st.seen.add(k);
       setStatus("");
       // Keep going while nothing painted (all buffered/deduped)
       // or the sentinel is still within the observer margin: the
@@ -1227,6 +1303,7 @@ export async function mountHome(root, deps = {}) {
           paintPage(root);
           virtual?.refresh(true);
         }
+        feedEl()?.querySelector(".yt-feed-skeleton")?.remove();
         setStatus(`<button type="button" class="yt-more" id="yt-home-retry">Couldn't load more. Try again</button>`);
         statusEl()?.querySelector("#yt-home-retry")?.addEventListener("click", () => loadMore());
         deps.onError?.(e);
@@ -1297,7 +1374,7 @@ export async function mountHome(root, deps = {}) {
         }
         if (!params) {
           feed.innerHTML = emptyState({ iconName: "compass", title: "Nothing here yet", sub: "This topic has no videos right now." });
-          states.set(index, { html: feed.innerHTML, continuation: null, seen: new Set() });
+          states.set(index, { html: feed.innerHTML, continuation: null, seen: persistentSeenFor(seenKeyFor(index)) });
           return;
         }
         loading = true;
@@ -1308,6 +1385,8 @@ export async function mountHome(root, deps = {}) {
           if (disposed || activeChip !== index) return;
           const shelves = next?.shelves || [];
           const rhythm = createFeedRhythm();
+          const chipSeen = persistentSeenFor(seenKeyFor(index));
+          markSeen(rhythm, null, [...chipSeen]);
           const continuation = next?.continuation || null;
           const html = renderFeedShelves(shelves, {
             eagerFirstShelf: true,
@@ -1323,10 +1402,12 @@ export async function mountHome(root, deps = {}) {
             (hasVideos
               ? skeletonFeedOnly()
               : emptyState({ iconName: "compass", title: "Nothing here yet", sub: "This topic has no videos right now." }));
+          for (const k of seenOf(shelves)) chipSeen.add(k);
+          for (const k of rhythm.seen) chipSeen.add(k);
           states.set(index, {
             html: html || (hasVideos ? "" : feed.innerHTML),
             continuation,
-            seen: seenOf(shelves),
+            seen: chipSeen,
             rhythm,
           });
           paintPage(root);
@@ -1354,7 +1435,8 @@ export async function mountHome(root, deps = {}) {
     // Continue Watching ids are seen from the start, so they never
     // repeat in the grid below (disk-cache paint included).
     const rhythm = restore?.states ? null : createFeedRhythm();
-    if (rhythm) markSeen(rhythm, null, continueIds());
+    const defaultSeen = persistentSeenFor(seenKeyFor(defaultIndex));
+    if (rhythm) markSeen(rhythm, null, [...defaultSeen, ...continueIds(), ...heroSlides(nextPage).map((v) => v.id)]);
     root.innerHTML = renderHomePage(
       page,
       restore?.states && (restore.activeChip ?? defaultIndex) !== defaultIndex ? [] : continueEntries,
@@ -1374,6 +1456,12 @@ export async function mountHome(root, deps = {}) {
       const html = cont ? feed.innerHTML.replace(cont.outerHTML, "") : feed.innerHTML;
       return stripPaintClasses(html);
     })();
+    if (rhythm) {
+      for (const k of seenOf(page.shelves)) defaultSeen.add(k);
+      for (const k of continueIds().map(seenKey)) defaultSeen.add(k);
+      for (const k of heroIds().map(seenKey)) defaultSeen.add(k);
+      for (const k of rhythm.seen) defaultSeen.add(k);
+    }
     states =
       restore?.states ||
       new Map([
@@ -1382,7 +1470,7 @@ export async function mountHome(root, deps = {}) {
           {
             html: modelHtml,
             continuation: page.continuation || null,
-            seen: new Set([...seenOf(page.shelves), ...continueIds().map(seenKey)]),
+            seen: defaultSeen,
             rhythm,
           },
         ],
@@ -1447,7 +1535,7 @@ export async function mountHome(root, deps = {}) {
         (entries) => {
           if (entries.some((en) => en.isIntersecting)) loadMore();
         },
-        { root: root.closest("#view") || null, rootMargin: "900px 0px" }
+        { root: root.closest("#view") || null, rootMargin: "2400px 0px" }
       );
       observer.observe(sentinel);
       renderCleanups.push(() => observer.disconnect());
@@ -1757,6 +1845,18 @@ export function boundFeedDom(feed, opts = {}) {
     if (destroyed || !feed) return counts();
     const list = items();
     if (list.length <= maxCards) return counts();
+    // Anchor: dematerialising above the viewport changes total
+    // height when spacer estimates differ from rendered cards;
+    // re-align the first visible card afterwards (scroll jump).
+    const scrollerEl = opts.scroller || null;
+    let anchorEl = null, anchorOffset = 0;
+    if (scrollerEl?.getBoundingClientRect) {
+      const viewTop = scrollerEl.getBoundingClientRect().top;
+      for (const el of list) {
+        const r = el.getBoundingClientRect();
+        if (r.height && r.bottom > viewTop) { anchorEl = el; anchorOffset = r.top - viewTop; break; }
+      }
+    }
     const rects = list.map((el) => {
       const r = el.getBoundingClientRect();
       return { top: r.top, bottom: r.bottom, height: r.height };
@@ -1793,6 +1893,15 @@ export function boundFeedDom(feed, opts = {}) {
       detached.delete(el);
       el.replaceWith(card);
     });
+    if (anchorEl && scrollerEl) {
+      const now = anchorEl.isConnected ? anchorEl
+        : [...detached.entries()].find(([, card]) => card === anchorEl)?.[0];
+      if (now?.getBoundingClientRect) {
+        const delta = now.getBoundingClientRect().top -
+          scrollerEl.getBoundingClientRect().top - anchorOffset;
+        if (Math.abs(delta) > 1) scrollerEl.scrollTop += delta;
+      }
+    }
     opts.onMaterialize?.();
     return counts();
   }

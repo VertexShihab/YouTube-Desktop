@@ -134,8 +134,8 @@ test("slide paints poster + spinner in loading state, never black", () => {
   const html = shorts.renderShortSlide({ id: "s9", title: "T" }, { active: true });
   assert.ok(html.includes("yt-short-slide loading active"));
   // No served thumbnails: portrait poster derived from the id.
-  assert.ok(html.includes('class="yt-short-poster" src="https://i.ytimg.com/vi/s9/oardefault.jpg"'));
-  assert.ok(html.includes('poster="https://i.ytimg.com/vi/s9/oardefault.jpg"'));
+  assert.ok(html.includes('class="yt-short-poster" src="https://i.ytimg.com/vi/s9/sardefault.jpg"'));
+  assert.ok(html.includes('poster="https://i.ytimg.com/vi/s9/sardefault.jpg"'));
   assert.ok(html.includes('class="yt-short-spinner"'));
   assert.ok(html.includes('loading="eager"'));
   assert.ok(html.includes('fetchpriority="high"'));
@@ -166,4 +166,33 @@ test("single audio source: claim dispatches owner, pause is safe with no session
   assert.equal(audioEvents[0].detail.owner, "shorts");
   // Player never built in this harness: pausing must not build or throw.
   assert.equal(chrome.pauseSessionAudio(), false);
+});
+
+test("fix3 poster chain: portrait derived first, landscape backend last", () => {
+  const cands = shorts.posterCandidates({
+    id: "abc123XYZ_-",
+    thumbnails: [{ url: "https://i/land.jpg", width: 720, height: 404 }],
+  });
+  assert.equal(cands[0], "https://i.ytimg.com/vi/abc123XYZ_-/sardefault.jpg");
+  assert.ok(cands.includes("https://i.ytimg.com/vi/abc123XYZ_-/oardefault.jpg"));
+  assert.equal(cands[cands.length - 1], "https://i/land.jpg");
+  const portrait = shorts.posterCandidates({
+    id: "abc123XYZ_-",
+    thumbnails: [{ url: "https://i/port.jpg", width: 405, height: 720 }],
+  });
+  assert.equal(portrait[0], "https://i/port.jpg");
+  const html = shorts.renderShortSlide({ id: "abc123XYZ_-", title: "T" }, { active: true });
+  assert.ok(html.includes("data-poster-chain="));
+});
+
+test("fix3 band crop: low-detail top/bottom bands scale, normal frame 1", () => {
+  const rows = [
+    ...Array(12).fill(4),      // red blur band
+    ...Array(40).fill(900),    // content
+    ...Array(12).fill(4),      // red blur band
+  ];
+  const scale = shorts.cropScaleFromRowVariance(rows);
+  assert.ok(scale > 1.4 && scale <= 1.65, `scale ${scale}`);
+  assert.equal(shorts.cropScaleFromRowVariance(Array(64).fill(900)), 1);
+  assert.equal(shorts.cropScaleFromRowVariance([]), 1);
 });

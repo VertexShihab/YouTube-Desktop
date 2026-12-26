@@ -4,7 +4,7 @@
 // narrow what is already loaded instead of pretending to re-query.
 
 import { escapeHtml, formatDuration, formatViews, bestThumbnail } from "./yt-state.js";
-import { registerCardVideo, wireCardMenus, applyDeArrow, thumbImg } from "./yt-home.js";
+import { registerCardVideo, wireCardMenus, applyDeArrow, thumbImg, isLiveVideo } from "./yt-home.js";
 import { icon } from "./icons.js";
 import {
   initialDisc,
@@ -53,14 +53,15 @@ export function renderVideoRow(video, opts = {}) {
   registerCardVideo(video);
   const v = video || {};
   const thumb = bestThumbnail(v.thumbnails, 480) || v.thumb || "";
-  const dur = v.isLive ? "LIVE" : v.durationSecs ? formatDuration(v.durationSecs) : "";
+  const live = isLiveVideo(v);
+  const dur = live ? "LIVE" : v.durationSecs ? formatDuration(v.durationSecs) : "";
   const views = formatViews(v.viewCount);
   const meta = [views ? `${views} views` : "", v.publishedTime || ""].filter(Boolean).join(" · ");
   return (
     `<a class="yt-row-item" href="#/watch/${escapeHtml(v.id)}" data-video-id="${escapeHtml(v.id)}" data-result-kind="videos">` +
     `<div class="yt-card-thumb">` +
     (thumbImg(v, thumb, { portrait: !!v.isShort, eager: !!opts.eager }) || `<div class="yt-card-thumb-empty"></div>`) +
-    (dur ? `<span class="yt-card-dur${v.isLive ? " live" : ""}">${escapeHtml(dur)}</span>` : "") +
+    (dur ? `<span class="yt-card-dur${live ? " live" : ""}">${escapeHtml(dur)}</span>` : "") +
     `</div>` +
     `<div class="yt-row-info">` +
     `<div class="yt-card-title">${escapeHtml(v.title || "")}</div>` +

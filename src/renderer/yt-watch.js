@@ -128,7 +128,7 @@ export function linkifyDescription(text) {
  * Blank runs left behind collapse to one.
  */
 export function cleanDescription(description) {
-  const junk = /^\s*[▶►•·\-–—*]*\s*(?:full\s+)?playlist\s*(?:\.\.\.|…)?\s*[:\-–—]?\s*(?:https?:\/\/\S+)?\s*\.?\s*$/i;
+  const junk = /^\s*[▶►•·\-–—*]*\s*(?:(?:full\s+)?playlist|(?:my\s+)?(?:another|second|other)\s+channel|check\s+out\s+my\s+(?:another|second|other)?\s*channel)\s*(?:\.\.\.|…)?\s*[:\-–—]?\s*(?:https?:\/\/\S+)?\s*\.?\s*$/i;
   return String(description || "")
     .split(/\r?\n/)
     .filter((line) => !junk.test(line))
@@ -153,14 +153,15 @@ export function renderWatchDescription(description) {
 export function renderRelatedVideo(video) {
   const v = video || {};
   const thumb = bestThumbnail(v.thumbnails, 360);
-  const dur = v.durationSecs ? formatDuration(v.durationSecs) : "";
+  const live = !!v.isLive || /\bwatching\b/i.test(String(v.publishedTime || ""));
+  const dur = live ? "LIVE" : v.durationSecs ? formatDuration(v.durationSecs) : "";
   const meta = [v.channelName || "", v.viewCount ? `${formatViews(v.viewCount)} views` : "", v.publishedTime || ""]
     .filter(Boolean).join(" · ");
   return (
     `<a class="wp-rec" href="#/watch/${escapeHtml(v.id)}" data-video-id="${escapeHtml(v.id)}">` +
     `<span class="wp-rec-thumb">` +
     (thumb ? `<img src="${escapeHtml(thumb)}" alt="" loading="lazy" />` : "") +
-    (dur ? `<span class="yt-card-dur">${escapeHtml(dur)}</span>` : "") +
+    (dur ? `<span class="yt-card-dur${live ? " live" : ""}">${escapeHtml(dur)}</span>` : "") +
     `</span><span class="wp-rec-body">` +
     `<span class="wp-rec-title">${escapeHtml(v.title || "")}</span>` +
     (meta ? `<span class="wp-rec-meta">${escapeHtml(meta)}</span>` : "") +
@@ -419,17 +420,20 @@ export function posterForMeta(meta, videoId) {
  * loading title card (spinner + "LOADING VIDEO…"), and a second
  * spinner/stage here doubled the indicator.
  */
-export function renderWatchLoadOverlay(meta, videoId, stage = "Loading video…") {
+export function renderWatchLoadOverlay(meta, videoId, stage = "loading") {
+  // Single loading stage: poster + spinner, no stage text. The
+  // title is already in the header below; a second "Loading
+  // video" label here plus the chrome title card was the
+  // double-stage flicker. stage=null is the attach phase:
+  // poster only, the chrome spinner is the one indicator then.
   const poster = posterForMeta(meta, videoId);
   return (
-    `<div class="yt-watch-load" id="yt-watch-loading"` +
-    (stage ? ` role="status" aria-live="polite"` : ` aria-hidden="true"`) + `>` +
+    `<div class="yt-watch-load" id="yt-watch-loading" role="status" aria-label="Loading video">` +
     (poster ? `<img class="yt-watch-load-poster" src="${escapeHtml(poster)}" alt="" fetchpriority="high" decoding="async" />` : "") +
     `<div class="yt-watch-load-shade"></div>` +
     (stage
       ? `<div class="yt-watch-load-center">` +
         `<span class="yt-watch-spinner" aria-hidden="true"></span>` +
-        `<span class="yt-watch-stage" id="yt-watch-stage">${escapeHtml(stage)}</span>` +
         `</div>`
       : "") +
     `</div>`
@@ -622,12 +626,7 @@ export async function mountWatch(root, videoId, deps = {}) {
     if (poster) deps.onBackdrop && deps.onBackdrop({ title: meta.title || "", thumbnail: poster });
     wireShellAutoplay(root);
   }
-  // Stage label keeps moving so a slow resolve never looks frozen.
-  const stageTimers = [6000, 18000].map((ms) => setTimeout(() => {
-    if (!isCurrent()) return;
-    const el = root.querySelector("#yt-watch-stage");
-    if (el) el.textContent = watchLoadStage(ms);
-  }, ms));
+  const stageTimers = []; // single spinner stage, no text timers
 
   // Playlist order loads in parallel with the watch page, never in
   // series before paint; if it lands after paint it still becomes
@@ -737,7 +736,7 @@ export async function mountWatch(root, videoId, deps = {}) {
     `</div>` +
     renderWatchHeader(details) +
     renderWatchDescription(details.description) +
-    `<div id="yt-chapters-host">${renderChapterList(chapters)}</div>` +
+    (chapters.length ? `<div id="yt-chapters-host">${renderChapterList(chapters)}</div>` : "") +
     `<div id="yt-comments-root" class="yt-comments-root"></div>` +
     `</div>` +
     `<aside class="wp-side">` +
@@ -778,7 +777,17 @@ export async function mountWatch(root, videoId, deps = {}) {
     startAt,
     youtube: api,
     onNavigate: navigate,
-    onExpand: (id) => { location.hash = `#/watch/${id}`; },
+    onExpand: (id, opts = {}) => {
+      const t = opts.startAt > 0 ? `?t=${Math.floor(opts.startAt)}` : "";
+      const target = `#/watch/${id}${t}`;
+      // Same hash would not remount (mini over its own watch
+      // page): re-mount explicitly at the mini position.
+      if (location.hash === target || location.hash === `#/watch/${id}`) {
+        mountWatch(root, id, { ...deps, startAt: opts.startAt || 0 });
+      } else {
+        location.hash = target;
+      }
+    },
     onBack: () => history.back(),
     onDownload: () => root.querySelector("#yt-download")?.click(),
     onMiniChange: (mini) => setPlaceholder(mini),
