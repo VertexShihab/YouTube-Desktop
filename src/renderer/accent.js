@@ -34,8 +34,12 @@
 //   text keeps its contrast. Light is no longer "untouched white" — the user
 //   asked on 2026-11-28 for light to be judged and fixed the same way.
 
-import { assetUrl } from "./api.js";
 import { onThemeChange, resolvedTheme } from "./theme.js";
+
+// YouTube thumbnails are absolute https URLs; the AniFam api.js
+// assetUrl helper this used to import is deleted with the dead
+// AniFam copies, so the passthrough lives here now.
+const assetUrl = (p) => p || "";
 
 const KEY = "youtube.accent";
 
@@ -407,6 +411,16 @@ export function applyDefaultTint() {
 // A slow palette fetch for slide N must not overwrite slide N+1's tint when
 // the hero has already rotated on (or the user has navigated away).
 let themeSeq = 0;
+
+/**
+ * Called with the current video (home hero slide / playing video):
+ * backdrop + tint + poster accent follow its thumbnail, sampled via
+ * the Rust poster_palette command with canvas/fallback behind it.
+ */
+export async function applyVideoAccent(video) {
+  if (!video) return applyDefaultTint();
+  return applyAnimeAccent({ title: video.title || "", poster: video.thumbnail || video.thumb || "" });
+}
 
 /** Called from the anime detail view with the loaded anime object. */
 export async function applyAnimeAccent(anime) {

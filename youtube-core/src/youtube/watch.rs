@@ -117,9 +117,22 @@ pub async fn fetch_next(client: &InnertubeClient, video_id: &str, session: Optio
 /// When `sponsorblock` is true, SponsorBlock segments are fetched (errors ignored).
 pub async fn watch(client: &InnertubeClient, http: &reqwest::Client, solver: &Solver, video_id: &str, session: Option<&Session>, max_height: u32, sponsorblock: bool) -> Result<WatchPage, YtError> {
     let height = if max_height == 0 { DEFAULT_MAX_HEIGHT } else { max_height };
-    // Streams first: a sign-in-required or unplayable answer is the useful error.
-    let info = resolve_stream(client, http, solver, video_id, session, height).await?;
-    let next = fetch_next(client, video_id, session).await?;
+    // Streams, the /next metadata and the SponsorBlock segments are three
+    // independent calls: ask for them at once so the watch page is ready sooner.
+    // A sign-in-required or unplayable stream answer is still the error reported.
+    let (streams_res, next_res, sponsor_segments) = tokio::join!(
+        resolve_stream(client, http, solver, video_id, session, height),
+        fetch_next(client, video_id, session),
+        async {
+            if sponsorblock {
+                sponsorblock::segments(http, video_id).await.unwrap_or_default()
+            } else {
+                Vec::new()
+            }
+        }
+    );
+    let info = streams_res?;
+    let next = next_res?;
 
     if is_login_required(&next) {
         return Err(YtError::SignInRequired(playability_reason(&next).unwrap_or_else(|| "Sign in required".into())));
@@ -157,11 +170,6 @@ pub async fn watch(client: &InnertubeClient, http: &reqwest::Client, solver: &So
     let related = parse_related(&next);
     let comments_continuation = parse_comments_token(&next);
     let comments_title = "Comments".to_owned();
-    let sponsor_segments = if sponsorblock {
-        sponsorblock::segments(http, video_id).await.unwrap_or_default()
-    } else {
-        Vec::new()
-    };
 
     let mut streams = info.streams;
     // Keep only streams we can hand to the proxy; sort dash_pair by height, HLS last.

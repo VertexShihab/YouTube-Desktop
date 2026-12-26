@@ -1,0 +1,1536 @@
+// AniFam player chrome rebound to the YouTube engine (rounds 4-6).
+//
+// The DOM is AniFam's #player-root from index.html and the geometry is
+// AniFam's styles.css / styles-r22-player.css / styles-watch.css values
+// (top cluster, bottom bar, seekbar, settings sheet, mini card, next
+// card, loading stage). Only the binding is YouTube's: attachPlayer()
+// from yt-player.js (dash_pair / progressive / HLS, direct-first +
+// proxy fallback, expiry re-resolve, SponsorBlock, quality switch
+// keeping position/state) drives the same <video id="video">.
+//
+// One session lives here, not on the watch page, so navigating away
+// can drop it into the 360x202 mini card and expanding restores the
+// watch page without restarting the stream. PiP hands the same
+// session state to pip.html through the Rust pip_* commands.
+
+import { icon } from "./icons.js";
+import { escapeHtml, formatDuration, state, setSponsorBlock } from "./yt-state.js";
+import { attachPlayer, pickQuality, qualityOptions } from "./yt-player.js";
+
+/* ------------------------------ pure helpers ------------------------------ */
+
+export const IDLE_MS = 1800;
+export const SPEEDS = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2];
+export const ASPECTS = [
+  ["fit", "Fit Screen", null],
+  ["stretch", "Stretch", null],
+  ["crop", "Crop", null],
+  ["16:9", "16:9", 16 / 9],
+  ["4:3", "4:3", 4 / 3],
+  ["21:9", "21:9", 21 / 9],
+];
+
+export function nextAspect(key, dir = 1) {
+  const at = ASPECTS.findIndex((a) => a[0] === key);
+  const i = at < 0 ? 0 : (at + dir + ASPECTS.length) % ASPECTS.length;
+  return ASPECTS[i][0];
+}
+
+export function aspectLabel(key) {
+  const a = ASPECTS.find((x) => x[0] === key) || ASPECTS[0];
+  return a[1];
+}
+
+export function nextSpeed(rate, dir = 1) {
+  const at = SPEEDS.indexOf(Number(rate));
+  if (at < 0) return 1;
+  return SPEEDS[Math.max(0, Math.min(SPEEDS.length - 1, at + dir))];
+}
+
+/** Distinct SponsorBlock categories present, in first-seen order. */
+export function sponsorCategories(segments) {
+  const out = [];
+  for (const seg of segments || []) {
+    if (seg && seg.category && !out.includes(seg.category)) out.push(seg.category);
+  }
+  return out;
+}
+
+/** A segment is skipped when SponsorBlock is on and its category is not muted. */
+export function segmentEnabled(seg, mutedCategories) {
+  if (!seg) return false;
+  return !(mutedCategories || []).includes(seg.category);
+}
+
+/**
+ * Next/previous in a queue of {id,...}. Returns the neighbour or null.
+ * The queue is the playlist when one is playing, else [current, ...related]
+ * for next and the session history for previous (watch page builds it).
+ */
+export function queueStep(queue, currentId, dir = 1) {
+  const list = Array.isArray(queue) ? queue : [];
+  const at = list.findIndex((v) => v && v.id === currentId);
+  if (at < 0) return dir > 0 ? list.find((v) => v && v.id !== currentId) || null : null;
+  return list[at + dir] || null;
+}
+
+const TIMING = /^\s*(?:\d{1,2}:)?\d{2}:\d{2}[.,]\d{3}\s+-->/;
+/** Lifts plain dialogue above the control bar (AniFam liftCues). */
+export function liftCues(vtt, line = 84) {
+  return String(vtt || "")
+    .split("\n")
+    .map((l) =>
+      TIMING.test(l) && !/\b(?:line|position|region)\s*:/.test(l) ? `${l.trimEnd()} line:${line}%` : l
+    )
+    .join("\n");
+}
+
+export const SUB_SIZES = [["s", "S", 1.9], ["m", "M", 2.4], ["l", "L", 3], ["xl", "XL", 3.7]];
+export const SUB_COLORS = [
+  ["white", "White", "#ffffff"], ["yellow", "Yellow", "#ffe14d"],
+  ["cyan", "Cyan", "#7ee8ff"], ["green", "Green", "#a6f28f"],
+];
+export const SUB_EDGES = [
+  ["off", "None", "none"],
+  ["shadow", "Shadow", "0 0.1em 0.24em rgba(0, 0, 0, 0.92)"],
+  ["outline", "Outline", "-0.055em -0.055em 0 #000, 0.055em -0.055em 0 #000, -0.055em 0.055em 0 #000, 0.055em 0.055em 0 #000, 0 0 0.09em rgba(0, 0, 0, 0.8)"],
+];
+export const SUB_BGS = [["off", "Off", "transparent"], ["soft", "Box", "rgba(0, 0, 0, 0.55)"], ["solid", "Solid", "#000"]];
+
+export function cueStyleCss(style) {
+  const st = style || {};
+  const size = (SUB_SIZES.find((s) => s[0] === st.size) || SUB_SIZES[1])[2];
+  const color = (SUB_COLORS.find((s) => s[0] === st.color) || SUB_COLORS[0])[2];
+  const edge = (SUB_EDGES.find((s) => s[0] === st.edge) || SUB_EDGES[1])[2];
+  const bg = (SUB_BGS.find((s) => s[0] === st.bg) || SUB_BGS[1])[2];
+  return `#video::cue{font-size:${size}vh;color:${color};text-shadow:${edge};background:${bg};}` +
+    `#player-root.mini #video::cue{font-size:12px;}`;
+}
+
+/* ------------------------------ glyphs (AniFam player.js) ------------------------------ */
+
+const svg = (size, body) =>
+  `<svg viewBox="0 0 24 24" width="${size}" height="${size}" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${body}</svg>`;
+const ASPECT_SVG = (s) => svg(s, `<rect x="3" y="5" width="18" height="14" rx="2"/><path d="M8.5 15.5 15.5 8.5"/><path d="M11 8.5h4.5V13"/><path d="M13 15.5H8.5V11"/>`);
+const MINI_SVG = (s) => svg(s, `<rect x="2" y="4" width="20" height="16" rx="2"/><rect x="12" y="12" width="8" height="5" rx="1" fill="currentColor" stroke="none"/>`);
+const PIP_SVG = (s) => svg(s, `<path d="M14 4h6v6"/><path d="M20 4l-7 7"/><path d="M19 13v5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h5"/><rect x="11" y="14" width="6" height="4" rx="1" fill="currentColor" stroke="none"/>`);
+const UPNEXT_SVG = (s) => svg(s, `<path d="M11 6h10M11 12h10M11 18h10"/><path d="M4 4.5v5l4.5-2.5z" fill="currentColor" stroke="none"/><path d="M4 13.5v5l4.5-2.5z" fill="currentColor" stroke="none"/>`);
+const CC_SVG = (on) =>
+  `<svg viewBox="0 0 24 24" width="20" height="20" fill="none" aria-hidden="true">` +
+  `<rect x="2.5" y="5" width="19" height="14" rx="3" fill="${on ? "#fff" : "none"}" stroke="#fff" stroke-width="1.9"/>` +
+  `<path d="M10.2 10.2a2.3 2.3 0 1 0 0 3.6M17.2 10.2a2.3 2.3 0 1 0 0 3.6" fill="none" stroke="${on ? "#111" : "#fff"}" stroke-width="1.7" stroke-linecap="round"/></svg>`;
+
+/* ------------------------------ prefs ------------------------------ */
+
+const PREFS_KEY = "youtube.player.prefs";
+function prefs() {
+  try { return JSON.parse(localStorage.getItem(PREFS_KEY)) || {}; } catch { return {}; }
+}
+function savePrefs(patch) {
+  try { localStorage.setItem(PREFS_KEY, JSON.stringify({ ...prefs(), ...patch })); } catch { /* ignore */ }
+}
+
+/* ------------------------------ singleton ------------------------------ */
+
+let P = null; // built DOM refs + session, lazily on first use
+
+function el(tag, attrs = {}, ...children) {
+  const node = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (v == null || v === false) continue;
+    if (k === "class") node.className = v;
+    else if (k === "html") node.innerHTML = v;
+    else if (k.startsWith("on")) node.addEventListener(k.slice(2), v);
+    else if (k === "hidden") node.hidden = !!v;
+    else node.setAttribute(k, v);
+  }
+  for (const c of children.flat()) {
+    if (c == null || c === false) continue;
+    node.append(c.nodeType ? c : document.createTextNode(String(c)));
+  }
+  return node;
+}
+const $ = (id) => document.getElementById(id);
+
+function build() {
+  if (P) return P;
+  const root = $("player-root");
+  const video = $("video");
+  const shell = root.querySelector(".player-shell");
+  const p = {
+    root, video, shell,
+    session: null, engine: null, mini: false, pipOut: false,
+    menuOpen: false, openSelect: null, keysOpen: false, subStyleOpen: false,
+    aspect: ASPECTS.some((a) => a[0] === prefs().aspect) ? prefs().aspect : "fit",
+    speed: SPEEDS.includes(prefs().speed) ? prefs().speed : 1,
+    ambient: prefs().ambient === true,
+    seekPreview: prefs().seekPreview !== false,
+    mutedCats: Array.isArray(prefs().sbMuted) ? prefs().sbMuted : [],
+    subStyle: { size: "m", color: "white", edge: "shadow", bg: "soft", ...(prefs().subStyle || {}) },
+    subPos: Number.isFinite(prefs().subPos) ? prefs().subPos : 84,
+    captionsOn: prefs().captionsOn === true,
+    captionIndex: -1, captionLang: prefs().captionLang || "",
+    countdown: null, scrubbing: false, hasPlayed: false,
+    _idle: null, _lastWake: 0, _overChrome: false, _toastTimer: null,
+    _spinnerTimer: null, _ambientTimer: null, _ambientRgb: null, _ambientTainted: false,
+    _previewVideo: null, _previewAt: 0,
+  };
+  P = p;
+
+  // Cast is left out: the Rust cast sender takes one media URL, and a
+  // dash_pair stream's audio is a separate file it cannot carry, so a
+  // cast button would play silent video on most titles.
+  $("p-cast")?.remove();
+  $("p-party")?.remove();
+
+  $("p-win-min").innerHTML = icon("winMin", 12);
+  $("p-win-max").innerHTML = icon("winMax", 11);
+  $("p-win-close").innerHTML = icon("close", 12);
+  $("p-win-min").onclick = () => window.desktop?.windowMinimize?.();
+  $("p-win-max").onclick = async () => {
+    const max = await window.desktop?.windowMaximize?.().catch(() => undefined);
+    if (typeof max === "boolean") root.classList.toggle("win-max", max);
+  };
+  $("p-win-close").onclick = () => window.desktop?.windowClose?.();
+  $("p-back").innerHTML = icon("chevronLeft", 18);
+  $("p-play").innerHTML = icon("play", 17);
+  $("p-back10").innerHTML = icon("rewind10", 22);
+  $("p-fwd10").innerHTML = icon("forward10", 22);
+  $("p-prev").innerHTML = icon("prev", 18);
+  $("p-prev").title = "Previous video (P)";
+  $("p-next").innerHTML = icon("next", 18);
+  $("p-next").title = "Next video (N)";
+  $("p-mute").innerHTML = icon("volume", 18);
+  $("p-dl").innerHTML = icon("download", 18);
+  $("p-dl").title = "Download this video";
+  $("p-settings").innerHTML = icon("gear", 18);
+  $("p-subs").innerHTML = CC_SVG(false);
+  $("p-full").innerHTML = icon("fullscreen", 18);
+
+  p.aspectBtn = el("button", { id: "p-aspect", class: "pbtn", type: "button", title: "Aspect ratio (A)", "aria-label": "Aspect ratio", html: ASPECT_SVG(18), onclick: () => cycleAspect(1) });
+  p.miniBtn = el("button", { id: "p-mini", class: "pbtn", type: "button", title: "Mini player", "aria-label": "Mini player", html: MINI_SVG(18), onclick: () => enterMini() });
+  p.pipBtn = el("button", { id: "p-pip", class: "pbtn", type: "button", title: "Picture-in-picture — always on top (I)", "aria-label": "Picture in picture", html: PIP_SVG(18), onclick: () => togglePip() });
+  $("p-full").before(p.aspectBtn, p.miniBtn, p.pipBtn);
+
+  // Top cluster: CC + settings at the right end of row 2 (AniFam order
+  // minus Cast, see above).
+  p.topActions = el("div", { id: "p-top-actions", class: "player-top-actions" });
+  p.topActions.append($("p-subs"), $("p-settings"));
+  root.querySelector(".player-sub").append(p.topActions);
+
+  // Ambient layer + loading stage + next card + mini bar/up-next.
+  p.ambientEl = el("div", { class: "p-ambient", "aria-hidden": "true" });
+  video.after(p.ambientEl);
+  p.spinner = $("p-spinner");
+  p._spinnerHome = p.spinner.nextElementSibling;
+  p.loadPoster = el("div", { class: "p-load-poster", "aria-hidden": "true" });
+  p.loadArtInitial = el("span", { class: "p-load-art-initial" }, "Y");
+  p.loadArtImg = el("img", { class: "p-load-art-img", alt: "", "aria-hidden": "true", decoding: "async", draggable: "false" });
+  p.loadArt = el("div", { class: "p-load-art", "aria-hidden": "true" },
+    el("div", { class: "p-load-art-fallback" }, p.loadArtInitial, el("i", {})), p.loadArtImg);
+  p.loadArtImg.addEventListener("load", () => p.loadArt.classList.add("has-art"));
+  p.loadArtImg.addEventListener("error", () => p.loadArt.classList.remove("has-art"));
+  p.loadTitle = el("div", { class: "p-load-title" });
+  p.loadEp = el("div", { class: "p-load-ep" });
+  p.loadStage = el("div", { class: "p-load-stage", role: "status" }, "Loading video…");
+  p.loadStatus = el("div", { class: "p-load-status" }, p.loadStage);
+  p.loadBackBtn = el("button", { id: "p-load-back", class: "p-back p-load-back", type: "button", title: "Back (Esc)", "aria-label": "Back", html: icon("chevronLeft", 18) });
+  p.loadEl = el("div", { class: "p-loading", hidden: true }, p.loadPoster, p.loadBackBtn,
+    el("div", { class: "p-load-card" }, p.loadArt, p.loadTitle, p.loadEp, p.loadStatus));
+  p.ambientEl.after(p.loadEl);
+
+  p.nextTitleEl = el("div", { class: "p-next-title" });
+  p.nextCountEl = el("div", { class: "p-next-count", "aria-live": "polite" });
+  p.nextBarEl = el("i", {});
+  p.nextCard = el("div", { id: "p-next-card", class: "p-next-card", role: "alertdialog", "aria-label": "Up next", hidden: true },
+    el("div", { class: "p-next-kicker" }, "Up next"), p.nextTitleEl, p.nextCountEl,
+    el("div", { class: "p-next-bar", "aria-hidden": "true" }, p.nextBarEl),
+    el("div", { class: "p-next-btns" },
+      el("button", { class: "p-next-btn", type: "button", onclick: () => cancelAutoNext() }, "Cancel"),
+      el("button", { class: "p-next-btn primary", type: "button", onclick: () => advanceAutoNext() }, "Play now")));
+  shell.append(p.nextCard);
+
+  p.miniPlayBtn = el("button", { id: "p-mini-play", class: "pbtn", type: "button", title: "Play/Pause (Space)", "aria-label": "Play or pause", html: icon("play", 17), onclick: () => togglePlay() });
+  p.miniTitleEl = el("span", { id: "p-mini-title", class: "p-mini-title" });
+  p.miniBar = el("div", { id: "p-mini-bar", class: "p-mini-bar", title: "Drag to move", hidden: true },
+    p.miniPlayBtn, p.miniTitleEl,
+    el("button", { id: "p-mini-upnext", class: "pbtn", type: "button", title: "Up next", "aria-label": "Up next", html: UPNEXT_SVG(17), onclick: () => toggleMiniUpNext() }),
+    el("button", { id: "p-mini-pip", class: "pbtn", type: "button", title: "Picture-in-picture — always on top (I)", "aria-label": "Picture in picture", html: PIP_SVG(17), onclick: () => togglePip() }),
+    el("button", { id: "p-mini-restore", class: "pbtn", type: "button", title: "Back to player", "aria-label": "Back to full player", html: icon("fullscreen", 18), onclick: () => exitMini() }),
+    el("button", { id: "p-mini-close", class: "pbtn", type: "button", title: "Close player (Esc)", "aria-label": "Close player", html: icon("close", 16), onclick: () => closeSession() }));
+  shell.append(p.miniBar);
+  p.miniUpNextEl = el("div", { id: "p-mini-upnext-list", class: "p-mini-upnext", hidden: true });
+  shell.append(p.miniUpNextEl);
+  wireMiniDrag();
+
+  p.skipBtn = $("p-skip");
+  p.skipLabel = el("span", {}, "Skip segment");
+  p.skipBtn.replaceChildren(el("span", { html: icon("next", 16) }), p.skipLabel);
+  p.skipBtn.onclick = () => {
+    const to = Number(p.skipBtn.dataset.to);
+    if (Number.isFinite(to)) seekTo(to + 0.01);
+    p.skipBtn.hidden = true;
+  };
+
+  p.cueStyle = document.createElement("style");
+  document.head.append(p.cueStyle);
+  paintCueStyle();
+  paintAspect();
+  root.classList.toggle("ambient-on", p.ambient);
+
+  // Volume / mute persisted (AniFam prefs shape, YouTube key).
+  const saved = prefs();
+  if (typeof saved.volume === "number") {
+    video.volume = Math.max(0, Math.min(1, saved.volume));
+    $("p-vol").value = Math.round(video.volume * 100);
+  }
+  video.muted = !!saved.muted;
+  paintMute();
+  video.playbackRate = p.speed;
+
+  wireChrome();
+  wirePipEvents();
+  wireGamepad();
+  return p;
+}
+
+/* ------------------------------ wiring ------------------------------ */
+
+function wireChrome() {
+  const p = P, v = p.video, root = p.root;
+  const back = () => sessionBack();
+  $("p-back").addEventListener("pointerdown", (e) => { e.stopPropagation(); back(); });
+  $("p-back").onclick = back;
+  p.loadBackBtn.addEventListener("pointerdown", (e) => { e.stopPropagation(); back(); });
+  p.loadBackBtn.onclick = back;
+  $("p-play").onclick = () => togglePlay();
+  $("p-back10").onclick = () => nudge(-10);
+  $("p-fwd10").onclick = () => nudge(10);
+  $("p-prev").onclick = () => stepQueue(-1);
+  $("p-next").onclick = () => stepQueue(1);
+  $("p-dl").onclick = () => p.session?.onDownload?.();
+  $("p-full").onclick = () => toggleFullscreen();
+  $("p-settings").onclick = () => (p.menuOpen ? closeMenu() : openMenu());
+  $("p-subs").onclick = () => toggleCaptions();
+  $("p-mute").onclick = () => {
+    v.muted = !v.muted;
+    paintMute();
+    savePrefs({ muted: v.muted });
+  };
+  $("p-vol").addEventListener("input", (e) => {
+    v.volume = e.target.value / 100;
+    v.muted = v.volume === 0;
+    paintMute();
+    savePrefs({ volume: v.volume, muted: v.muted });
+  });
+
+  v.addEventListener("play", () => { if (p.countdown) dismissCountdown(); paintPlay(); wake(); ambientSync(); });
+  v.addEventListener("pause", () => { paintPlay(); wake(true); ambientSync(); });
+  v.addEventListener("waiting", () => spinnerArm());
+  v.addEventListener("playing", () => { p.hasPlayed = true; spinnerHide(); shellSwitching(false); });
+  v.addEventListener("canplay", () => { p.hasPlayed = true; spinnerHide(); });
+  v.addEventListener("loadedmetadata", () => { $("p-dur").textContent = formatDuration(v.duration); paintMarks(); paintTime(); });
+  v.addEventListener("timeupdate", () => { paintTime(); updateSkipPill(); });
+  v.addEventListener("progress", () => paintBuffer());
+  v.addEventListener("seeked", () => paintTime());
+  v.addEventListener("ratechange", () => { p.speed = v.playbackRate; });
+  v.addEventListener("ended", () => onEnded());
+  v.addEventListener("volumechange", () => paintMute());
+
+  // Click = play/pause, double-click = fullscreen (task rule; mini:
+  // click toggles, double-click restores). Single click waits 200ms
+  // so a double-click never flashes a pause.
+  let clickTimer = null;
+  v.addEventListener("click", () => {
+    if (p.mini) { togglePlay(); return; }
+    clearTimeout(clickTimer);
+    clickTimer = setTimeout(() => togglePlay(), 200);
+  });
+  v.addEventListener("dblclick", () => {
+    clearTimeout(clickTimer);
+    if (p.mini) exitMini();
+    else toggleFullscreen();
+  });
+  v.addEventListener("contextmenu", (e) => {
+    e.preventDefault();
+    if (p.mini) return;
+    if (p.menuOpen) closeMenu();
+    const clean = root.classList.toggle("clean");
+    if (!clean) wake(true);
+  });
+
+  // Seekbar: the invisible range input is the scrub surface (AniFam).
+  const track = $("p-track"), seek = $("p-seek"), tip = $("p-tip");
+  track.addEventListener("mousemove", (e) => { if (!p.scrubbing) paintTip(e.clientX); }, { passive: true });
+  track.addEventListener("mouseleave", () => { tip.classList.remove("on"); stopPreview(); }, { passive: true });
+  seek.addEventListener("pointerdown", () => { p.scrubbing = true; track.classList.add("drag"); }, { passive: true });
+  seek.addEventListener("input", () => {
+    const t = (seek.value / 1000) * (v.duration || 0);
+    paintSeek(t);
+    paintTipAt(t);
+  });
+  const endScrub = () => {
+    if (!p.scrubbing) return;
+    p.scrubbing = false;
+    track.classList.remove("drag");
+    seekTo((seek.value / 1000) * (v.duration || 0));
+  };
+  seek.addEventListener("change", endScrub);
+  seek.addEventListener("pointerup", endScrub);
+  seek.addEventListener("pointercancel", endScrub);
+
+  // Menu dismissal: first click outside only closes the sheet.
+  root.addEventListener("click", (e) => {
+    if (!p.menuOpen) return;
+    if ($("p-menu").contains(e.target)) return;
+    if (e.target.closest?.("#p-settings, #p-subs")) return;
+    e.stopPropagation();
+    e.preventDefault();
+    closeMenu();
+  }, true);
+  document.addEventListener("pointerdown", (e) => {
+    if (!p.menuOpen || root.hidden || p.mini) return;
+    if (root.contains(e.target)) return;
+    closeMenu();
+  }, true);
+
+  let lastMoveTarget = null;
+  root.addEventListener("mousemove", (e) => {
+    if (e.target !== lastMoveTarget) {
+      lastMoveTarget = e.target;
+      p._overChrome = !!e.target.closest?.(".player-top, .player-sub, .player-bottom, #p-menu, #p-skip, .p-next-card");
+    }
+    wake();
+  }, { passive: true });
+  root.addEventListener("click", (e) => { if (e.target !== v) wake(); });
+
+  document.addEventListener("keydown", onKey, true);
+  document.addEventListener("fullscreenchange", () => {
+    paintFullscreen();
+    if (!document.fullscreenElement && !root.hidden && p._wasFullscreen && !p._leavingFullscreen) {
+      toast("Press Esc again to go back");
+    }
+    if (!document.fullscreenElement) { p._wasFullscreen = false; p._leavingFullscreen = false; }
+  });
+  document.addEventListener("visibilitychange", () => ambientSync());
+}
+
+function onKey(e) {
+  const p = P;
+  if (!p || p.root.hidden || !p.session) return;
+  if (p.pipOut) {
+    if (e.code === "KeyI" && !e.ctrlKey && !e.metaKey && !e.altKey && !isField(e.target)) {
+      e.preventDefault();
+      window.desktop?.pipRequestReturn?.().catch(() => {});
+    }
+    return;
+  }
+  if (!document.getElementById("modal-root").hidden) return;
+  if (e.code === "Escape" && !e.ctrlKey && !e.metaKey && !e.altKey) {
+    const t = e.target;
+    if (t && (t.tagName === "TEXTAREA" || t.tagName === "SELECT" || t.isContentEditable ||
+      (t.tagName === "INPUT" && t.type !== "range"))) return;
+    if (p.menuOpen) { closeMenu(); e.preventDefault(); }
+    else if (p.countdown) { cancelAutoNext(); e.preventDefault(); }
+    else if (p.mini) { exitMini(); e.preventDefault(); }
+    else if (document.fullscreenElement) return; // browser exits fullscreen first
+    else { sessionBack(); e.preventDefault(); }
+    return;
+  }
+  if (p.countdown && (e.code === "Space" || e.code === "Enter") &&
+      !e.ctrlKey && !e.metaKey && !e.altKey && !p.nextCard.contains(e.target) && !isField(e.target)) {
+    e.preventDefault();
+    advanceAutoNext();
+    return;
+  }
+  if (isField(e.target) || e.ctrlKey || e.metaKey || e.altKey) return;
+  switch (e.code) {
+    case "Space": case "KeyK": e.preventDefault(); togglePlay(); break;
+    case "ArrowRight": case "KeyL": e.preventDefault(); nudge(10); break;
+    case "ArrowLeft": case "KeyJ": e.preventDefault(); nudge(-10); break;
+    case "ArrowUp": e.preventDefault(); volumeBy(0.05); break;
+    case "ArrowDown": e.preventDefault(); volumeBy(-0.05); break;
+    case "KeyM": p.video.muted = !p.video.muted; paintMute(); savePrefs({ muted: p.video.muted }); break;
+    case "KeyC": toggleCaptions(); break;
+    case "KeyA": cycleAspect(e.shiftKey ? -1 : 1); break;
+    case "Equal": case "NumpadAdd": e.preventDefault(); setSpeed(nextSpeed(p.speed, 1), true); break;
+    case "Minus": case "NumpadSubtract": e.preventDefault(); setSpeed(nextSpeed(p.speed, -1), true); break;
+    case "KeyN": stepQueue(1); break;
+    case "KeyP": stepQueue(-1); break;
+    case "KeyF": if (p.mini) exitMini(); else toggleFullscreen(); break;
+    case "KeyI": togglePip(); break;
+  }
+}
+function isField(t) {
+  return t && (t.tagName === "INPUT" || t.tagName === "SELECT" || t.tagName === "TEXTAREA" || t.isContentEditable);
+}
+
+/* ------------------------------ transport ------------------------------ */
+
+function togglePlay() {
+  const v = P.video;
+  if (v.paused || v.ended) v.play().catch(() => {});
+  else v.pause();
+}
+function seekTo(t) {
+  if (!Number.isFinite(t)) return;
+  if (P.engine) P.engine.seekTo(t);
+  else { try { P.video.currentTime = t; } catch { /* ignore */ } }
+  paintSeek(t);
+}
+function nudge(delta) {
+  const v = P.video;
+  seekTo(Math.max(0, Math.min(v.duration || Infinity, (v.currentTime || 0) + delta)));
+  const flash = delta < 0 ? $("p-flash-l") : $("p-flash-r");
+  flash.textContent = delta < 0 ? "-10s" : "+10s";
+  flash.classList.remove("go");
+  void flash.offsetWidth;
+  flash.classList.add("go");
+}
+function volumeBy(delta) {
+  const v = P.video;
+  v.volume = Math.max(0, Math.min(1, v.volume + delta));
+  v.muted = v.volume === 0;
+  $("p-vol").value = Math.round(v.volume * 100);
+  paintMute();
+  savePrefs({ volume: v.volume, muted: v.muted });
+  toast(`Volume ${Math.round(v.volume * 100)}%`, 1200);
+}
+function setSpeed(rate, announce) {
+  P.speed = rate;
+  if (P.engine) P.engine.setSpeed(rate);
+  P.video.playbackRate = rate;
+  savePrefs({ speed: rate });
+  if (announce) toast(`Speed ${rate}x`, 1200);
+  if (P.menuOpen) paintMenu();
+}
+function toggleFullscreen() {
+  const p = P;
+  if (document.fullscreenElement) {
+    p._leavingFullscreen = true;
+    document.exitFullscreen().catch(() => {});
+  } else {
+    p._wasFullscreen = true;
+    p.root.requestFullscreen?.().catch(() => {});
+  }
+}
+function paintFullscreen() {
+  $("p-full").innerHTML = icon(document.fullscreenElement ? "exitFullscreen" : "fullscreen", 18);
+}
+function paintPlay() {
+  const paused = P.video.paused || P.video.ended;
+  $("p-play").innerHTML = icon(paused ? "play" : "pause", 17);
+  P.miniPlayBtn.innerHTML = icon(paused ? "play" : "pause", 17);
+  P.root.classList.toggle("playing", !paused);
+}
+function paintMute() {
+  const v = P.video;
+  $("p-mute").innerHTML = icon(v.muted || v.volume === 0 ? "volumeOff" : "volume", 18);
+  if (document.activeElement !== $("p-vol")) $("p-vol").value = Math.round((v.muted ? 0 : v.volume) * 100);
+}
+function toast(msg, ms = 3200) {
+  const t = $("p-toast");
+  if (!String(msg).startsWith("Aspect ")) t.classList.remove("aspect");
+  t.textContent = msg;
+  t.classList.add("on");
+  clearTimeout(P._toastTimer);
+  P._toastTimer = setTimeout(() => t.classList.remove("on"), ms);
+}
+function wake(hold) {
+  const p = P;
+  p.root.classList.remove("idle");
+  p._lastWake = performance.now();
+  if (p.mini || hold || p._overChrome || p.video.paused) {
+    clearTimeout(p._idle);
+    p._idle = null;
+    return;
+  }
+  if (p._idle) return;
+  const tick = () => {
+    const remain = IDLE_MS - (performance.now() - p._lastWake);
+    if (remain > 0) { p._idle = setTimeout(tick, remain); return; }
+    p._idle = null;
+    if (!p.video.paused && !p.menuOpen && !p._overChrome && !p.mini) p.root.classList.add("idle");
+  };
+  p._idle = setTimeout(tick, IDLE_MS);
+}
+function shellSwitching(on) { P.shell.classList.toggle("switching", !!on); }
+
+/* ------------------------------ seekbar paint ------------------------------ */
+
+function paintSeek(t) {
+  const v = P.video, d = v.duration || 0;
+  const frac = d > 0 ? Math.max(0, Math.min(1, t / d)) : 0;
+  $("p-fill").style.width = `${frac * 100}%`;
+  $("p-thumb").style.left = `${frac * 100}%`;
+  if (!P.scrubbing) $("p-seek").value = Math.round(frac * 1000);
+  $("p-cur").textContent = formatDuration(t);
+}
+function paintTime() {
+  if (!P.scrubbing) paintSeek(P.video.currentTime || 0);
+  paintBuffer();
+}
+function paintBuffer() {
+  const v = P.video, d = v.duration || 0;
+  let end = 0;
+  try {
+    for (let i = 0; i < v.buffered.length; i++) {
+      if (v.buffered.start(i) <= (v.currentTime || 0) + 0.5) end = Math.max(end, v.buffered.end(i));
+    }
+  } catch { /* ignore */ }
+  $("p-buffer").style.width = d > 0 ? `${Math.min(100, (end / d) * 100)}%` : "0%";
+}
+function paintMarks() {
+  const d = P.video.duration;
+  const segs = P.session?.sponsorSegments || [];
+  $("p-marks").replaceChildren(...(Number.isFinite(d) && d > 0
+    ? segs.map((seg) => el("span", {
+        class: "p-mark",
+        title: seg.category,
+        style: `left:${Math.max(0, Math.min(1, seg.start / d)) * 100}%;width:${Math.max(0.4, (Math.min(1, seg.end / d) - Math.max(0, seg.start / d)) * 100)}%`,
+      }))
+    : []));
+}
+function paintTip(clientX) {
+  const track = $("p-track"), rect = track.getBoundingClientRect();
+  const frac = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+  paintTipAt(frac * (P.video.duration || 0), frac);
+}
+function paintTipAt(t, frac) {
+  const tip = $("p-tip"), track = $("p-track");
+  const d = P.video.duration || 0;
+  const f = frac != null ? frac : d > 0 ? t / d : 0;
+  tip.querySelector(".seek-tip-time").textContent = formatDuration(t);
+  const w = track.clientWidth || 1;
+  tip.style.left = `${Math.max(40, Math.min(w - 40, f * w))}px`;
+  tip.classList.add("on");
+  // Clone-frame preview (no YouTube storyboard in the backend): a
+  // second muted element on the same video stream, seeked throttled.
+  // Any failure leaves the time-only pill.
+  if (P.seekPreview && !P.mini && P.session) previewFrame(t);
+}
+function previewFrame(t) {
+  const now = performance.now();
+  if (now - P._previewAt < 160) return;
+  P._previewAt = now;
+  const frame = $("p-tip").querySelector(".seek-tip-frame");
+  const src = P.video.currentSrc || P.video.src;
+  if (!src || src.startsWith("blob:")) { frame.hidden = true; return; } // HLS blob: time only
+  if (!P._previewVideo) {
+    P._previewVideo = $("p-tip").querySelector(".seek-tip-video");
+    P._previewVideo.addEventListener("error", () => { frame.hidden = true; });
+    P._previewVideo.addEventListener("seeked", () => { frame.hidden = false; });
+  }
+  const pv = P._previewVideo;
+  if (pv.getAttribute("src") !== src) { pv.src = src; pv.load(); }
+  try { pv.currentTime = t; } catch { frame.hidden = true; }
+}
+function stopPreview() {
+  const frame = $("p-tip")?.querySelector(".seek-tip-frame");
+  if (frame) frame.hidden = true;
+}
+
+/* ------------------------------ aspect ------------------------------ */
+
+function paintAspect() {
+  const a = ASPECTS.find((x) => x[0] === P.aspect) || ASPECTS[0];
+  P.root.dataset.aspect = a[0];
+  if (a[2]) P.root.style.setProperty("--ar", String(a[2]));
+  else P.root.style.removeProperty("--ar");
+  if (P.aspectBtn) {
+    P.aspectBtn.title = `Aspect ratio: ${a[1]} (A)`;
+    P.aspectBtn.setAttribute("aria-label", `Aspect ratio ${a[1]}`);
+  }
+}
+function cycleAspect(dir) {
+  P.aspect = nextAspect(P.aspect, dir);
+  savePrefs({ aspect: P.aspect });
+  paintAspect();
+  $("p-toast").classList.add("aspect");
+  toast(`Aspect ${aspectLabel(P.aspect)}`, 1400);
+}
+
+/* ------------------------------ loading stage / spinner ------------------------------ */
+
+function spinnerArm() {
+  if (P.spinner.classList.contains("on") || P._spinnerTimer) return;
+  P._spinnerTimer = setTimeout(() => {
+    P._spinnerTimer = null;
+    P.spinner.classList.add("on");
+    if (!P.hasPlayed) loadStageShow("Buffering…");
+  }, 400);
+}
+function spinnerShow() {
+  clearTimeout(P._spinnerTimer);
+  P._spinnerTimer = null;
+  P.spinner.classList.add("on");
+}
+function spinnerHide() {
+  clearTimeout(P._spinnerTimer);
+  P._spinnerTimer = null;
+  P.spinner.classList.remove("on");
+  loadStageHide();
+}
+function loadStageShow(stage) {
+  const s = P.session;
+  if (stage) P.loadStage.textContent = stage;
+  P.loadTitle.textContent = s?.details?.title || "";
+  P.loadEp.textContent = s?.details?.channelName || "";
+  const thumb = s?.thumb || "";
+  P.loadPoster.style.backgroundImage = thumb ? `url("${thumb.replace(/"/g, "%22")}")` : "";
+  const initial = (s?.details?.title || "").trim().match(/[\p{L}\p{N}]/u)?.[0];
+  P.loadArtInitial.textContent = initial ? initial.toUpperCase() : "Y";
+  if (thumb && P.loadArtImg.getAttribute("src") !== thumb) {
+    P.loadArt.classList.remove("has-art");
+    P.loadArtImg.src = thumb;
+    if (P.loadArtImg.complete && P.loadArtImg.naturalWidth) P.loadArt.classList.add("has-art");
+  }
+  if (P.spinner.parentElement !== P.loadStatus) P.loadStatus.prepend(P.spinner);
+  P.loadEl.hidden = false;
+  P.root.classList.add("loading-stage");
+}
+function loadStageHide() {
+  P.loadEl.hidden = true;
+  P.root.classList.remove("loading-stage");
+  if (P.spinner.parentElement === P.loadStatus) {
+    if (P._spinnerHome) P._spinnerHome.before(P.spinner);
+    else P.shell.append(P.spinner);
+  }
+}
+
+/* ------------------------------ SponsorBlock pill ------------------------------ */
+
+function updateSkipPill() {
+  const segs = P.session?.sponsorSegments || [];
+  const t = P.video.currentTime || 0;
+  const seg = segs.find((s) => t >= s.start && t < s.end);
+  // Auto-skip is the engine's job; the pill is the manual way through
+  // a segment whose category is muted or SponsorBlock is off.
+  const manual = seg && (!state.sponsorBlock || !segmentEnabled(seg, P.mutedCats));
+  if (!manual) { P.skipBtn.hidden = true; return; }
+  P.skipLabel.textContent = `Skip ${seg.category}`;
+  P.skipBtn.dataset.to = String(seg.end);
+  P.skipBtn.hidden = false;
+}
+
+/* ------------------------------ captions ------------------------------ */
+
+function paintCueStyle() { P.cueStyle.textContent = cueStyleCss(P.subStyle); }
+function paintCc() {
+  const on = P.captionsOn && P.captionIndex >= 0;
+  $("p-subs").innerHTML = CC_SVG(on);
+  $("p-subs").classList.toggle("on", on);
+  $("p-subs").title = P.session?.subtitles?.length ? "Subtitles (C)" : "No subtitles for this video";
+}
+async function applyCaptions() {
+  const subs = P.session?.subtitles || [];
+  const gen = (P._captionGen = (P._captionGen || 0) + 1);
+  if (!P.captionsOn || P.captionIndex < 0 || !subs[P.captionIndex]) {
+    if (P.captionTrack?.track) P.captionTrack.track.mode = "disabled";
+    P._captionKey = null;
+    paintCc();
+    return;
+  }
+  const sub = subs[P.captionIndex];
+  // Re-applying the same track must be a no-op: Chromium appends
+  // cues when a <track> src changes, and removing the element does
+  // not remove its TextTrack — either route duplicates cues on
+  // screen (seen in the live-use harness). Only a real change
+  // (video / language / position) builds a fresh element, with the
+  // old track disabled first.
+  const key = `${P.session.videoId}|${P.captionIndex}|${P.subPos}`;
+  if (P._captionKey === key && P.captionTrack) {
+    if (P.captionTrack.track) P.captionTrack.track.mode = "showing";
+    paintCc();
+    return;
+  }
+  let src = sub.url;
+  try {
+    const resp = await fetch(sub.url);
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    const text = await resp.text();
+    if (!/WEBVTT/.test(text.slice(0, 200))) throw new Error("not WebVTT");
+    src = URL.createObjectURL(new Blob([liftCues(text, P.subPos)], { type: "text/vtt" }));
+  } catch {
+    // Direct track load as the fallback; if the caption host sends no
+    // CORS headers the track simply never loads and we say so.
+    src = sub.url;
+  }
+  if (gen !== P._captionGen) return; // superseded while fetching
+  if (P.captionTrack?.track) P.captionTrack.track.mode = "disabled";
+  P.captionTrack?.remove();
+  const track = document.createElement("track");
+  track.kind = "subtitles";
+  track.label = sub.name || sub.languageCode || "Subtitles";
+  track.srclang = sub.languageCode || "en";
+  track.dataset.ytCc = "1";
+  track.addEventListener("error", () => toast("Subtitles could not be loaded for this video", 3600));
+  track.src = src;
+  P.video.append(track);
+  P.captionTrack = track;
+  P._captionKey = key;
+  if (track.track) track.track.mode = "showing";
+  paintCc();
+}
+function pickCaptionIndex(subs) {
+  if (!subs?.length) return -1;
+  const byLang = subs.findIndex((s) => s.languageCode === P.captionLang);
+  if (byLang >= 0) return byLang;
+  const def = subs.findIndex((s) => s.isDefault);
+  return def >= 0 ? def : 0;
+}
+function toggleCaptions() {
+  const subs = P.session?.subtitles || [];
+  if (!subs.length) { toast("No subtitles for this video", 2400); return; }
+  P.captionsOn = !P.captionsOn;
+  if (P.captionsOn && P.captionIndex < 0) P.captionIndex = pickCaptionIndex(subs);
+  savePrefs({ captionsOn: P.captionsOn });
+  applyCaptions();
+  toast(P.captionsOn ? `Subtitles on (${subs[P.captionIndex]?.name || subs[P.captionIndex]?.languageCode || ""})` : "Subtitles off", 1800);
+  if (P.menuOpen) paintMenu();
+}
+function selectCaption(index) {
+  P.captionIndex = index;
+  P.captionsOn = index >= 0;
+  if (index >= 0) P.captionLang = P.session.subtitles[index]?.languageCode || "";
+  savePrefs({ captionsOn: P.captionsOn, captionLang: P.captionLang });
+  applyCaptions();
+}
+
+/* ------------------------------ ambient ------------------------------ */
+
+function ambientSync() {
+  const run = P.ambient && P.session && !P.mini && !P.pipOut && !document.hidden && !P.video.paused;
+  if (run && !P._ambientTimer) {
+    sampleAmbient();
+    P._ambientTimer = setInterval(sampleAmbient, 1000);
+  } else if (!run && P._ambientTimer) {
+    clearInterval(P._ambientTimer);
+    P._ambientTimer = null;
+  }
+}
+function sampleAmbient() {
+  try {
+    if (!P._ambientCanvas) {
+      P._ambientCanvas = document.createElement("canvas");
+      P._ambientCanvas.width = 16;
+      P._ambientCanvas.height = 9;
+    }
+    const ctx = P._ambientCanvas.getContext("2d", { willReadFrequently: true });
+    ctx.drawImage(P.video, 0, 0, 16, 9);
+    const data = ctx.getImageData(0, 0, 16, 9).data; // throws when tainted
+    let r = 0, g = 0, b = 0, n = 0;
+    for (let i = 0; i < data.length; i += 16) { r += data[i]; g += data[i + 1]; b += data[i + 2]; n++; }
+    const target = [r / n, g / n, b / n];
+    P._ambientRgb = P._ambientRgb ? P._ambientRgb.map((x, i) => x + (target[i] - x) * 0.4) : target;
+    const [pr, pg, pb] = P._ambientRgb.map((x) => Math.round(x));
+    P.ambientEl.style.setProperty("--ambient-rgb", `${pr} ${pg} ${pb}`);
+  } catch {
+    // Cross-origin stream taints the canvas: fall back to the
+    // thumbnail's average through the Rust palette sampler.
+    if (P._ambientTainted) return;
+    P._ambientTainted = true;
+    const thumb = P.session?.thumb;
+    if (thumb && window.desktop?.posterPalette) {
+      window.desktop.posterPalette(thumb).then((pal) => {
+        const c = pal?.dominant || pal?.[0];
+        if (c) P.ambientEl.style.setProperty("--ambient-rgb", `${c.r} ${c.g} ${c.b}`);
+      }).catch(() => {});
+    }
+  }
+}
+
+/* ------------------------------ settings sheet ------------------------------ */
+
+function openMenu() {
+  P.menuOpen = true;
+  $("p-menu").hidden = false;
+  P.root.classList.remove("idle");
+  paintMenu();
+}
+function closeMenu() {
+  P.menuOpen = false;
+  P.openSelect = null;
+  const menu = $("p-menu");
+  menu.hidden = true;
+  menu.replaceChildren();
+  wake();
+}
+function group(key, label, ...body) {
+  return el("div", { class: "pm-group", "data-group": key },
+    label ? el("div", { class: "pm-label" }, label) : null, ...body);
+}
+function chip(label, active, onclick, disabled) {
+  return el("button", { class: "pm-chip" + (active ? " on" : ""), type: "button", disabled: !!disabled, onclick }, label);
+}
+function field(label, chips) {
+  return el("div", { class: "pm-field" },
+    el("span", { class: "pm-field-label" }, label),
+    el("div", { class: "pm-chips" }, chips));
+}
+function selectField(label, key, options) {
+  const open = P.openSelect === key;
+  const current = options.find((o) => o.active) || options[0];
+  const menu = el("div", { class: "pm-list pm-lang-menu pm-select-menu", role: "listbox", hidden: !open },
+    options.map((o) => el("button", {
+      class: "pm-row" + (o.active ? " on" : ""), type: "button", role: "option",
+      "aria-selected": String(!!o.active),
+      onclick: () => { P.openSelect = null; o.onclick(); if (P.menuOpen) paintMenu(); },
+    }, el("span", { class: "pm-row-name" }, o.label),
+       el("span", { class: "pm-row-check", html: icon("check", 14) }))));
+  return el("div", { class: "pm-field pm-select-field" },
+    el("span", { class: "pm-field-label" }, label),
+    el("div", { class: "pm-select" },
+      el("button", {
+        class: "pm-lang-btn" + (open ? " on" : ""), type: "button",
+        "aria-haspopup": "listbox", "aria-expanded": String(open), title: label,
+        onclick: () => { P.openSelect = open ? null : key; paintMenu(); },
+      }, el("span", { class: "pm-lang-name" }, current?.label || ""),
+         el("span", { class: "pm-lang-chev", html: icon("chevronDown", 14) })),
+      menu));
+}
+function placeOpenSelect() {
+  if (!P.openSelect) return;
+  requestAnimationFrame(() => {
+    const menu = $("p-menu").querySelector(".pm-select-menu:not([hidden]), .pm-lang-menu:not([hidden])");
+    if (!menu || !P.menuOpen) return;
+    const sheet = $("p-menu").getBoundingClientRect();
+    const box = menu.parentElement.getBoundingClientRect();
+    const list = menu.getBoundingClientRect();
+    if (list.height > sheet.bottom - box.bottom && box.top - sheet.top > sheet.bottom - box.bottom) {
+      menu.classList.add("pm-select-up");
+    }
+  });
+}
+function paintMenu() {
+  const s = P.session;
+  if (!s) return;
+  const speedField = selectField("Speed", "speed",
+    SPEEDS.map((sp) => ({ label: `${sp}x`, active: P.speed === sp, onclick: () => setSpeed(sp) })));
+  const qOpts = qualityOptions(s.streams);
+  const currentHeight = P.engine?.height || (pickQuality(s.streams, state.maxHeight) || {}).height || 0;
+  const qualityField = qOpts.length
+    ? selectField("Quality", "quality", qOpts.map((o) => ({
+        label: o.label,
+        active: o.value === currentHeight,
+        onclick: async () => {
+          toast(`Quality ${o.label}`, 1600);
+          await P.engine?.setQuality(o.value);
+          paintMenu();
+        },
+      })))
+    : null;
+
+  const subs = s.subtitles || [];
+  const subsOn = P.captionsOn && P.captionIndex >= 0;
+  let langSelect = null;
+  if (subsOn && subs.length) {
+    const menu = el("div", { class: "pm-list pm-lang-menu", role: "listbox", hidden: P.openSelect !== "lang" },
+      subs.map((t, i) => el("button", {
+        class: "pm-row" + (P.captionIndex === i ? " on" : ""), type: "button", role: "option",
+        "aria-selected": String(P.captionIndex === i),
+        onclick: () => { P.openSelect = null; selectCaption(i); paintMenu(); },
+      }, el("span", { class: "pm-row-name" }, t.name || t.languageCode || `Track ${i + 1}`),
+         el("span", { class: "pm-row-check", html: icon("check", 14) }))));
+    langSelect = el("div", { class: "pm-lang pm-select" },
+      el("button", {
+        class: "pm-lang-btn" + (P.openSelect === "lang" ? " on" : ""), type: "button",
+        "aria-haspopup": "listbox", "aria-expanded": String(P.openSelect === "lang"), title: "Subtitle language",
+        onclick: () => { P.openSelect = P.openSelect === "lang" ? null : "lang"; paintMenu(); },
+      }, el("span", { class: "pm-lang-name" }, subs[P.captionIndex]?.name || subs[P.captionIndex]?.languageCode || ""),
+         el("span", { class: "pm-lang-chev", html: icon("chevronDown", 14) })),
+      menu);
+  }
+  const subsRow = el("div", { class: "pm-field pm-subs-row", "data-group": "subs" },
+    el("span", { class: "pm-field-label" }, "Subtitles"),
+    el("div", { class: "pm-chips pm-subs-toggle" },
+      chip("Off", !subsOn, () => { selectCaption(-1); paintMenu(); }),
+      chip("On", subsOn, () => { selectCaption(pickCaptionIndex(subs)); paintMenu(); }, !subs.length)),
+    langSelect);
+  const subsNote = !subs.length ? el("div", { class: "pm-empty pm-subs-note" }, "No subtitles for this video") : null;
+
+  const cats = sponsorCategories(s.sponsorSegments);
+  const sbRow = el("div", { class: "pm-field pm-subs-row", "data-group": "sponsorblock" },
+    el("span", { class: "pm-field-label" }, "SponsorBlock"),
+    el("div", { class: "pm-chips pm-subs-toggle" },
+      chip("Off", !state.sponsorBlock, () => setSponsor(false)),
+      chip("On", !!state.sponsorBlock, () => setSponsor(true))));
+  const sbCats = cats.length && state.sponsorBlock
+    ? field("Skip", cats.map((c) => chip(c, !P.mutedCats.includes(c), () => {
+        P.mutedCats = P.mutedCats.includes(c) ? P.mutedCats.filter((x) => x !== c) : [...P.mutedCats, c];
+        savePrefs({ sbMuted: P.mutedCats });
+        paintMenu();
+      })))
+    : null;
+  const sbNote = !cats.length ? el("div", { class: "pm-empty pm-subs-note" }, "No sponsor segments on this video") : null;
+
+  const ambientRow = el("div", { class: "pm-ambient-row" },
+    el("div", { class: "pm-field" },
+      el("span", { class: "pm-field-label" }, "Ambient glow"),
+      el("div", { class: "pm-chips" },
+        chip("Off", !P.ambient, () => setAmbient(false)),
+        chip("On", P.ambient, () => setAmbient(true)))));
+  const previewRow = el("div", { class: "pm-ambient-row" },
+    el("div", { class: "pm-field" },
+      el("span", { class: "pm-field-label" }, "Thumbnail preview"),
+      el("div", { class: "pm-chips" },
+        chip("Off", !P.seekPreview, () => { P.seekPreview = false; savePrefs({ seekPreview: false }); stopPreview(); paintMenu(); }),
+        chip("On", P.seekPreview, () => { P.seekPreview = true; savePrefs({ seekPreview: true }); paintMenu(); }))));
+
+  const groups = [
+    group("play", null, speedField, qualityField, subsRow, subsNote, sbRow, sbCats, sbNote, ambientRow, previewRow),
+    subsOn && subs.length ? subStyleGroup() : null,
+    group("keys", null, keysToggle(), P.keysOpen ? keysGuide() : null),
+  ].filter(Boolean);
+
+  $("p-menu").replaceChildren(
+    el("div", { class: "pm-head" },
+      el("span", {}, "Playback settings"),
+      el("button", { class: "pm-close", type: "button", title: "Close (Esc)", "aria-label": "Close settings", html: icon("close", 16), onclick: () => closeMenu() })),
+    ...groups);
+  placeOpenSelect();
+}
+function setSponsor(on) {
+  setSponsorBlock(on);
+  P.engine?.setSponsorBlock(on, P.session?.sponsorSegments);
+  P.session?.onSponsorChange?.(on);
+  paintMenu();
+}
+function setAmbient(on) {
+  P.ambient = on;
+  savePrefs({ ambient: on });
+  P.root.classList.toggle("ambient-on", on);
+  ambientSync();
+  paintMenu();
+}
+function subStyleGroup() {
+  const styleField = (label, options, key) => {
+    const chips = options.map(([value, text, extra]) => {
+      const on = P.subStyle[key] === value;
+      if (key === "color") {
+        return el("button", {
+          class: "pm-chip pm-swatch" + (on ? " on" : ""), type: "button", title: text, "aria-label": text,
+          onclick: () => styleSub({ [key]: value }),
+        }, el("span", { class: "pm-dot", style: `background:${extra}` }));
+      }
+      return chip(text, on, () => styleSub({ [key]: value }));
+    });
+    const row = field(label, chips);
+    if (key === "color") row.lastChild.classList.add("pm-chips-swatch");
+    return row;
+  };
+  const posRow = field("Position", [
+    chip("↑", false, () => setSubPos(P.subPos - 4)),
+    el("span", { class: "pm-chip pm-pos-value", "aria-live": "polite" }, `${P.subPos}%`),
+    chip("↓", false, () => setSubPos(P.subPos + 4)),
+    chip("Reset", P.subPos === 84, () => setSubPos(84)),
+  ]);
+  const toggle = el("button", {
+    class: "pm-more" + (P.subStyleOpen ? " on" : ""), type: "button", "aria-expanded": String(P.subStyleOpen),
+    onclick: () => { P.subStyleOpen = !P.subStyleOpen; paintMenu(); },
+  }, el("span", {}, "Subtitle style"),
+     el("span", { class: "pm-more-ico", html: icon("chevronDown", 16) }));
+  return group("substyle", null, toggle,
+    P.subStyleOpen
+      ? el("div", { class: "pm-substyle-body" },
+          styleField("Size", SUB_SIZES, "size"),
+          styleField("Colour", SUB_COLORS, "color"),
+          styleField("Outline", SUB_EDGES, "edge"),
+          styleField("Backdrop", SUB_BGS, "bg"),
+          posRow)
+      : null);
+}
+function styleSub(patch) {
+  P.subStyle = { ...P.subStyle, ...patch };
+  savePrefs({ subStyle: P.subStyle });
+  paintCueStyle();
+  paintMenu();
+}
+function setSubPos(pos) {
+  P.subPos = Math.max(8, Math.min(92, Math.round(pos)));
+  savePrefs({ subPos: P.subPos });
+  applyCaptions(); // cue line is baked into the lifted VTT
+  paintMenu();
+}
+function keysToggle() {
+  return el("button", {
+    class: "pm-more" + (P.keysOpen ? " on" : ""), type: "button", "aria-expanded": String(P.keysOpen),
+    onclick: () => { P.keysOpen = !P.keysOpen; paintMenu(); },
+  }, el("span", {}, "Keyboard shortcuts"),
+     el("span", { class: "pm-more-ico", html: icon("chevronDown", 16) }));
+}
+function keysGuide() {
+  const rows = [
+    ["Space / K", "Play · pause"], ["← → / J L", "Back · forward 10s"],
+    ["↑ ↓", "Volume"], ["M", "Mute"], ["A / Shift+A", "Aspect ratio"],
+    ["+ −", "Speed up · down"], ["C", "Subtitles"], ["N / P", "Next · previous video"],
+    ["F", "Fullscreen"], ["F11", "Window fullscreen"], ["I", "Picture-in-picture"],
+    ["Esc", "Close menu · back"],
+  ];
+  return el("div", { class: "pm-keys" },
+    rows.flatMap(([k, t]) => [el("kbd", {}, k), el("span", {}, t)]));
+}
+
+/* ------------------------------ queue / auto-next ------------------------------ */
+
+function stepQueue(dir) {
+  const s = P.session;
+  if (!s) return;
+  const next = queueStep(s.queue, s.videoId, dir);
+  if (!next) { toast(dir > 0 ? "No next video" : "No previous video", 1800); return; }
+  dismissCountdown();
+  s.onNavigate?.(next.id, s);
+}
+function onEnded() {
+  const s = P.session;
+  if (!s) return;
+  s.onEnded?.();
+  const next = queueStep(s.queue, s.videoId, 1);
+  if (next && s.autoplayNext !== false) showAutoNext(next);
+}
+function showAutoNext(next) {
+  dismissCountdown();
+  closeMenu();
+  P.nextTitleEl.textContent = next.title || "Next video";
+  const st = { next, endsAt: Date.now() + 5000, left: 5, timer: null };
+  P.countdown = st;
+  P.nextCard.hidden = false;
+  P.root.classList.add("countdown");
+  P.nextCountEl.textContent = "Next video in 5";
+  P.nextBarEl.classList.remove("run");
+  void P.nextBarEl.offsetWidth;
+  P.nextBarEl.classList.add("run");
+  wake(true);
+  st.timer = setInterval(() => {
+    if (P.countdown !== st) return;
+    const left = Math.ceil((st.endsAt - Date.now()) / 1000);
+    if (left <= 0) { advanceAutoNext(); return; }
+    if (left !== st.left) {
+      st.left = left;
+      P.nextCountEl.textContent = `Next video in ${left}`;
+    }
+  }, 200);
+}
+function cancelAutoNext() {
+  if (!P.countdown) return;
+  dismissCountdown();
+  wake(true);
+}
+function advanceAutoNext() {
+  const st = P.countdown;
+  if (!st) return;
+  dismissCountdown();
+  P.session?.onNavigate?.(st.next.id, P.session);
+}
+function dismissCountdown() {
+  if (!P?.countdown) return;
+  clearInterval(P.countdown.timer);
+  P.countdown = null;
+  P.nextCard.hidden = true;
+  P.nextBarEl.classList.remove("run");
+  P.root.classList.remove("countdown");
+}
+
+/* ------------------------------ mini ------------------------------ */
+
+export function enterMini() {
+  const p = build();
+  if (!p.session || p.mini || p.pipOut) return;
+  if (document.fullscreenElement) {
+    p._leavingFullscreen = true;
+    document.exitFullscreen().catch(() => {});
+  }
+  closeMenu();
+  stopPreview();
+  p.mini = true;
+  p.root.classList.remove("idle", "clean", "watch-page");
+  p.root.classList.add("mini");
+  document.body.append(p.root);
+  p.root.hidden = false;
+  p.miniBar.hidden = false;
+  p.miniTitleEl.textContent = p.session.details?.title || "";
+  applyMiniPos();
+  paintPlay();
+  ambientSync();
+  p.session.onMiniChange?.(true);
+}
+export function exitMini() {
+  const p = build();
+  if (p.pipOut) {
+    window.desktop?.pipRequestReturn?.().catch(() => {});
+    return;
+  }
+  if (!p.mini) return;
+  // Expanding restores the watch page; the router re-slots this same
+  // session (openSession sees the same videoId and keeps the stream).
+  p.session?.onExpand?.(p.session.videoId);
+}
+function leaveMiniToSlot(slot) {
+  const p = P;
+  p.mini = false;
+  p.miniUpNextEl.hidden = true;
+  p.root.classList.remove("mini");
+  p.miniBar.hidden = true;
+  clearMiniPos();
+  slot.append(p.root);
+  p.root.classList.add("watch-page");
+  p.root.hidden = false;
+  wake();
+  ambientSync();
+}
+function wireMiniDrag() {
+  const p = P;
+  let drag = null;
+  p.miniBar.addEventListener("pointerdown", (e) => {
+    if (!p.mini || e.button !== 0 || e.target.closest("button")) return;
+    const rect = p.shell.getBoundingClientRect();
+    drag = { dx: e.clientX - rect.left, dy: e.clientY - rect.top, moved: false };
+    try { p.miniBar.setPointerCapture?.(e.pointerId); } catch { /* synthetic */ }
+    e.preventDefault();
+  });
+  p.miniBar.addEventListener("pointermove", (e) => {
+    if (!drag) return;
+    drag.moved = true;
+    placeMini(e.clientX - drag.dx, e.clientY - drag.dy);
+  });
+  const end = () => {
+    if (drag?.moved) {
+      const rect = p.shell.getBoundingClientRect();
+      savePrefs({ miniPos: { x: Math.round(rect.left), y: Math.round(rect.top) } });
+    }
+    drag = null;
+  };
+  p.miniBar.addEventListener("pointerup", end);
+  p.miniBar.addEventListener("pointercancel", end);
+  window.addEventListener("resize", () => { if (p.mini) applyMiniPos(); }, { passive: true });
+}
+function placeMini(x, y) {
+  const w = P.shell.offsetWidth || 360, h = P.shell.offsetHeight || 202;
+  const cx = Math.max(8, Math.min(window.innerWidth - w - 8, x));
+  const cy = Math.max(8, Math.min(window.innerHeight - h - 8, y));
+  P.shell.style.left = `${cx}px`;
+  P.shell.style.top = `${cy}px`;
+  P.shell.style.right = "auto";
+  P.shell.style.bottom = "auto";
+}
+function applyMiniPos() {
+  const pos = prefs().miniPos;
+  if (pos && Number.isFinite(pos.x) && Number.isFinite(pos.y)) placeMini(pos.x, pos.y);
+}
+function clearMiniPos() {
+  P.shell.style.left = "";
+  P.shell.style.top = "";
+  P.shell.style.right = "";
+  P.shell.style.bottom = "";
+}
+function toggleMiniUpNext() {
+  const host = P.miniUpNextEl;
+  host.hidden = !host.hidden;
+  if (host.hidden) return;
+  const s = P.session;
+  const at = (s.queue || []).findIndex((v) => v.id === s.videoId);
+  const rows = (s.queue || []).slice(at + 1, at + 13);
+  host.replaceChildren(
+    el("div", { class: "p-mini-upnext-head" }, "Up next"),
+    ...(rows.length
+      ? rows.map((v, i) => el("button", {
+          class: "p-mini-upnext-row", type: "button", title: v.title || "",
+          onclick: () => { host.hidden = true; s.onNavigate?.(v.id, s); },
+        }, el("span", { class: "p-mini-upnext-no" }, String(i + 1)),
+           el("span", { class: "p-mini-upnext-title" }, v.title || v.id)))
+      : [el("div", { class: "p-mini-upnext-empty" }, "No more videos after this one.")]));
+}
+
+/* ------------------------------ PiP ------------------------------ */
+
+function pipPayload() {
+  const p = P, s = p.session;
+  return {
+    kind: "youtube",
+    videoId: s.videoId,
+    title: s.details?.title || "",
+    channelName: s.details?.channelName || "",
+    thumb: s.thumb || "",
+    streams: s.streams,
+    subtitles: s.subtitles,
+    sponsorSegments: s.sponsorSegments,
+    queue: s.queue,
+    time: p.video.currentTime || 0,
+    playing: !p.video.paused && !p.video.ended,
+    speed: p.speed,
+    volume: p.video.volume,
+    muted: p.video.muted,
+    qualityHeight: p.engine?.height || state.maxHeight,
+    aspect: p.aspect,
+    captionsOn: p.captionsOn,
+    captionIndex: p.captionIndex,
+    sponsorBlock: state.sponsorBlock,
+    sbMuted: p.mutedCats,
+    autoplayNext: s.autoplayNext !== false,
+  };
+}
+async function togglePip() {
+  const p = build();
+  if (!p.session) return;
+  if (p.pipOut) {
+    window.desktop?.pipRequestReturn?.().catch(() => {});
+    return;
+  }
+  const payload = pipPayload();
+  try {
+    await window.desktop.pipOpen(payload);
+  } catch {
+    // No PiP window (browser harness / backend down): native PiP if
+    // the element offers it, else say so. Never a fake button.
+    if (document.pictureInPictureEnabled && p.video.requestPictureInPicture) {
+      try { await p.video.requestPictureInPicture(); return; } catch { /* fall through */ }
+    }
+    toast("Picture-in-picture is unavailable here", 3200);
+    return;
+  }
+  p.pipOut = true;
+  p.root.classList.add("pip-out");
+  p.video.pause();
+  p.engine?.audioEl?.pause?.();
+  closeMenu();
+  ambientSync();
+  p.session.onMiniChange?.(true);
+}
+function wirePipEvents() {
+  const p = P;
+  const resume = (payload) => {
+    if (!p.pipOut && !payload) return;
+    const wasOut = p.pipOut;
+    p.pipOut = false;
+    p.root.classList.remove("pip-out");
+    const st = payload?.state || payload;
+    if (st && st.videoId && p.session && st.videoId !== p.session.videoId) {
+      // PiP advanced to another video: take over that session.
+      p.session.onNavigate?.(st.videoId, p.session, { startAt: st.time || 0, resumePlay: st.playing !== false });
+      return;
+    }
+    if (st && Number.isFinite(st.time)) seekTo(st.time);
+    if (st && st.playing !== false) p.video.play().catch(() => {});
+    if (wasOut) p.session?.onMiniChange?.(false);
+    wake(true);
+  };
+  window.desktop?.onPipReturn?.((payload) => resume(payload));
+  window.desktop?.onPipClosed?.((payload) => resume(payload));
+  window.desktop?.onPipState?.(() => {
+    // First heartbeat: PiP owns playback now (already suspended).
+  });
+}
+
+/* ------------------------------ session ------------------------------ */
+
+function sessionBack() {
+  const p = P;
+  if (p.mini) { exitMini(); return; }
+  if (p.session?.onBack) p.session.onBack();
+  else history.back();
+}
+
+export function hasSession() { return !!(P && P.session); }
+export function currentVideoId() { return P?.session?.videoId || null; }
+export function isMini() { return !!(P && (P.mini || P.pipOut)); }
+export function playerVideo() { return build().video; }
+export function playerToast(msg, ms) { build(); toast(msg, ms); }
+
+/**
+ * Opens (or re-slots) a session in the watch page slot.
+ * session: { videoId, details, thumb, streams, subtitles,
+ *   sponsorSegments, queue, autoplayNext, startAt, resumePlay,
+ *   youtube, onNavigate(id, session, opts), onExpand(id), onBack(),
+ *   onDownload(), onEnded(), onMiniChange(mini), onSponsorChange(on) }
+ */
+export async function openSession(session, slot) {
+  const p = build();
+  if (p.session && p.session.videoId === session.videoId && p.engine && !p.pipOut) {
+    // Same video (mini expand / back to watch): keep the stream.
+    p.session = { ...p.session, ...session };
+    if (p.mini) leaveMiniToSlot(slot);
+    else { slot.append(p.root); p.root.classList.add("watch-page"); p.root.hidden = false; }
+    paintTitles();
+    paintPlay();
+    wake();
+    return p.session;
+  }
+  if (p.pipOut) {
+    p.pipOut = false;
+    p.root.classList.remove("pip-out");
+    window.desktop?.pipClose?.().catch(() => {});
+  }
+  dismissCountdown();
+  closeMenu();
+  if (p.engine) { p.engine.stop(); p.engine = null; }
+  p.session = session;
+  p.hasPlayed = false;
+  p.captionIndex = pickCaptionIndex(session.subtitles || []);
+  if (p.mini) {
+    // Next video from the mini card keeps the card (AniFam rule for
+    // mini up-next picks); the watch slot is not on screen.
+    p.miniTitleEl.textContent = session.details?.title || "";
+  } else {
+    slot.append(p.root);
+    p.root.classList.add("watch-page");
+    p.root.hidden = false;
+  }
+  p.root.classList.remove("idle", "clean");
+  paintTitles();
+  paintCc();
+  paintMarks();
+  $("p-cur").textContent = "0:00";
+  $("p-dur").textContent = session.details?.durationSecs ? formatDuration(session.details.durationSecs) : "--:--";
+  spinnerShow();
+  loadStageShow("Loading video…");
+  p.video.playbackRate = p.speed;
+
+  const api = session.youtube || window.youtube;
+  p.engine = await attachPlayer(p.video, null, session.streams, {
+    youtube: api,
+    maxHeight: state.maxHeight,
+    sponsorSegments: session.sponsorSegments || [],
+    sponsorBlock: state.sponsorBlock,
+    sponsorSegmentEnabled: (seg) => segmentEnabled(seg, p.mutedCats),
+    onSponsorSkip: (seg) => toast(`Skipped ${seg.category} segment`, 3400),
+    onStatus: (text) => { if (text) loadStageShow(text); },
+    onEnded: () => { /* chrome's own ended listener runs the queue */ },
+    onExpired: async () => {
+      const at = p.video.currentTime || 0;
+      const wasPlaying = !p.video.paused;
+      try {
+        const fresh = await api.watch(session.videoId, state.maxHeight, state.sponsorBlock);
+        session.streams = fresh.streams || session.streams;
+        session.sponsorSegments = fresh.sponsorSegments || session.sponsorSegments;
+        session.subtitles = fresh.subtitles || session.subtitles;
+        const keep = { ...session, startAt: at, resumePlay: wasPlaying };
+        p.session = null; // force a fresh engine on the new URLs
+        if (p.engine) { p.engine.stop(); p.engine = null; }
+        await openSession(keep, p.mini ? document.body : slot);
+        if (p.mini) enterMiniKeep();
+      } catch {
+        toast("Stream expired and could not be reloaded.", 4200);
+        spinnerHide();
+      }
+    },
+    onError: (e) => {
+      spinnerHide();
+      toast("Playback error: " + (e?.message || e), 5200);
+    },
+  });
+  if (p.session !== session) return session; // superseded while loading
+  p.engine.setSpeed(p.speed);
+  if (session.startAt > 0) {
+    const seek = () => seekTo(session.startAt);
+    if (p.video.readyState >= 1) seek();
+    else p.video.addEventListener("loadedmetadata", seek, { once: true });
+  }
+  if (session.resumePlay === false) p.video.pause();
+  applyCaptions();
+  paintPlay();
+  paintMarks();
+  wake();
+  ambientSync();
+  return session;
+}
+function enterMiniKeep() {
+  // openSession already kept the mini card up; just refresh its title.
+  P.miniTitleEl.textContent = P.session?.details?.title || "";
+}
+function paintTitles() {
+  const s = P.session;
+  $("p-title").textContent = s?.details?.title || "";
+  $("p-sub").textContent = s?.details?.channelName || "";
+  const hasPrev = !!queueStep(s?.queue, s?.videoId, -1);
+  const hasNext = !!queueStep(s?.queue, s?.videoId, 1);
+  $("p-prev").disabled = !hasPrev;
+  $("p-next").disabled = !hasNext;
+}
+
+export function closeSession() {
+  const p = build();
+  dismissCountdown();
+  closeMenu();
+  if (p.pipOut) {
+    p.pipOut = false;
+    p.root.classList.remove("pip-out");
+    window.desktop?.pipClose?.().catch(() => {});
+  }
+  if (document.fullscreenElement === p.root) {
+    p._leavingFullscreen = true;
+    document.exitFullscreen().catch(() => {});
+  }
+  if (p.engine) { p.engine.stop(); p.engine = null; }
+  p.session = null;
+  p.mini = false;
+  p.root.classList.remove("mini", "idle", "clean", "watch-page", "countdown");
+  p.miniBar.hidden = true;
+  p.miniUpNextEl.hidden = true;
+  clearMiniPos();
+  stopPreview();
+  spinnerHide();
+  p.skipBtn.hidden = true;
+  $("p-marks").replaceChildren();
+  document.body.append(p.root);
+  p.root.hidden = true;
+  ambientSync();
+  if (navigator.mediaSession) {
+    try { navigator.mediaSession.metadata = null; } catch { /* ignore */ }
+  }
+}
+
+/** Media Session handlers bound to the live session (full set). */
+export function bindMediaSession(details, thumb) {
+  const p = build();
+  if (!navigator.mediaSession) return;
+  try {
+    navigator.mediaSession.metadata = new MediaMetadata({
+      title: details?.title || "",
+      artist: details?.channelName || "",
+      artwork: thumb ? [{ src: thumb, sizes: "512x512", type: "image/jpeg" }] : [],
+    });
+    const handlers = {
+      play: () => p.video.play().catch(() => {}),
+      pause: () => p.video.pause(),
+      seekbackward: (d) => nudge(-(d.seekOffset || 10)),
+      seekforward: (d) => nudge(d.seekOffset || 10),
+      seekto: (d) => { if (d.seekTime != null) seekTo(d.seekTime); },
+      stop: () => p.video.pause(),
+      previoustrack: () => stepQueue(-1),
+      nexttrack: () => stepQueue(1),
+    };
+    for (const [action, handler] of Object.entries(handlers)) {
+      try { navigator.mediaSession.setActionHandler(action, handler); } catch { /* unsupported */ }
+    }
+  } catch { /* ignore */ }
+}
+
+export { escapeHtml };
+
+/* Gamepad (round 6): standard mapping, edge-triggered. A play/pause,
+   B back, X subtitles, Y settings, LB/RB prev/next, d-pad seek/volume,
+   Start fullscreen, Back mini. Only while a session is up. */
+function wireGamepad() {
+  let prev = [];
+  setInterval(() => {
+    const p = P;
+    if (!p?.session || p.root.hidden || p.pipOut) { prev = []; return; }
+    const gp = navigator.getGamepads ? [...navigator.getGamepads()].find(Boolean) : null;
+    if (!gp) { prev = []; return; }
+    const pressed = gp.buttons.map((b) => !!b.pressed);
+    const hit = (i) => pressed[i] && !prev[i];
+    if (hit(0)) togglePlay();
+    else if (hit(1)) { if (p.menuOpen) closeMenu(); else sessionBack(); }
+    else if (hit(2)) toggleCaptions();
+    else if (hit(3)) p.menuOpen ? closeMenu() : openMenu();
+    else if (hit(4)) stepQueue(-1);
+    else if (hit(5)) stepQueue(1);
+    else if (hit(8)) p.mini ? exitMini() : enterMini();
+    else if (hit(9)) toggleFullscreen();
+    else if (hit(12)) volumeBy(0.05);
+    else if (hit(13)) volumeBy(-0.05);
+    else if (hit(14)) nudge(-10);
+    else if (hit(15)) nudge(10);
+    prev = pressed;
+  }, 90);
+}

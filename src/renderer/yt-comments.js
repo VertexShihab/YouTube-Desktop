@@ -2,33 +2,40 @@
 // continuation token, replies, and "Load more".
 
 import { escapeHtml } from "./yt-state.js";
+import { icon } from "./icons.js";
 
-/** One comment (with its replies and a button to load more replies). */
+/** One comment in AniFam's comment look (.cmt-item, styles.css). */
 export function renderComment(comment) {
   const c = comment || {};
   const avatar = Array.isArray(c.authorThumbnails) && c.authorThumbnails.length ? c.authorThumbnails[0].url : "";
   const replies = Array.isArray(c.replies) ? c.replies : [];
   const repliesHtml = replies.length
-    ? `<div class="yt-replies">${replies.map((r) => renderComment(r, true)).join("")}</div>`
+    ? `<div class="cmt-replies">${replies.map((r) => renderComment({ ...r, isReply: true })).join("")}</div>`
     : "";
   const repliesBtn =
     c.repliesContinuation && c.replyCount
-      ? `<button class="yt-replies-more" data-replies-token="${escapeHtml(c.repliesContinuation)}">View ${escapeHtml(String(c.replyCount))} replies</button>`
+      ? `<button type="button" class="cmt-viewreplies yt-replies-more" data-replies-token="${escapeHtml(c.repliesContinuation)}">View ${escapeHtml(String(c.replyCount))} replies</button>`
       : c.repliesContinuation
-      ? `<button class="yt-replies-more" data-replies-token="${escapeHtml(c.repliesContinuation)}">View replies</button>`
+      ? `<button type="button" class="cmt-viewreplies yt-replies-more" data-replies-token="${escapeHtml(c.repliesContinuation)}">View replies</button>`
       : "";
+  const initial = (c.author || "?").replace(/^@/, "").trim().charAt(0).toUpperCase() || "?";
   return (
-    `<div class="yt-comment${c.isPinned ? " pinned" : ""}${c.isOwner ? " owner" : ""}">` +
-    `<div class="yt-comment-avatar">${avatar ? `<img src="${escapeHtml(avatar)}" alt="" loading="lazy" />` : ""}</div>` +
-    `<div class="yt-comment-body">` +
-    `<div class="yt-comment-head"><strong>${escapeHtml(c.author || "")}</strong>` +
-    (c.isOwner ? `<span class="yt-badge">Owner</span>` : "") +
-    (c.isPinned ? `<span class="yt-badge">Pinned</span>` : "") +
-    `<span class="yt-comment-time">${escapeHtml(c.publishedTime || "")}</span></div>` +
-    `<div class="yt-comment-text">${escapeHtml(c.text || "")}</div>` +
-    `<div class="yt-comment-actions">` +
-    (c.likeCount ? `<span class="yt-comment-likes">${escapeHtml(c.likeCount)} likes</span>` : "") +
-    (c.id && !c.isReply ? `<button class="yt-like-comment" data-comment-id="${escapeHtml(c.id)}">Like</button>` : "") +
+    `<div class="cmt-item${c.isReply ? " reply" : ""}">` +
+    (avatar
+      ? `<img class="cmt-avatar" src="${escapeHtml(avatar)}" alt="" loading="lazy" />`
+      : `<span class="cmt-avatar fallback">${escapeHtml(initial)}</span>`) +
+    `<div class="cmt-main">` +
+    `<div class="cmt-head"><strong class="cmt-name">${escapeHtml(c.author || "")}</strong>` +
+    (c.isOwner ? `<span class="cmt-rank">Owner</span>` : "") +
+    (c.isPinned ? `<span class="cmt-pin">PINNED</span>` : "") +
+    `<span class="cmt-time">${escapeHtml(c.publishedTime || "")}</span></div>` +
+    `<div class="cmt-body">${escapeHtml(c.text || "")}</div>` +
+    `<div class="cmt-acts">` +
+    (c.id && !c.isReply
+      ? `<button type="button" class="cmt-act yt-like-comment" data-comment-id="${escapeHtml(c.id)}">${icon("thumbUp", 14)}<span>${escapeHtml(c.likeCount || "Like")}</span></button>`
+      : c.likeCount
+      ? `<span class="cmt-act">${icon("thumbUp", 14)}<span>${escapeHtml(c.likeCount)}</span></span>`
+      : "") +
     `</div>` +
     repliesBtn +
     repliesHtml +
@@ -42,17 +49,17 @@ export function renderCommentsPage(page) {
   const comments = Array.isArray(p.comments) ? p.comments : [];
   const list = comments.map((c) => renderComment(c)).join("");
   const more = p.continuation ? `<button class="yt-more" id="yt-comments-more" data-token="${escapeHtml(p.continuation)}">Load more comments</button>` : "";
-  return `<div class="yt-comments">${p.commentCount ? `<h3 class="yt-comments-count">${escapeHtml(p.commentCount)}</h3>` : ""}${list}${more}</div>`;
+  return `<div class="cmt yt-comments">${p.commentCount ? `<div class="cmt-topbar"><strong>${escapeHtml(p.commentCount)}</strong></div>` : ""}${list}${more ? `<div class="cmt-footer">${more}</div>` : ""}</div>`;
 }
 
 /** Mounts the comments panel into `root`, loading pages by continuation. */
 export async function mountComments(root, continuation, deps = {}) {
   const api = deps.youtube || window.youtube;
   if (!continuation) {
-    root.innerHTML = `<div class="yt-comments"><div class="yt-comments-count">Comments are turned off.</div></div>`;
+    root.innerHTML = `<div class="cmt"><div class="cmt-empty">Comments are turned off.</div></div>`;
     return;
   }
-  root.innerHTML = `<div class="yt-comments"><div class="loader">Loading comments…</div></div>`;
+  root.innerHTML = `<div class="cmt"><div class="cmt-loading"><span class="spinner"></span>Loading comments…</div></div>`;
   try {
     const page = await api.comments(continuation);
     root.innerHTML = renderCommentsPage(page);
@@ -75,7 +82,7 @@ export function wireComments(root, deps = {}) {
         const page = await api.replies(token);
         const html = (page.comments || []).map((c) => renderComment({ ...c, isReply: true })).join("");
         const holder = document.createElement("div");
-        holder.className = "yt-replies";
+        holder.className = "cmt-replies";
         holder.innerHTML = html;
         btn.replaceWith(holder);
       } catch (e) {
@@ -91,7 +98,7 @@ export function wireComments(root, deps = {}) {
       btn.disabled = true;
       try {
         await api.action({ kind: "like", commentId: id });
-        btn.textContent = "Liked";
+        btn.classList.add("on");
       } catch {
         btn.disabled = false;
       }

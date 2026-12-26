@@ -42,7 +42,7 @@ jobs:
         run: cargo test --workspace
 
       - name: Run renderer tests
-        run: node --test src/renderer/yt-bridge.test.mjs src/renderer/yt-state.test.mjs src/renderer/yt-home.test.mjs src/renderer/yt-player.test.mjs src/renderer/yt-watch.test.mjs src/renderer/yt-library.test.mjs
+        run: node --test src/renderer/yt-bridge.test.mjs src/renderer/yt-chrome.test.mjs src/renderer/yt-downloads.test.mjs src/renderer/yt-home.test.mjs src/renderer/yt-library.test.mjs src/renderer/yt-player.test.mjs src/renderer/yt-shell.test.mjs src/renderer/yt-state.test.mjs src/renderer/yt-watch.test.mjs
 
       - name: Install Tauri CLI (prebuilt)
         # Prebuilt binary from the official tauri-apps/tauri release;
@@ -65,11 +65,25 @@ jobs:
         with:
           name: YouTube ${{ github.ref_name }}
           body: |
-            ## What's new in 1.0.2
-            - Playback fix: streams are now resolved with a
-              VISIONOS visitor of their own instead of the
-              signed-in WEB visitor, so googlevideo no longer
-              rejects the first Range request with 403.
+            ## What's new in 1.1.0
+            - The whole app now runs on the AniFam shell: same
+              sidebar, top bar, dark and light themes, theme
+              presets, fonts, home hero and shelves, watch page
+              and settings sheet. YouTube's own system stays
+              underneath: sign-in, InnerTube, streams and
+              downloads are unchanged.
+            - AniFam player: same buttons, seekbar and settings
+              popup, holding YouTube's Quality, Speed, Captions,
+              SponsorBlock and Aspect options. Aspect changes
+              affect only the video; the title and buttons stay.
+            - Mini player and picture-in-picture, next/previous
+              with auto-next, keyboard shortcuts, F for player
+              fullscreen and F11 for the whole app.
+            - Downloads page and modal with progress, cancel and
+              offline playback in the AniFam player.
+            - Watch data loads in parallel, playback starts on
+              its own, and switching quality keeps your position
+              and player state.
 
             ## Honest notes
             - Sign-in uses YouTube's unofficial web API. It may

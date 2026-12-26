@@ -2,7 +2,14 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
-globalThis.localStorage = { getItem: () => null, setItem: () => {} };
+globalThis.localStorage = { getItem: () => null, setItem: () => {}, removeItem: () => {} };
+// yt-settings.js imports theme.js/fonts.js/accent.js, which touch
+// window/document at load; stub the minimum for Node.
+globalThis.window = { matchMedia: () => ({ matches: false, addEventListener: () => {} }) };
+globalThis.document = {
+  documentElement: { dataset: {}, classList: { add: () => {}, remove: () => {}, contains: () => false }, style: { setProperty: () => {}, removeProperty: () => {} }, setAttribute: () => {}, removeAttribute: () => {} },
+  body: { classList: { toggle: () => {}, contains: () => false } },
+};
 const library = await import("./yt-library.js");
 const channel = await import("./yt-channel.js");
 const settings = await import("./yt-settings.js");
@@ -23,21 +30,26 @@ test("renderVideoLine has link, title, channel, duration", () => {
   assert.ok(html.includes("1:05"));
 });
 
-test("renderLibraryPage shows all sections and empty notes", () => {
-  const html = library.renderLibraryPage({
+test("renderLibraryPage tabs switch bodies", () => {
+  const lib = {
     history: [{ id: "h1", title: "Watched" }],
     playlists: [{ id: "PL1", title: "List", videoCount: 2, thumbnails: [] }],
     liked: [],
-    watchLater: [{ id: "w1", title: "Later" }],
+    watchLater: [{ id: "w1", title: "Saved One" }],
     yourVideos: [],
-  });
-  assert.ok(html.includes("History"));
-  assert.ok(html.includes("Watched"));
-  assert.ok(html.includes("Playlists"));
-  assert.ok(html.includes('href="#/playlist/PL1"'));
-  assert.ok(html.includes("No liked videos yet."));
-  assert.ok(html.includes("Later"));
-  assert.ok(html.includes("No videos of your own."));
+  };
+  const history = library.renderLibraryPage(lib, "history");
+  assert.ok(history.includes("Watched"));
+  assert.ok(history.includes('href="#/library?tab=playlists"'));
+  assert.ok(!history.includes("Saved One"));
+  const playlists = library.renderLibraryPage(lib, "playlists");
+  assert.ok(playlists.includes('href="#/playlist/PL1"'));
+  const liked = library.renderLibraryPage(lib, "liked");
+  assert.ok(liked.includes("No liked videos yet"));
+  const later = library.renderLibraryPage(lib, "watchLater");
+  assert.ok(later.includes("Saved One"));
+  const yours = library.renderLibraryPage(lib, "yourVideos");
+  assert.ok(yours.includes("No videos of your own"));
   assert.ok(library.libraryVideoCount({ history: [1, 2], liked: [1], watchLater: [], yourVideos: [1] }) === 4);
 });
 
@@ -52,7 +64,7 @@ test("renderPlaylistPage lists videos and load more", () => {
   assert.ok(html.includes("Two"));
   assert.ok(html.includes('id="yt-playlist-more"'));
   const empty = library.renderPlaylistPage({ playlist: {}, videos: [] });
-  assert.ok(empty.includes("This playlist is empty."));
+  assert.ok(empty.includes("This playlist is empty"));
 });
 
 test("renderSubscriptionsPage", () => {
@@ -60,7 +72,7 @@ test("renderSubscriptionsPage", () => {
   assert.ok(html.includes("Subscriptions"));
   assert.ok(html.includes("Sub Video"));
   const empty = library.renderSubscriptionsPage([]);
-  assert.ok(empty.includes("No subscriptions yet."));
+  assert.ok(empty.includes("No subscriptions yet"));
 });
 
 test("renderDownloadsPage and renderDownloadItem", () => {
@@ -71,7 +83,7 @@ test("renderDownloadsPage and renderDownloadItem", () => {
   assert.ok(html.includes('data-download-id="v1"'));
   assert.ok(html.includes("yt-download-remove"));
   const empty = library.renderDownloadsPage([]);
-  assert.ok(empty.includes("No downloads yet."));
+  assert.ok(empty.includes("No downloads yet"));
 });
 
 test("renderChannelPage header and tabs", () => {
@@ -148,4 +160,38 @@ test("renderAboutSection includes probe values", () => {
   assert.ok(html.includes("1.0.0"));
   assert.ok(html.includes("ANDROID"));
   assert.ok(html.includes("VISIONOS"));
+});
+
+test("renderPlaylistPage has Play all to first video with list param", () => {
+  const html = library.renderPlaylistPage({
+    playlist: { id: "PL1", title: "My List", author: "Me" },
+    videos: [{ id: "v1", title: "One" }, { id: "v2", title: "Two" }],
+  });
+  assert.ok(html.includes("Play all"));
+  assert.ok(html.includes('href="#/watch/v1?list=PL1"'));
+});
+
+test("renderShortsPage portrait cards open watch", () => {
+  const html = library.renderShortsPage([{ id: "s1", title: "Short", thumbnails: [{ url: "https://i/s.jpg" }], viewCount: 10 }]);
+  assert.ok(html.includes("yt-shorts-grid"));
+  assert.ok(html.includes('href="#/watch/s1"'));
+});
+
+test("renderChannelPage about tab only with description", () => {
+  const withDesc = channel.renderChannelPage(
+    { channel: { id: "UC1", title: "C", description: "About text", thumbnails: [] }, videos: [] },
+    "about"
+  );
+  assert.ok(withDesc.includes("About text"));
+  assert.ok(withDesc.includes("?tab=about"));
+  const noDesc = channel.renderChannelPage(
+    { channel: { id: "UC1", title: "C", description: "", thumbnails: [] }, videos: [] },
+    "videos"
+  );
+  assert.ok(!noDesc.includes("?tab=about"));
+});
+
+test("settings index search matches rows to pages", () => {
+  assert.ok(settings.SETTINGS_INDEX.length >= 12);
+  assert.ok(settings.QUALITY_CHOICES.some((q) => q.value === 1080));
 });

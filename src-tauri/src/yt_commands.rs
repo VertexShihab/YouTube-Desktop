@@ -9,12 +9,14 @@
 //! WebView2 Google sign-in window, `youtube_core::youtube::login`) and waits for its
 //! one-line outcome; `yt_login_cancel` kills the child.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tauri::{AppHandle, Emitter, State};
+use tauri_plugin_opener::OpenerExt;
 use youtube_core::youtube::innertube::InnertubeClient;
 use youtube_core::youtube::jsc::Solver;
 use youtube_core::youtube::login::{Outcome, FLAG as LOGIN_FLAG};
@@ -48,6 +50,10 @@ pub struct YtState {
     pub login_cancel: Mutex<Option<Arc<AtomicBool>>>,
     /// Bumped whenever the session changes (sign in / sign out), to drop stale caches.
     pub session_epoch: Arc<AtomicBool>,
+    /// Cancel flags for in-flight offline downloads, keyed by video id
+    /// (round 7). The core download loop polls the flag; there is no
+    /// pause/resume because the file download has no Range resume.
+    pub download_cancels: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
 }
 
 impl YtState {
@@ -81,6 +87,7 @@ impl YtState {
             downloads_dir,
             login_cancel: Mutex::new(None),
             session_epoch: Arc::new(AtomicBool::new(false)),
+            download_cancels: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
@@ -348,11 +355,18 @@ pub async fn yt_download_start(app: AppHandle, state: State<'_, YtState>, video_
     let solver = Arc::clone(&state.solver);
     let dir = state.downloads_dir.clone();
     let cancel = Arc::new(AtomicBool::new(false));
+    if let Ok(mut g) = state.download_cancels.lock() {
+        g.insert(video_id.clone(), Arc::clone(&cancel));
+    }
+    let cancels = Arc::clone(&state.download_cancels);
     let id = video_id.clone();
     let return_id = video_id.clone();
     let app2 = app.clone();
     tauri::async_runtime::spawn(async move {
         let result = run_download(&app2, &client, &http, &solver, &video_id, max_height.unwrap_or(0), session.as_ref(), &dir, cancel).await;
+        if let Ok(mut g) = cancels.lock() {
+            g.remove(&video_id);
+        }
         match result {
             Ok(item) => {
                 let _ = app2.emit("yt-download-done", item);
@@ -417,6 +431,34 @@ pub fn yt_download_list(state: State<'_, YtState>) -> Vec<DownloadItem> {
 #[tauri::command]
 pub fn yt_download_remove(state: State<'_, YtState>, id: String) -> Result<(), String> {
     youtube_core::youtube::downloads::remove_download(&state.downloads_dir, &id).map_err(err_string)
+}
+
+/// Cancels an in-flight offline download (round 7). The core loop
+/// polls the flag and removes the partial file. Returns whether a
+/// running download was found.
+#[tauri::command]
+pub fn yt_download_cancel(state: State<'_, YtState>, id: String) -> bool {
+    match state.download_cancels.lock() {
+        Ok(g) => match g.get(&id) {
+            Some(flag) => {
+                flag.store(true, Ordering::SeqCst);
+                true
+            }
+            None => false,
+        },
+        Err(_) => false,
+    }
+}
+
+/// Opens the offline downloads folder in the OS file manager
+/// (round 7), via the opener plugin like `dl_reveal`.
+#[tauri::command]
+pub fn yt_download_reveal(app: AppHandle, state: State<'_, YtState>) -> Result<(), String> {
+    let dir = &state.downloads_dir;
+    std::fs::create_dir_all(dir).map_err(|e| format!("downloads folder: {e}"))?;
+    app.opener()
+        .open_path(dir.to_string_lossy().into_owned(), None::<&str>)
+        .map_err(|e| format!("open downloads folder: {e}"))
 }
 
 /// The app's data directory for YouTube files (used by the settings screen).

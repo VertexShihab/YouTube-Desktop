@@ -1,0 +1,112 @@
+// Node tests for yt-shell.js pure helpers (rounds 1-3).
+import { test } from "node:test";
+import assert from "node:assert/strict";
+
+globalThis.localStorage = { getItem: () => null, setItem: () => {}, removeItem: () => {} };
+const shell = await import("./yt-shell.js");
+
+function fakeStore() {
+  const map = new Map();
+  return {
+    getItem: (k) => (map.has(k) ? map.get(k) : null),
+    setItem: (k, v) => map.set(k, String(v)),
+    removeItem: (k) => map.delete(k),
+    map,
+  };
+}
+
+test("shortcutAction maps Ctrl+1..7 and shell keys", () => {
+  assert.equal(shell.shortcutAction({ key: "1", ctrlKey: true }), "nav:#/");
+  assert.equal(shell.shortcutAction({ key: "2", ctrlKey: true }), "nav:#/shorts");
+  assert.equal(shell.shortcutAction({ key: "5", ctrlKey: true }), "nav:#/history");
+  assert.equal(shell.shortcutAction({ key: "7", metaKey: true }), "nav:#/profile");
+  assert.equal(shell.shortcutAction({ key: ",", ctrlKey: true }), "settings");
+  assert.equal(shell.shortcutAction({ key: "d", ctrlKey: true }), "theme");
+  assert.equal(shell.shortcutAction({ key: "r", ctrlKey: true }), "reload");
+  assert.equal(shell.shortcutAction({ key: "b", ctrlKey: true }), "sidebar");
+  assert.equal(shell.shortcutAction({ key: "k", ctrlKey: true }), "search");
+  assert.equal(shell.shortcutAction({ key: "w", ctrlKey: true }), "close-layer");
+  assert.equal(shell.shortcutAction({ key: "F11" }), "fullscreen");
+  assert.equal(shell.shortcutAction({ key: "F11", ctrlKey: true }), null);
+  assert.equal(shell.shortcutAction({ key: "1" }), null);
+  assert.equal(shell.shortcutAction({ key: "x", ctrlKey: true }), null);
+});
+
+test("layer stack closes top first", () => {
+  const closed = [];
+  const off1 = shell.registerLayer(() => { closed.push("a"); off1(); });
+  const off2 = shell.registerLayer(() => { closed.push("b"); off2(); });
+  assert.equal(shell.layerCount(), 2);
+  assert.equal(shell.closeTopLayer(), true);
+  assert.deepEqual(closed, ["b"]);
+  assert.equal(shell.closeTopLayer(), true);
+  assert.deepEqual(closed, ["b", "a"]);
+  assert.equal(shell.closeTopLayer(), false);
+});
+
+test("recent searches dedupe, cap at 8, clear", () => {
+  const store = fakeStore();
+  shell.addRecentSearch("lofi", store);
+  shell.addRecentSearch("Lofi", store);
+  assert.deepEqual(shell.listRecentSearches(store), ["Lofi"]);
+  for (let i = 0; i < 10; i++) shell.addRecentSearch(`q${i}`, store);
+  assert.equal(shell.listRecentSearches(store).length, 8);
+  assert.equal(shell.listRecentSearches(store)[0], "q9");
+  shell.clearRecentSearches(store);
+  assert.deepEqual(shell.listRecentSearches(store), []);
+});
+
+test("watch positions save, continue list, finished dropped", () => {
+  const store = fakeStore();
+  shell.savePosition({ id: "v1", title: "One", channelName: "C", durationSecs: 200, thumb: "t" }, 100, store);
+  shell.savePosition({ id: "v2", title: "Two", durationSecs: 200 }, 5, store);
+  shell.savePosition({ id: "v3", title: "Three", durationSecs: 200 }, 195, store);
+  const list = shell.listContinue(store);
+  assert.equal(list.length, 1);
+  assert.equal(list[0].id, "v1");
+  assert.equal(list[0].progress, 0.5);
+  assert.equal(shell.getPosition("v1", store).t, 100);
+});
+
+test("resetSettings clears prefs but keeps positions and recents", () => {
+  const store = fakeStore();
+  store.setItem("youtube.theme", "dark");
+  store.setItem("yt.max-height", "720");
+  store.setItem("youtube.watch-positions", "{}");
+  store.setItem("youtube.recent-searches", "[]");
+  shell.resetSettings(store);
+  assert.equal(store.getItem("youtube.theme"), null);
+  assert.equal(store.getItem("yt.max-height"), null);
+  assert.equal(store.getItem("youtube.watch-positions"), "{}");
+  assert.equal(store.getItem("youtube.recent-searches"), "[]");
+});
+
+test("matchSettings filters by words across page/label/hint", () => {
+  const entries = [
+    { page: "appearance", label: "Theme", hint: "auto dark light" },
+    { page: "general", label: "Close to tray", hint: "background" },
+  ];
+  assert.equal(shell.matchSettings(entries, "dark").length, 1);
+  assert.equal(shell.matchSettings(entries, "close tray").length, 1);
+  assert.equal(shell.matchSettings(entries, "").length, 2);
+  assert.equal(shell.matchSettings(entries, "zzz").length, 0);
+});
+
+test("empty/error/skeleton markup carries actions", () => {
+  assert.ok(shell.emptyState({ title: "Nothing", actionLabel: "Go" }).includes('id="yt-empty-action"'));
+  assert.ok(shell.errorState({}).includes("data-retry"));
+  assert.ok(shell.errorState({ offline: true }).includes("offline"));
+  assert.ok(shell.errorState({ offline: true }).includes("data-retry-countdown"));
+  assert.ok(shell.skeletonHome().includes("hero sk"));
+  assert.ok(shell.skeletonGridPage("Library").includes("Library"));
+});
+
+test("channelInitial and avatarHue are deterministic", () => {
+  assert.equal(shell.channelInitial("@veritas"), "V");
+  assert.equal(shell.channelInitial(""), "?");
+  assert.equal(shell.avatarHue("Veritas Lab"), shell.avatarHue("Veritas Lab"));
+});
+
+test("offline retry delays are AniFam's", () => {
+  assert.deepEqual(shell.OFFLINE_RETRY_DELAYS, [5, 10, 15, 20, 30]);
+});

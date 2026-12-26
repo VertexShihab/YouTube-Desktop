@@ -39,6 +39,8 @@
       downloadStart: fail,
       downloadList: fail,
       downloadRemove: fail,
+      downloadCancel: fail,
+      downloadReveal: fail,
       dataDir: fail,
       onDownloadProgress: function () { return function () {}; },
       onDownloadDone: function () { return function () {}; },
@@ -146,6 +148,12 @@
     },
     downloadRemove: function (id) {
       return invoke("yt_download_remove", { id: id });
+    },
+    downloadCancel: function (id) {
+      return invoke("yt_download_cancel", { id: id });
+    },
+    downloadReveal: function () {
+      return invoke("yt_download_reveal", {});
     },
     dataDir: function () {
       return invoke("yt_data_dir", {});

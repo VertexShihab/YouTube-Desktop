@@ -1992,6 +1992,8 @@ fn main() {
             yt_commands::yt_download_start,
             yt_commands::yt_download_list,
             yt_commands::yt_download_remove,
+            yt_commands::yt_download_cancel,
+            yt_commands::yt_download_reveal,
             yt_commands::yt_data_dir
         ])
         .run(tauri::generate_context!())

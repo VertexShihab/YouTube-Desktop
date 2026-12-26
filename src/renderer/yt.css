@@ -12,12 +12,14 @@
   box-sizing: border-box;
 }
 .yt-page-title { font-size: 22px; font-weight: 700; margin: 0 0 4px; color: var(--text-strong); }
-.yt-shelf-title { font-size: 16px; font-weight: 650; margin: 0 0 10px; color: var(--text-strong); }
+.yt-shelf-title { font-size: 20px; font-weight: 800; margin: 0 0 12px; color: var(--text-strong); }
 .yt-empty, .yt-empty-small { color: var(--faint); padding: 18px 0; font-size: 14px; }
 .yt-error { color: var(--danger); background: var(--card); border: 1px solid var(--line); border-radius: var(--r-lg); padding: 16px 18px; font-size: 14px; word-break: break-word; }
 
 /* ---------- chips ---------- */
-.yt-chips { display: flex; gap: 8px; flex-wrap: wrap; }
+.yt-chips { display: flex; gap: 8px; flex-wrap: nowrap; overflow-x: auto; padding: 4px var(--gutter, 28px) 8px; scrollbar-width: none; }
+.yt-chips::-webkit-scrollbar { display: none; }
+.yt-page .yt-chips, .yt-search-page .yt-chips { padding-left: 0; padding-right: 0; flex-wrap: wrap; overflow: visible; }
 .yt-chip {
   background: var(--card); color: var(--text);
   border: 1px solid var(--line); border-radius: var(--pill);
@@ -183,11 +185,289 @@
 #suggest .yt-suggest-item:hover { background: var(--card); }
 
 /* ---------- narrow window ---------- */
-@media (max-width: 1100px) {
-  .yt-watch { grid-template-columns: minmax(0, 1fr); }
-  .yt-watch-side { order: 2; }
-}
 @media (max-width: 720px) {
   .yt-page { padding: 14px 16px 32px; }
   .yt-row-item .yt-card-thumb { width: 160px; flex-basis: 160px; }
 }
+
+/* ---------- rounds 1-3: AniFam shell surfaces ---------- */
+
+/* Home: hero + chips + shelves sit on the AniFam gutter. */
+.yt-home { display: flex; flex-direction: column; padding-bottom: 40px; }
+.yt-home .yt-more { margin-top: 20px; }
+.yt-shelf-head { display: flex; align-items: baseline; gap: 12px; }
+.yt-shelf-row {
+  display: flex; gap: 12px; overflow-x: auto; padding-bottom: 16px;
+  scrollbar-width: thin;
+}
+.yt-shelf-row .yt-card { flex: 0 0 300px; width: 300px; }
+.yt-grid {
+  display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+  gap: 18px 14px;
+}
+.yt-grid .yt-card, .yt-grid .yt-playlist-card { min-width: 0; }
+
+/* Cards: 16:9 thumb, channel disc, hover lift (AniFam card motion). */
+.yt-card { padding: 0; gap: 10px; transition: transform var(--fast) var(--ease); }
+.yt-card:hover { background: transparent; transform: translateY(-3px); }
+.yt-card:hover .yt-card-thumb img { transform: scale(1.04); }
+.yt-card-thumb img { transition: transform 260ms var(--ease), opacity 320ms var(--ease); }
+body.reduce-motion .yt-card, body.reduce-motion .yt-card-thumb img { transition: none; }
+body.reduce-motion .yt-card:hover { transform: none; }
+.yt-card-body { display: flex; gap: 10px; align-items: flex-start; min-width: 0; }
+.yt-card-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.yt-card-dur.live { background: var(--accent); }
+.yt-card-progress {
+  position: absolute; left: 0; right: 0; bottom: 0; height: 4px;
+  background: rgba(255, 255, 255, 0.25);
+}
+.yt-card-progress i { display: block; height: 100%; background: var(--accent); }
+.yt-clamp-2 { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.yt-row-channel { display: flex; align-items: center; gap: 8px; font-size: 12.5px; color: var(--text-2); padding: 2px 0; }
+
+/* Channel/account initial disc (no avatar in list data). */
+.yt-initial {
+  flex: 0 0 36px; width: 36px; height: 36px; border-radius: 50%;
+  display: grid; place-items: center;
+  background: hsl(var(--disc-hue, 350) 62% 46%); color: #fff;
+  font-size: 15px; font-weight: 700; line-height: 1;
+}
+.yt-initial-sm { flex-basis: 24px; width: 24px; height: 24px; font-size: 11px; }
+.yt-initial-lg { flex-basis: 64px; width: 64px; height: 64px; font-size: 26px; }
+.yt-initial-xl { flex-basis: 88px; width: 88px; height: 88px; font-size: 36px; }
+.yt-initial-hero { flex-basis: 72px; width: 72px; height: 72px; font-size: 30px; }
+.yt-avatar .yt-initial { width: 100%; height: 100%; }
+
+/* Hero text stays white on art in both themes. */
+.hero-info h1, .hero-info p { color: #fff; }
+.hero-info p { color: rgba(255, 255, 255, 0.82); }
+.hero .pill { color: #fff; background: rgba(255, 255, 255, 0.14); border-color: rgba(255, 255, 255, 0.22); }
+.hero .pill.accent { background: var(--accent-dim); border-color: var(--accent-edge); }
+.hero .btn { color: #fff; background: rgba(255, 255, 255, 0.14); }
+.hero .btn:hover { background: rgba(255, 255, 255, 0.22); }
+.hero .btn.primary { background: #fff; color: #111; }
+.hero .btn.primary:hover { background: rgba(255, 255, 255, 0.88); }
+
+/* Hover preview panel. */
+.yt-hover-preview {
+  position: fixed; z-index: 180; overflow: hidden;
+  background: var(--bg-2); border: 1px solid var(--line-2);
+  border-radius: var(--r-lg); box-shadow: var(--shadow-lg);
+  animation: heroin var(--fast) var(--ease);
+}
+.yt-hover-preview img { width: 100%; aspect-ratio: 16 / 9; object-fit: cover; display: block; }
+.yt-hover-body { display: flex; flex-direction: column; gap: 3px; padding: 12px 14px 14px; }
+.yt-hover-actions { display: flex; gap: 8px; margin-top: 10px; }
+.yt-hover-actions .btn { padding: 7px 14px; font-size: 13px; }
+
+/* Skeletons (16:9 thumbs) + states. */
+.sk-thumb {
+  width: 100%; aspect-ratio: 16 / 9; border-radius: var(--r);
+  background: var(--card); animation: sk-breathe 1.5s ease-in-out infinite;
+}
+.sk-row-thumb { width: 246px; flex: 0 0 246px; }
+.sk-short-thumb { aspect-ratio: 9 / 16; border-radius: var(--r-lg); }
+.sk-watch-thumb { border-radius: var(--r-lg); }
+.sk-block {
+  height: 120px; border-radius: var(--r-lg); background: var(--card);
+  animation: sk-breathe 1.5s ease-in-out infinite;
+}
+.sk-block.tall { height: 160px; }
+.yt-profile.sk { gap: 14px; }
+.state {
+  display: flex; flex-direction: column; align-items: center; gap: 8px;
+  padding: 72px 32px; text-align: center; color: var(--muted);
+}
+.state-icon {
+  width: 54px; height: 54px; border-radius: 50%; display: grid; place-items: center;
+  background: var(--raised); color: var(--muted); margin-bottom: 4px;
+}
+.state h2 { margin: 0; color: var(--text-strong); font-size: 17px; }
+.state p { margin: 0; max-width: 460px; font-size: 13.5px; line-height: 1.55; }
+.state .btn { margin-top: 12px; }
+.state-retry { display: inline-flex; align-items: center; gap: 8px; }
+.state-retry-ico { display: grid; place-items: center; }
+
+/* Anchored menu (account menu). */
+.yt-menu { padding: 6px; }
+.yt-menu-item {
+  display: flex; align-items: center; gap: 10px; width: 100%;
+  padding: 9px 10px; border: 0; border-radius: var(--r-sm);
+  background: transparent; color: var(--text); font: inherit;
+  font-size: 13.5px; text-align: left; cursor: pointer;
+}
+.yt-menu-item:hover, .yt-menu-item:focus-visible { background: var(--ov-1); }
+.yt-menu-item.danger { color: var(--danger); }
+.yt-menu-ico { display: grid; place-items: center; color: var(--muted); flex: none; }
+.yt-menu-item.danger .yt-menu-ico { color: var(--danger); }
+.yt-menu-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.yt-menu-hint { font-size: 11.5px; color: var(--faint); }
+.yt-menu-divider { height: 1px; background: var(--line); margin: 5px 4px; }
+
+/* Modal danger action + offline chip. */
+.btn.danger { background: var(--danger); color: #fff; }
+.btn.danger:hover { background: var(--danger); filter: brightness(1.08); }
+#net.net {
+  padding: 4px 12px; border-radius: var(--pill);
+  background: var(--accent-dim); border: 1px solid var(--accent-edge);
+  color: var(--text-strong); font-size: 12px; font-weight: 600;
+  white-space: nowrap;
+}
+
+/* Search suggestions with icons + recent header. */
+#suggest .yt-suggest-item { display: flex; align-items: center; gap: 10px; }
+.yt-suggest-ico { display: grid; place-items: center; color: var(--faint); flex: none; }
+.yt-suggest-head {
+  display: flex; align-items: center; justify-content: space-between;
+  padding: 6px 12px 4px; font-size: 12px; font-weight: 700; color: var(--faint);
+}
+.yt-suggest-clear {
+  border: 0; background: none; color: var(--accent); font: inherit;
+  font-size: 12px; font-weight: 600; cursor: pointer; padding: 2px 4px;
+}
+
+/* Playlist page. */
+.yt-playlist-head { display: flex; gap: 18px; align-items: flex-end; }
+.yt-playlist-info { display: flex; flex-direction: column; gap: 4px; }
+.yt-playlist-actions { margin-top: 10px; }
+.yt-playlist-row { display: flex; align-items: center; gap: 6px; }
+.yt-playlist-row .yt-row-item { flex: 1; min-width: 0; }
+.yt-playlist-num {
+  flex: 0 0 32px; text-align: center; font-weight: 700;
+  color: var(--faint); font-variant-numeric: tabular-nums;
+}
+
+/* Channel About + profile. */
+.yt-channel-about { max-width: 760px; display: flex; flex-direction: column; gap: 16px; }
+.yt-about-rows { display: flex; flex-direction: column; }
+.yt-about-row {
+  display: flex; justify-content: space-between; gap: 16px;
+  padding: 10px 2px; border-bottom: 1px solid var(--line); font-size: 13.5px;
+}
+.yt-about-row span { color: var(--muted); }
+.yt-profile { max-width: 860px; margin: 0 auto; width: 100%; }
+.yt-profile-hero {
+  display: flex; align-items: center; gap: 18px; flex-wrap: wrap;
+  padding: 24px; background: var(--card); border: 1px solid var(--line);
+  border-radius: var(--r-lg);
+}
+.yt-profile-info { flex: 1; min-width: 200px; display: flex; flex-direction: column; gap: 3px; }
+.yt-profile-count { font-size: 12.5px; font-weight: 700; color: var(--muted); font-variant-numeric: tabular-nums; }
+.yt-profile .menu { margin-top: 0; }
+.yt-profile .menu-item { text-decoration: none; }
+
+/* Sponsor pill on the player (auto-skip notice). */
+.yt-sponsor-pill {
+  position: absolute; left: 12px; bottom: 52px; z-index: 3;
+  background: rgba(0, 0, 0, 0.82); color: #fff; font-size: 12.5px;
+  font-weight: 600; padding: 7px 14px; border-radius: var(--pill);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+}
+
+/* Settings sheet bits the AniFam sheet CSS does not cover. */
+.yt-stg-select {
+  min-height: 36px; padding: 6px 10px; border-radius: 10px;
+  border: 0; background: var(--ov-1); color: var(--text);
+  font: inherit; font-size: 13.5px; cursor: pointer;
+}
+.stg .yt-path { max-width: 420px; text-align: right; }
+.stg .ac-modes { margin-bottom: 0; }
+.stg-row.stack .stg-ctl { flex-direction: row; align-items: center; gap: 12px; justify-content: flex-start; }
+#yt-accent-custom {
+  width: 36px; height: 36px; padding: 0; border: 1px solid var(--line-2);
+  border-radius: 50%; background: none; cursor: pointer; flex: none;
+}
+.stg-link-row {
+  display: flex; align-items: center; gap: 12px; width: 100%;
+  padding: 12px 2px; border: 0; background: transparent; color: inherit;
+  font: inherit; text-align: left; cursor: pointer;
+}
+.stg-link-row:hover { background: var(--stg-hover); }
+.btns a.btn, a.btn { text-decoration: none; }
+
+/* ---------- rounds 4-6: AniFam watch page + player ---------- */
+/* Layout geometry is styles-watch.css (.wp flex, 392px sticky side,
+   stack <=1240px, .wp-slot 16:9, .wp-pill, .wp-rec 168x94). The old
+   .yt-watch grid above is superseded here. */
+.yt-watch { display: flex; }
+.yt-watch .wp-main { display: block; }
+.yt-watch-channel-row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-top: 14px; }
+.yt-channel-text { display: flex; flex-direction: column; line-height: 1.25; }
+.yt-channel-subs { font-size: 12px; color: var(--muted); }
+.yt-subscribe-pill { background: var(--solid); color: var(--solid-ink); font-weight: 700; }
+.yt-subscribe-pill:hover { background: var(--solid-hi); }
+.yt-subscribe-pill.on { background: var(--ov-2); color: var(--text); }
+[data-theme="dark"] .yt-subscribe-pill { background: #f2f0f5; color: #141118; border-color: transparent; }
+[data-theme="dark"] .yt-subscribe-pill.on { background: rgb(255 255 255 / 0.16); color: #fff; }
+.yt-watch-actions { margin: 0 0 0 auto; }
+.wp-pill:disabled { opacity: 0.55; cursor: default; }
+.yt-dl-progress { display: block; min-height: 0; margin-top: 6px; }
+.yt-dl-progress:empty { display: none; }
+
+/* Description panel: clamped until opened, links + timestamp seeks. */
+.yt-description { margin-top: 16px; }
+.yt-description-text {
+  white-space: pre-wrap; word-break: break-word;
+  font-size: 13.5px; line-height: 1.55; color: var(--text-2);
+  display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden;
+}
+.yt-description.open .yt-description-text { display: block; -webkit-line-clamp: unset; }
+.yt-description-toggle {
+  margin-top: 8px; border: 0; background: none; padding: 0; cursor: pointer;
+  font: inherit; font-size: 13px; font-weight: 700; color: var(--text-strong);
+}
+.yt-desc-link { color: var(--accent-soft, var(--accent)); text-decoration: none; word-break: break-all; }
+.yt-desc-link:hover { text-decoration: underline; }
+.yt-desc-ts {
+  border: 0; background: var(--accent-dim); color: var(--accent-soft, var(--accent));
+  border-radius: 6px; padding: 0 6px; font: inherit; font-size: 12.5px; font-weight: 700;
+  cursor: pointer; font-variant-numeric: tabular-nums;
+}
+.yt-desc-ts:hover { background: var(--ov-2); }
+
+/* Up next head + autoplay switch. */
+.yt-upnext-head { align-items: center; }
+.yt-autoplay { margin-left: auto; display: inline-flex; align-items: center; gap: 8px; font-size: 12.5px; font-weight: 600; color: var(--muted); cursor: pointer; }
+.yt-switch {
+  width: 40px; height: 22px; border-radius: var(--pill); border: 1px solid var(--line-2);
+  background: var(--ov-2); cursor: pointer; padding: 2px; display: inline-flex;
+  transition: background var(--fast) var(--ease);
+}
+.yt-switch i { width: 16px; height: 16px; border-radius: 50%; background: var(--muted); transition: transform var(--fast) var(--ease), background var(--fast) var(--ease); }
+.yt-switch.on { background: var(--accent); border-color: transparent; }
+.yt-switch.on i { transform: translateX(18px); background: #fff; }
+.wp-rec { text-decoration: none; position: relative; }
+.wp-rec-thumb { position: relative; }
+.wp-rec-thumb .yt-card-dur { position: absolute; right: 6px; bottom: 6px; }
+
+/* Comments sit under the description in AniFam's .cmt look. */
+.yt-comments-root { margin-top: 24px; }
+.yt-comments-root .cmt { max-width: none; }
+
+/* Player root in the slot / mini: AniFam rules live in
+   styles-watch.css + styles.css; only the audio element and the
+   status line need hiding from the chrome. */
+#yt-audio { display: none; }
+#player-root .yt-player-status { display: none; }
+#player-root.watch-page .p-toast { bottom: 96px; }
+
+/* ---------- round 7: downloads + My data ---------- */
+/* AniFam dl-card/dl-ep/dl-options shapes (styles-auth.css) with
+   16:9 thumbs instead of 2:3 posters. */
+.yt-downloads .yt-page-title { margin-bottom: 0; }
+.yt-dl-head { display: flex; align-items: center; gap: 14px; padding: 0 var(--gutter); margin-bottom: 14px; }
+.yt-dl-head .grow { flex: 1; }
+.yt-dl-total { color: var(--muted); font-size: 12.5px; font-variant-numeric: tabular-nums; }
+.yt-dl-list { padding-top: 0; }
+.yt-dl-group-head {
+  display: flex; align-items: baseline; gap: 10px;
+  font-size: 13px; font-weight: 800; letter-spacing: 0.2px;
+  margin: 14px 2px 2px;
+}
+.yt-dl-group-head:first-child { margin-top: 0; }
+.yt-dl-group-head span { color: var(--muted); font-size: 11.5px; font-weight: 600; }
+.yt-dl-thumb { width: 132px; height: 74px; }
+.yt-download-item .dl-actions .btn, .yt-download-active .dl-actions .btn { width: auto; min-width: 84px; justify-content: center; }
+.yt-download-play { display: inline-flex; align-items: center; gap: 6px; text-decoration: none; }
+.yt-offline-watch .wp-rec.on { background: var(--ov-1); border-radius: var(--r-sm); }
+.modal .dl-size-line { margin-top: 4px; }

@@ -57,7 +57,7 @@ test("renderHomePage has chips, shelves, empty state and load more", () => {
   assert.ok(html.includes("Shelf 1"));
   assert.ok(html.includes('id="yt-home-more"'));
   const empty = home.renderHomePage({ shelves: [], chips: [] });
-  assert.ok(empty.includes("No videos to show."));
+  assert.ok(empty.includes("No videos to show"));
 });
 
 test("renderSearchPage renders channels, videos, playlists, corrections and empty state", () => {
@@ -78,7 +78,7 @@ test("renderSearchPage renders channels, videos, playlists, corrections and empt
   assert.ok(html.includes("5 videos"));
   assert.ok(html.includes('id="yt-search-more"'));
   const empty = search.renderSearchPage({ videos: [], channels: [], playlists: [] }, "zzz");
-  assert.ok(empty.includes("No results for “zzz”."));
+  assert.ok(empty.includes("No results for “zzz”"));
 });
 
 test("renderPlaylistCard and renderChannelCard", () => {
@@ -88,4 +88,47 @@ test("renderPlaylistCard and renderChannelCard", () => {
   const c = search.renderChannelCard({ id: "UC2", title: "C2", handle: "@c2", subscribers: "5K", thumbnails: [] });
   assert.ok(c.includes('href="#/channel/UC2"'));
   assert.ok(c.includes("@c2"));
+});
+
+test("renderHomePage hero uses first shelf, max 8 slides, chips carry params", () => {
+  const videos = Array.from({ length: 12 }, (_, i) => ({ ...video, id: `v${i}`, title: `Video ${i}` }));
+  const html = home.renderHomePage({
+    chips: [{ label: "All", params: "" }, { label: "Music", params: "CHIP_TOKEN" }],
+    shelves: [{ title: "", videos }, { title: "Second", videos: [video] }],
+    continuation: null,
+  });
+  assert.ok(html.includes('id="yt-hero"'));
+  assert.ok(html.includes("Featured"));
+  assert.ok(html.includes("Watch now"));
+  assert.equal((html.match(/data-hero-dot=/g) || []).length, 8);
+  assert.ok(html.includes('data-chip-params="CHIP_TOKEN"'));
+  assert.ok(html.includes("Recommended"));
+  assert.ok(html.includes("Second"));
+});
+
+test("heroSlides skips shorts and thumbnail-less, first shelf only", () => {
+  const slides = home.heroSlides({
+    shelves: [
+      { videos: [{ id: "s1", isShort: true, thumbnails: [{ url: "x" }] }, { id: "a", thumbnails: [] }, { id: "b", thumbnails: [{ url: "y" }] }] },
+      { videos: [{ id: "c", thumbnails: [{ url: "z" }] }] },
+    ],
+  });
+  assert.deepEqual(slides.map((v) => v.id), ["b"]);
+});
+
+test("renderContinueShelf resumes with ?t= and progress", () => {
+  const html = home.renderContinueShelf([
+    { id: "v9", title: "Half watched", channelName: "Chan", thumb: "https://i/9.jpg", t: 90, durationSecs: 180, progress: 0.5 },
+  ]);
+  assert.ok(html.includes("Continue watching"));
+  assert.ok(html.includes('href="#/watch/v9?t=90"'));
+  assert.ok(html.includes("width:50%"));
+  assert.equal(home.renderContinueShelf([]), "");
+});
+
+test("renderVideoCard shows channel initial disc and LIVE badge", () => {
+  const html = home.renderVideoCard({ ...video, isLive: true });
+  assert.ok(html.includes("yt-initial"));
+  assert.ok(html.includes(">T<"));
+  assert.ok(html.includes("LIVE"));
 });

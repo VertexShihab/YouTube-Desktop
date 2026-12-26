@@ -107,8 +107,9 @@ export async function attachPlayer(videoEl, audioEl, streams, opts) {
 
   const status = document.createElement("div");
   status.className = "yt-player-status";
-  videoEl.parentElement && videoEl.parentElement.appendChild(status);
+  if (!opts.onStatus) videoEl.parentElement && videoEl.parentElement.appendChild(status);
   const setStatus = (text) => {
+    if (opts.onStatus) { opts.onStatus(text || ""); return; }
     status.textContent = text || "";
     status.hidden = !text;
   };
@@ -131,7 +132,7 @@ export async function attachPlayer(videoEl, audioEl, streams, opts) {
 
   const onPlay = () => { if (currentAudioEl) { currentAudioEl.currentTime = videoEl.currentTime; currentAudioEl.play().catch(() => {}); } };
   const onPause = () => { if (currentAudioEl) currentAudioEl.pause(); };
-  const onEnded = () => { if (currentAudioEl) currentAudioEl.pause(); };
+  const onEnded = () => { if (currentAudioEl) currentAudioEl.pause(); opts.onEnded && opts.onEnded(); };
   const onSeeked = () => { if (currentAudioEl) { currentAudioEl.currentTime = videoEl.currentTime; if (!videoEl.paused) currentAudioEl.play().catch(() => {}); } };
   const onRate = () => { if (currentAudioEl) currentAudioEl.playbackRate = videoEl.playbackRate; };
   // The <audio> element has its own volume and mute state: follow the <video>
@@ -140,6 +141,23 @@ export async function attachPlayer(videoEl, audioEl, streams, opts) {
     if (!currentAudioEl) return;
     currentAudioEl.volume = videoEl.volume;
     currentAudioEl.muted = videoEl.muted;
+  };
+
+  // Starts playback by itself (like YouTube); if the webview refuses autoplay
+  // the rejected promise is ignored and the user can press play in the controls.
+  const tryPlay = () => {
+    try {
+      const p = videoEl.play();
+      if (p && typeof p.catch === "function") p.catch(() => {});
+    } catch { /* ignore */ }
+  };
+
+  /** Moves the video (and the audio track, when present) to `t` seconds. */
+  const seekBoth = (t) => {
+    try { videoEl.currentTime = t; } catch { /* ignore */ }
+    if (currentAudioEl && currentAudioEl.getAttribute("src")) {
+      try { currentAudioEl.currentTime = t; } catch { /* ignore */ }
+    }
   };
 
   /** Sets the video and (optional) audio sources. */
@@ -152,8 +170,14 @@ export async function attachPlayer(videoEl, audioEl, streams, opts) {
         // A failed audio track also switches the pair to the proxy.
         currentAudioEl.addEventListener("error", onAudioError);
       }
-      currentAudioEl.src = audioSrc;
-      currentAudioEl.preload = "auto";
+      // The audio track is the same for every quality of a dash_pair stream:
+      // only (re)load it when its URL changes, so switching quality keeps the
+      // buffered audio playing instead of restarting it.
+      if (currentAudioEl.getAttribute("src") !== audioSrc) {
+        currentAudioEl.src = audioSrc;
+        currentAudioEl.preload = "auto";
+        currentAudioEl.load();
+      }
       currentAudioEl.playbackRate = videoEl.playbackRate || 1;
       syncVolume();
     } else if (currentAudioEl) {
@@ -233,6 +257,7 @@ export async function attachPlayer(videoEl, audioEl, streams, opts) {
   const onTimeUpdate = () => {
     if (!sponsorOn) return;
     const seg = coveringSegment(sponsorSegments, videoEl.currentTime || 0);
+    if (seg && opts.sponsorSegmentEnabled && !opts.sponsorSegmentEnabled(seg)) return;
     if (seg) {
       videoEl.currentTime = seg.end + 0.01;
       if (currentAudioEl) currentAudioEl.currentTime = seg.end + 0.01;
@@ -241,14 +266,22 @@ export async function attachPlayer(videoEl, audioEl, streams, opts) {
   };
   videoEl.addEventListener("timeupdate", onTimeUpdate);
 
-  async function load(stream) {
+  async function load(stream, opts = {}) {
     if (!stream) {
       setStatus("No playable stream available.");
       return;
     }
+    const resumeAt = Number(opts.resumeAt) || 0;
+    // Autoplay once the new stream's metadata is in; a quality switch while
+    // the video was paused passes `resumePlay: false` to stay paused.
+    const resumePlay = opts.resumePlay !== false;
     currentStream = stream;
     destroyHls();
     busy = false;
+    videoEl.addEventListener("loadedmetadata", () => {
+      if (resumeAt > 0) seekBoth(resumeAt);
+      if (resumePlay) tryPlay();
+    }, { once: true });
     if (stream.kind === "hls") {
       // HLS needs the loopback proxy: hls.js fetches the playlists and the
       // proxy rewrites every URI in the master playlist to go through /media.
@@ -298,10 +331,10 @@ export async function attachPlayer(videoEl, audioEl, streams, opts) {
     async setQuality(maxHeight) {
       const next = pickQuality(streams, maxHeight);
       if (next && next !== currentStream) {
+        // Keep the position and keep playing through the quality switch.
         const t = videoEl.currentTime || 0;
-        await load(next);
-        const restore = () => { try { videoEl.currentTime = t; } catch { /* ignore */ } };
-        videoEl.addEventListener("loadedmetadata", restore, { once: true });
+        const wasPlaying = !videoEl.paused && !videoEl.ended;
+        await load(next, { resumeAt: t, resumePlay: wasPlaying });
       }
     },
     stop() {
@@ -323,8 +356,45 @@ export async function attachPlayer(videoEl, audioEl, streams, opts) {
       if (status.parentElement) status.remove();
     },
     getTime() { return videoEl.currentTime || 0; },
+    seekTo(t) { seekBoth(Math.max(0, Number(t) || 0)); },
+    setSpeed(rate) {
+      videoEl.playbackRate = Number(rate) || 1;
+      if (currentAudioEl) currentAudioEl.playbackRate = videoEl.playbackRate;
+    },
+    setSponsorBlock(on, segments) {
+      sponsorOn = !!on;
+      if (Array.isArray(segments)) sponsorSegments = segments;
+    },
+    setStreams(nextStreams, nextSegments) {
+      streams = Array.isArray(nextStreams) ? nextStreams : streams;
+      if (Array.isArray(nextSegments)) sponsorSegments = nextSegments;
+    },
+    get audioEl() { return currentAudioEl; },
+    get height() { return currentStream ? currentStream.height || 0 : 0; },
     get duration() { return videoEl.duration || 0; },
     get stream() { return currentStream; },
     get mode() { return mode; },
   };
+}
+
+/** The quality picker options for the available streams (heights, best first). */
+export function qualityOptions(streams) {
+  const seen = new Set();
+  const opts = [];
+  for (const s of streams || []) {
+    if (s.kind === "dash_pair" && s.height && !seen.has(s.height)) {
+      seen.add(s.height);
+      opts.push({ value: s.height, label: s.label || `${s.height}p` });
+    }
+  }
+  if (!opts.length) {
+    for (const s of streams || []) {
+      if (s.kind !== "hls" && s.height && !seen.has(s.height)) {
+        seen.add(s.height);
+        opts.push({ value: s.height, label: s.label || `${s.height}p` });
+      }
+    }
+  }
+  opts.sort((a, b) => b.value - a.value);
+  return opts;
 }

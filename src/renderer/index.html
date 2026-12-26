@@ -4,7 +4,7 @@
     <meta charset="utf-8" />
     <meta
       http-equiv="Content-Security-Policy"
-      content="default-src 'self' tauri: asset:; img-src 'self' https: data: tauri: asset:; media-src 'self' https: blob: http://127.0.0.1:*; connect-src 'self' tauri: asset: ipc: http://ipc.localhost https: blob: http://127.0.0.1:*; style-src 'self' 'unsafe-inline'; script-src 'self'; worker-src 'self' blob:;"
+      content="default-src 'self' tauri: asset:; img-src 'self' https: data: tauri: asset:; media-src 'self' https: blob: asset: http://asset.localhost http://127.0.0.1:*; connect-src 'self' tauri: asset: ipc: http://ipc.localhost https: blob: http://127.0.0.1:*; style-src 'self' 'unsafe-inline'; script-src 'self'; worker-src 'self' blob:;"
     />
     <title>YouTube</title>
     <link rel="icon" type="image/png" href="logo-dark.png" />
@@ -37,8 +37,7 @@
              Collapse + Settings, 208px. Collapsed: the old 68px
              icon-only rail, logo mark only, title-attr tooltips.
              State persists (youtube.sidebar-state, restored pre-paint
-             in theme.js); the toggle is wired in app.js. History is
-             still injected by app.js after My List (round 15). -->
+             in theme.js); the toggle is wired in yt-app.js. -->
         <div class="side-brand" data-nav="#/" data-tauri-drag-region="deep" title="YouTube — Home">
           <img class="mark" src="logo-dark.png" alt="YouTube" /><span class="brand-word">YouTube</span>
         </div>
@@ -47,6 +46,7 @@
           <a href="#/shorts" data-nav="#/shorts" data-icon="bolt" title="Shorts (Ctrl+2)"><span class="nav-ico"></span><span class="nav-label">Shorts</span></a>
           <a href="#/subscriptions" data-nav="#/subscriptions" data-icon="users" title="Subscriptions (Ctrl+3)"><span class="nav-ico"></span><span class="nav-label">Subscriptions</span></a>
           <a href="#/library" data-nav="#/library" data-icon="bookmark" title="Library (Ctrl+4)"><span class="nav-ico"></span><span class="nav-label">Library</span></a>
+          <a href="#/history" data-nav="#/history" data-icon="clock" title="History (Ctrl+5)"><span class="nav-ico"></span><span class="nav-label">History</span></a>
           <a href="#/downloads" data-nav="#/downloads" data-icon="download" title="Downloads (Ctrl+6)"><span class="nav-ico"></span><span class="nav-label">Downloads</span></a>
           <a href="#/profile" data-nav="#/profile" data-icon="user" title="Profile (Ctrl+7)"><span class="nav-ico"></span><span class="nav-label">Profile</span></a>
         </nav>
@@ -150,12 +150,11 @@
               <input id="p-vol" type="range" min="0" max="100" value="100" class="vol" aria-label="Volume" />
             </div>
             <span class="ctrl-div"></span>
-            <button id="p-prev" class="pbtn" title="Previous episode"></button>
-            <button id="p-next" class="pbtn" title="Next episode"></button>
+            <button id="p-prev" class="pbtn" title="Previous video (P)"></button>
+            <button id="p-next" class="pbtn" title="Next video (N)"></button>
             <button id="p-subs" class="pbtn" title="Subtitles"></button>
-            <button id="p-dl" class="pbtn" title="Download this episode"></button>
+            <button id="p-dl" class="pbtn" title="Download this video"></button>
             <button id="p-settings" class="pbtn" title="Playback settings"></button>
-            <button id="p-cast" class="pbtn" title="Cast to TV"></button>
             <button id="p-full" class="pbtn" title="Fullscreen (F)"></button>
           </div>
         </div>

@@ -40,7 +40,7 @@
 
       <div id="pip-loading" hidden>
         <div class="pip-spinner" aria-hidden="true"></div>
-        <div id="pip-stage-label" role="status">Loading episode…</div>
+        <div id="pip-stage-label" role="status">Loading video…</div>
       </div>
 
       <div id="pip-error" hidden>
@@ -65,9 +65,9 @@
 
       <!-- Bottom transport: prev / play / next, seek, time, volume. -->
       <footer id="pip-bottom">
-        <button id="pip-prev" class="pbtn" type="button" title="Previous episode (P)" aria-label="Previous episode"></button>
+        <button id="pip-prev" class="pbtn" type="button" title="Previous video (P)" aria-label="Previous video"></button>
         <button id="pip-play" class="pbtn" type="button" title="Play/Pause (Space)" aria-label="Play or pause"></button>
-        <button id="pip-next" class="pbtn" type="button" title="Next episode (N)" aria-label="Next episode"></button>
+        <button id="pip-next" class="pbtn" type="button" title="Next video (N)" aria-label="Next video"></button>
         <span id="pip-cur" class="pip-time">0:00</span>
         <input id="pip-seek" type="range" min="0" max="1000" value="0" step="1" aria-label="Seek" />
         <span id="pip-dur" class="pip-time">--:--</span>
@@ -89,7 +89,9 @@
     </section>
   </div>
 
+  <script src="vendor/hls.min.js"></script>
   <script src="tauri-bridge.js"></script>
+  <script src="yt-bridge.js"></script>
   <script type="module" src="pip.js"></script>
 </body>
 </html>

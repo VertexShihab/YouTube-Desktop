@@ -2,7 +2,13 @@
   "$schema": "https://schema.tauri.app/config/2",
   "app": {
     "security": {
-      "csp": null
+      "csp": null,
+      "assetProtocol": {
+        "enable": true,
+        "scope": [
+          "$APPDATA/youtube-downloads/**"
+        ]
+      }
     },
     "windows": [
       {
@@ -13,7 +19,7 @@
         "resizable": true,
         "title": "YouTube",
         "userAgent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-        "additionalBrowserArgs": "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,LocalNetworkAccessChecks,PrivateNetworkAccessRespectPreflightResults,PrivateNetworkAccessSendPreflights,BlockInsecurePrivateNetworkRequests",
+        "additionalBrowserArgs": "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,LocalNetworkAccessChecks,PrivateNetworkAccessRespectPreflightResults,PrivateNetworkAccessSendPreflights,BlockInsecurePrivateNetworkRequests --autoplay-policy=no-user-gesture-required",
         "width": 1440,
         "backgroundColor": "#0c0a0e"
       }
@@ -54,5 +60,5 @@
     }
   },
   "productName": "YouTube",
-  "version": "1.0.2"
+  "version": "1.1.0"
 }
