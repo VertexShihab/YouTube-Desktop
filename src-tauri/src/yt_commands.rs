@@ -23,8 +23,9 @@ use youtube_core::youtube::jsc::{Script, Solver};
 use youtube_core::youtube::login::{Outcome, FLAG as LOGIN_FLAG};
 use youtube_core::youtube::models::{
     AccountInfo, ChannelPage, Comment, CommentsPage, DearrowBranding, DownloadItem, HomePage,
-    LibraryPage, Playlist, PlaylistPage, SearchFilters, SearchPage, SponsorSegment, StreamChoice,
-    StreamResolution, SubscriptionsExport, SubscriptionsImport, Video, WatchPage, YtStatus,
+    LibraryPage, LibrarySectionPage, NotificationPreferenceResult, Playlist, PlaylistPage, SearchFilters, SearchPage,
+    ShortItem, ShortsFeed, SponsorSegment, StreamChoice, StreamResolution, SubscribedChannelsPage, SubscriptionsExport,
+    SubscriptionsFeed, SubscriptionsImport, Video, WatchPage, YtStatus,
 };
 use youtube_core::youtube::probe_report::ProbeReport;
 use youtube_core::youtube::proxy::MediaProxy;
@@ -526,11 +527,100 @@ pub async fn yt_subscriptions(state: State<'_, YtState>) -> Result<Vec<Video>, S
     youtube_core::youtube::subscriptions::subscriptions(&state.client, session.as_ref()).await.map_err(err_string)
 }
 
+/// One page of subscription videos (`{videos, continuation}`).
+#[tauri::command]
+pub async fn yt_subscriptions_feed(state: State<'_, YtState>, continuation: Option<String>) -> Result<SubscriptionsFeed, String> {
+    let session = state.session();
+    youtube_core::youtube::subscriptions::subscriptions_feed(&state.client, session.as_ref(), continuation.as_deref())
+        .await
+        .map_err(err_string)
+}
+
+/// One page of subscribed channels with bell state (`{channels:
+/// [{id, title, handle, thumbnails, subscribers, notificationLevel,
+/// notificationParams}], continuation}`).
+#[tauri::command]
+pub async fn yt_subscribed_channels(state: State<'_, YtState>, continuation: Option<String>) -> Result<SubscribedChannelsPage, String> {
+    let session = state.session();
+    youtube_core::youtube::subscriptions::subscribed_channels(&state.client, session.as_ref(), continuation.as_deref())
+        .await
+        .map_err(err_string)
+}
+
+/// Sets a channel's bell level (`all`/`personalized`/`none`) using
+/// the served `params` for that level. Returns `{channelId, level,
+/// verified}`; errors honestly when no params were served.
+#[tauri::command]
+pub async fn yt_subscription_notification(
+    state: State<'_, YtState>,
+    channel_id: String,
+    level: String,
+    params: String,
+) -> Result<NotificationPreferenceResult, String> {
+    let session = state.session();
+    youtube_core::youtube::subscriptions::set_notification_preference(
+        &state.client,
+        session.as_ref(),
+        &channel_id,
+        &level,
+        &params,
+    )
+    .await
+    .map_err(err_string)
+}
+
+/// The Shorts player feed: seedless (sidebar), seeded by a clicked
+/// Short (`seedVideoId` leads), or the next sequence batch
+/// (`continuation`). Returns `{items, continuation}`.
+#[tauri::command]
+pub async fn yt_shorts_feed(
+    state: State<'_, YtState>,
+    seed_video_id: Option<String>,
+    continuation: Option<String>,
+) -> Result<ShortsFeed, String> {
+    let session = state.session();
+    youtube_core::youtube::shorts::shorts_feed(
+        &state.client,
+        session.as_ref(),
+        seed_video_id.as_deref(),
+        continuation.as_deref(),
+    )
+    .await
+    .map_err(err_string)
+}
+
+/// Overlay detail for one Short (handle, like/comment counts,
+/// subscribe state, search chip, comments token).
+#[tauri::command]
+pub async fn yt_shorts_item(state: State<'_, YtState>, video_id: String) -> Result<ShortItem, String> {
+    let session = state.session();
+    youtube_core::youtube::shorts::shorts_item(&state.client, session.as_ref(), &video_id).await.map_err(err_string)
+}
+
 /// The signed-in library.
 #[tauri::command]
 pub async fn yt_library(state: State<'_, YtState>) -> Result<LibraryPage, String> {
     let session = state.session();
     youtube_core::youtube::library::library(&state.client, session.as_ref()).await.map_err(err_string)
+}
+
+/// One library section's page (`history` | `playlists` | `liked` |
+/// `watchLater` | `yourVideos`), first page or continuation page.
+#[tauri::command]
+pub async fn yt_library_section(state: State<'_, YtState>, section: String, continuation: Option<String>) -> Result<LibrarySectionPage, String> {
+    let session = state.session();
+    youtube_core::youtube::library::library_section(&state.client, session.as_ref(), &section, continuation.as_deref())
+        .await
+        .map_err(err_string)
+}
+
+/// Removes one history entry by the feedback token it carried.
+#[tauri::command]
+pub async fn yt_history_remove(state: State<'_, YtState>, feedback_token: String) -> Result<(), String> {
+    let session = state.session();
+    youtube_core::youtube::library::remove_from_history(&state.client, session.as_ref(), &feedback_token)
+        .await
+        .map_err(err_string)
 }
 
 /// A playlist's items.

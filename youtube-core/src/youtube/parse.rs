@@ -618,10 +618,68 @@ pub fn parse_playlist_renderer(r: &Value) -> Option<Playlist> {
     })
 }
 
-/// Parses a `gridPlaylistRenderer` into [`Playlist`].
+/// Parses a `gridPlaylistRenderer` into [`Playlist`]. The count rides
+/// in `videoCountText` or the thumbnail overlay badge ("4 videos").
 pub fn parse_grid_playlist_renderer(r: &Value) -> Option<Playlist> {
     let id = r.get("playlistId").and_then(Value::as_str)?.to_owned();
-    Some(Playlist { id, title: runs_text(&r["title"]), thumbnails: renderer_thumbnails(r), video_count: 0, author: String::new() })
+    let mut count_text = runs_text(&r["videoCountText"]);
+    if count_text.is_empty() {
+        if let Some(overlays) = r.get("thumbnailOverlays").and_then(Value::as_array) {
+            for o in overlays {
+                let t = runs_text(&o["thumbnailOverlayBottomPanelRenderer"]["text"]);
+                if t.to_lowercase().contains("video") {
+                    count_text = t;
+                    break;
+                }
+            }
+        }
+    }
+    Some(Playlist {
+        id,
+        title: runs_text(&r["title"]),
+        thumbnails: renderer_thumbnails(r),
+        video_count: parse_count(&count_text).unwrap_or(0),
+        author: runs_text(&r["shortBylineText"]),
+    })
+}
+
+/// Parses a playlist `lockupViewModel` (the library's playlist
+/// aggregation shape) into [`Playlist`]: contentId, metadata title,
+/// count/author from the metadata rows, collection thumbnail.
+pub fn parse_lockup_playlist(l: &Value) -> Option<Playlist> {
+    let content_id = l.get("contentId").and_then(Value::as_str).filter(|i| !i.is_empty())?;
+    let content_type = l.get("contentType").and_then(Value::as_str).unwrap_or("");
+    if !content_type.contains("PLAYLIST") {
+        return None;
+    }
+    let md = &l["metadata"]["lockupMetadataViewModel"];
+    let title = text_of(&md["title"]);
+    let thumbnails = thumbnails_at(
+        l,
+        &[
+            "/contentImage/collectionThumbnailViewModel/primaryThumbnail/thumbnailViewModel/image/sources",
+            "/contentImage/thumbnailViewModel/image/sources",
+            "/contentImage/primaryThumbnail/thumbnailViewModel/image/sources",
+        ],
+    );
+    let rows = md.pointer("/metadata/contentMetadataViewModel/metadataRows").and_then(Value::as_array).cloned().unwrap_or_default();
+    let mut video_count = 0u64;
+    let mut author = String::new();
+    for row in &rows {
+        let texts: Vec<String> = row
+            .get("metadataParts")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().map(|p| text_of(&p["text"])).filter(|s| !s.is_empty()).collect())
+            .unwrap_or_default();
+        for t in texts {
+            if t.to_lowercase().contains("video") && video_count == 0 {
+                video_count = parse_count(&t).unwrap_or(0);
+            } else if author.is_empty() && !t.to_lowercase().contains("updated") {
+                author = t;
+            }
+        }
+    }
+    Some(Playlist { id: content_id.to_owned(), title, thumbnails, video_count, author })
 }
 
 /// Wraps `child` under the dynamic key `key` as `{ "<key>": child }`.
@@ -675,6 +733,9 @@ pub fn parse_playlist_item(item: &Value) -> Option<Playlist> {
     }
     if let Some(r) = item.get("gridPlaylistRenderer") {
         return parse_grid_playlist_renderer(r);
+    }
+    if let Some(l) = item.get("lockupViewModel") {
+        return parse_lockup_playlist(l);
     }
     if let Some(r) = item.get("richItemRenderer") {
         return parse_playlist_item(&r["content"]);

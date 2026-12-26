@@ -147,7 +147,7 @@ test("chips: All is selected by default, Custom feed gets a plus", () => {
   assert.ok(html.includes('id="yt-chips-next"'));
 });
 
-test("shorts shelf renders portrait cards with views, capped at 14", () => {
+test("shorts shelf renders portrait cards with views, one row capped at 7", () => {
   const shorts = Array.from({ length: 18 }, (_, i) => ({
     id: `s${i}`, title: `Short ${i}`, isShort: true, viewCount: 2500000,
     thumbnails: [{ url: "https://i/s.jpg", width: 360, height: 640 }],
@@ -155,7 +155,8 @@ test("shorts shelf renders portrait cards with views, capped at 14", () => {
   const html = home.renderShelf({ title: "Shorts", kind: "shorts", videos: shorts });
   assert.ok(html.includes("yt-shorts-grid"));
   assert.ok(html.includes("yt-shorts-mark"));
-  assert.equal((html.match(/yt-short-card/g) || []).length, 14);
+  assert.equal((html.match(/yt-short-card/g) || []).length, 7);
+  assert.equal(home.SHORTS_ROW_MAX, 7);
   assert.ok(html.includes("2,500,000 views"));
 });
 
@@ -238,9 +239,10 @@ test("cards: srcset+sizes, first row eager, rest lazy async", () => {
   assert.equal((shelf.match(/loading="lazy"/g) || []).length, 2);
 
   // Appended pages (no eagerFirstShelf) stay fully lazy.
-  const appended = home.renderFeedShelves([{ title: "S", videos: [v, v] }]);
+  const v2 = { ...v, id: "def456XYZ_-" };
+  const appended = home.renderFeedShelves([{ title: "S", videos: [v, v2] }]);
   assert.ok(!appended.includes('loading="eager"'));
-  const firstPage = home.renderFeedShelves([{ title: "S", videos: [v, v] }], { eagerFirstShelf: true });
+  const firstPage = home.renderFeedShelves([{ title: "S", videos: [v, v2] }], { eagerFirstShelf: true });
   assert.equal((firstPage.match(/loading="eager"/g) || []).length, 2);
 });
 
@@ -420,7 +422,7 @@ test("shorts shelf first row eager is 7; SHORT_THUMB_SIZES matches smaller cards
   }));
   const html = home.renderShelf({ title: "Shorts", kind: "shorts", videos: shorts }, 0, { eagerFirstRow: true });
   assert.equal((html.match(/loading="eager"/g) || []).length, 7);
-  assert.ok(home.SHORT_THUMB_SIZES.includes("230px"));
+  assert.ok(home.SHORT_THUMB_SIZES.includes("240px"));
 });
 
 test("stripPaintClasses removes img-fade so restored thumbs are visible", () => {
@@ -463,4 +465,120 @@ test("CSP: meta and tauri.conf identical, img-src covers thumbnail hosts", async
   for (const host of ["https://*.ytimg.com", "https://img.youtube.com", "https://*.ggpht.com", "https://*.googleusercontent.com", "https://dearrow-thumb.ajay.app"]) {
     assert.ok(imgSrc.includes(host), host);
   }
+});
+
+// --- round 2: smaller Shorts, one-row Continue, feed rhythm ---
+const mkVideos = (prefix, n, isShort = false) =>
+  Array.from({ length: n }, (_, i) => ({
+    id: `${prefix}${i}`, title: `${prefix} ${i}`, isShort,
+    thumbnails: [{ url: "https://i/x.jpg", width: 360, height: isShort ? 640 : 202 }],
+  }));
+const blockShape = (blocks) => blocks.map((b) => `${b.kind}:${b.videos.length}`);
+
+test("rhythm: 3 rows videos, 1 row Shorts, 4 rows, 1 row, across pages", () => {
+  const rhythm = home.createFeedRhythm();
+  // Page 1 as YouTube sends it: loose videos, a big Shorts shelf,
+  // more loose videos. Surplus Shorts must not make a second row.
+  const page1 = home.planFeedBlocks([
+    { title: "", videos: mkVideos("a", 20) },
+    { title: "Shorts", kind: "shorts", videos: mkVideos("s", 14, true) },
+    { title: "", videos: mkVideos("b", 20) },
+  ], rhythm);
+  assert.deepEqual(blockShape(page1), ["videos:12", "shorts:7", "videos:16", "shorts:7", "videos:12"]);
+  // Page 2 brings a fresh Shorts row and the
+  // pattern continues without a gap row or a double Shorts row.
+  const page2 = home.planFeedBlocks([
+    { title: "Shorts", kind: "shorts", videos: mkVideos("t", 7, true) },
+    { title: "", videos: mkVideos("c", 16) },
+  ], rhythm);
+  assert.deepEqual(blockShape(page2), ["shorts:7", "videos:16"]);
+  const end = home.planFeedBlocks([], rhythm, { flush: true });
+  assert.deepEqual(blockShape(end), []); // nothing held back
+});
+
+test("rhythm: partial blocks buffer instead of leaving gap rows; flush emits all", () => {
+  const rhythm = home.createFeedRhythm();
+  const first = home.planFeedBlocks([
+    { title: "", videos: mkVideos("a", 5) },
+    { title: "Shorts", kind: "shorts", videos: mkVideos("s", 7, true) },
+  ], rhythm);
+  assert.deepEqual(first, []); // 5 videos + a Shorts row: both wait
+  const second = home.planFeedBlocks([{ title: "", videos: mkVideos("b", 7) }], rhythm);
+  assert.deepEqual(blockShape(second), ["videos:12", "shorts:7"]);
+  const third = home.planFeedBlocks([
+    { title: "", videos: mkVideos("c", 3) },
+    { title: "Shorts", kind: "shorts", videos: mkVideos("t", 4, true) },
+  ], rhythm, { flush: true });
+  assert.deepEqual(blockShape(third), ["videos:3", "shorts:4"]); // end of feed: nothing hidden
+});
+
+test("rhythm: Shorts first still waits for a video block; dedupe intact", () => {
+  const rhythm = home.createFeedRhythm();
+  const blocks = home.planFeedBlocks([
+    { title: "Shorts", kind: "shorts", videos: mkVideos("s", 7, true) },
+    { title: "", videos: [...mkVideos("a", 12), ...mkVideos("a", 12)] }, // duplicates
+    { title: "", videos: mkVideos("s", 7, true) }, // same Shorts again
+  ], rhythm);
+  assert.deepEqual(blockShape(blocks), ["videos:12", "shorts:7"]);
+  const ids = blocks.flatMap((b) => b.videos.map((v) => v.id));
+  assert.equal(new Set(ids).size, ids.length);
+});
+
+test("rhythm: titled shelf keeps title and place, Shorts row can follow it", () => {
+  const rhythm = home.createFeedRhythm();
+  const blocks = home.planFeedBlocks([
+    { title: "", videos: mkVideos("a", 4) },
+    { title: "Breaking news", videos: mkVideos("n", 8) },
+    { title: "Shorts", kind: "shorts", videos: mkVideos("s", 7, true) },
+    { title: "", videos: mkVideos("b", 16) },
+  ], rhythm);
+  assert.deepEqual(blockShape(blocks), ["videos:4", "videos:8", "shorts:7", "videos:12"]);
+  assert.equal(blocks[1].title, "Breaking news");
+  const html = home.renderFeedBlocks(blocks);
+  assert.ok(html.includes("Breaking news"));
+  assert.equal((html.match(/yt-shorts-shelf/g) || []).length, 1);
+});
+
+test("rhythm: no Shorts in feed paints, holds one block, cap emits", () => {
+  const rhythm = home.createFeedRhythm();
+  const first = home.planFeedBlocks([{ title: "", videos: mkVideos("a", 40) }], rhythm);
+  assert.deepEqual(blockShape(first), ["videos:12"]); // rest held for a Shorts row
+  const second = home.planFeedBlocks([{ title: "", videos: mkVideos("b", 20) }], rhythm);
+  assert.deepEqual(blockShape(second), ["videos:16", "videos:12"]); // hold cap reached
+  const end = home.planFeedBlocks([], rhythm, { flush: true });
+  assert.deepEqual(blockShape(end), ["videos:16", "videos:4"]); // nothing hidden at end
+});
+
+test("rhythm: late Shorts shelf in a page still lands between blocks", () => {
+  const rhythm = home.createFeedRhythm();
+  const blocks = home.planFeedBlocks([
+    { title: "", videos: mkVideos("a", 44) },
+    { title: "Shorts", kind: "shorts", videos: mkVideos("s", 18, true) },
+  ], rhythm);
+  assert.deepEqual(blockShape(blocks), ["videos:12", "shorts:7", "videos:16", "shorts:7", "videos:12"]);
+});
+
+test("continue watching: single row of 4 + See more to History", () => {
+  const entries = Array.from({ length: 9 }, (_, i) => ({
+    id: `v${i}`, title: `Half ${i}`, channelName: "Chan",
+    thumb: "https://i/x.jpg", t: 30, durationSecs: 120, progress: 0.25,
+  }));
+  const html = home.renderContinueShelf(entries);
+  assert.equal((html.match(/yt-card"/g) || []).length, 4);
+  assert.ok(html.includes('<a class="sec-link" href="#/history">See more</a>'));
+  assert.ok(html.includes("Continue watching"));
+});
+
+test("css: Shorts 7 across desktop stepping down, shelf and Continue hide past one row", async () => {
+  const { readFileSync } = await import("node:fs");
+  const css = readFileSync(new URL("./yt.css", import.meta.url), "utf8").replace(/\r\n/g, "\n");
+  assert.ok(css.includes(".yt-shorts-grid {\n  display: grid; grid-template-columns: repeat(7, minmax(0, 1fr));"));
+  assert.ok(css.includes("@container (max-width: 1400px)"));
+  assert.ok(css.includes(".yt-shorts-grid { grid-template-columns: repeat(6, minmax(0, 1fr)); }"));
+  assert.ok(css.includes(".yt-shorts-shelf .yt-short-card:nth-child(n+8) { display: none; }"));
+  assert.ok(!css.includes("repeat(9, minmax(0, 1fr))"));
+  const subs = readFileSync(new URL("./styles-shorts-subs.css", import.meta.url), "utf8").replace(/\r\n/g, "\n");
+  assert.ok(subs.includes(".yt-short-bottom .yt-short-title {")); // player title must not whiten card titles in light
+  assert.ok(!subs.includes("\n.yt-short-title {"));
+  assert.ok(css.includes(".yt-continue .yt-card:nth-child(n+4) { display: none; }"));
 });

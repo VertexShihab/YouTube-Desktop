@@ -11,13 +11,23 @@
 // fallback when the proxy path errors. `hls` streams always go
 // through the proxy, because hls.js fetches the playlists.
 //
+// Seamless quality switching: a dash_pair stream whose backend
+// facts carry init/index ranges plays through MSE segment by
+// segment (yt-mse.js) — a quality change keeps the buffered
+// old-quality seconds playing and upcoming segments arrive in the
+// new quality, position and the separate <audio> element
+// untouched, like YouTube. Streams without segment info
+// (progressive, HLS) and any MSE failure fall back to the old
+// src swap at the same position.
+//
 // Fast first frame (research item 16): in Auto (no explicit popup
 // pick) playback starts at 720p (lower when bandwidth memory says
 // the connection is slow, straight at the cap when it proves fast),
 // then ramps once to the user's quality cap only when the buffer
-// proves the connection can carry it. A <video> src swap discards
-// the whole buffer, so a ramp/downshift swap is a rebuffer: swaps
-// are kept rare and evidence-based. A stall watchdog switches a
+// proves the connection can carry it. On the src-swap path a swap
+// discards the whole buffer, so ramp/downshift swaps there are
+// kept rare and evidence-based; on the MSE path the same ramp is
+// a segment switch with no rebuffer. A stall watchdog switches a
 // throttled direct stream to the media proxy and downshifts Auto
 // quality instead of buffering forever at the cap. An explicit
 // setQuality() pick cancels the ramp/downshift, never overridden.
@@ -28,6 +38,7 @@
 import { formatDuration, state as appState, isIncognito } from "./yt-state.js";
 import { icon } from "./icons.js";
 import { startPlaybackAttempt, markPlaybackPlaying, notePlayback } from "./diagnostics.js";
+import { MseVideoEngine, mseEligible, mseSupported } from "./yt-mse.js";
 
 /** Aliases for tests. */
 export const formatTime = formatDuration;
@@ -831,6 +842,15 @@ export async function attachPlayer(videoEl, audioEl, streams, opts) {
   let busy = false;
   // A newer load() supersedes one still awaiting proxy / lazy hls.js.
   let loadSeq = 0;
+  // MSE segment engine for dash_pair streams with segment info
+  // (yt-mse.js); null on the src-swap / HLS paths. mseFailed
+  // latches for the session after an MSE failure fell back to a
+  // src swap, so quality switches do not flip-flop between paths
+  // (each flip would discard the buffer the switch is avoiding).
+  let mse = null;
+  let mseFailed = false;
+  let switchSeq = 0;
+  const proxyCache = new Map(); // stream.url -> Promise<proxy result>
 
   const status = document.createElement("div");
   status.className = "yt-player-status";
@@ -914,8 +934,8 @@ export async function attachPlayer(videoEl, audioEl, streams, opts) {
     }
   };
 
-  /** Sets the video and (optional) audio sources. */
-  const applySources = (videoSrc, audioSrc, separate = false) => {
+  /** Sets the audio element's source (only when it changes). */
+  const ensureAudio = (audioSrc, separate = false) => {
     separateAudio = !!separate && !!audioSrc;
     if (separateAudio) videoEl.muted = true;
     else if (videoEl.muted && !userMuted) videoEl.muted = false;
@@ -941,11 +961,182 @@ export async function attachPlayer(videoEl, audioEl, streams, opts) {
       currentAudioEl.pause();
       currentAudioEl.removeAttribute("src");
     }
+  };
+
+  /** Sets the video and (optional) audio sources. */
+  const applySources = (videoSrc, audioSrc, separate = false) => {
+    ensureAudio(audioSrc, separate);
     // Buffer policy for progressive / dash_pair: Chromium's default
     // preload is metadata-only until play; "auto" lets it run ahead.
     videoEl.preload = "auto";
     videoEl.src = videoSrc;
     videoEl.load();
+  };
+
+  /* ---- MSE segment playback (seamless quality switching) ---- */
+
+  const streamDurationSecs = (stream) =>
+    (Number(stream?.approxDurationMs) || 0) / 1000 ||
+    Number(opts.durationSecs) || watchPayload.details?.durationSecs || 0;
+
+  /** Proxy registration for a stream, cached per signed URL. */
+  const resolveProxy = (stream) => {
+    let pending = proxyCache.get(stream.url);
+    if (!pending) {
+      pending = Promise.resolve().then(() => api.streamProxy(stream));
+      proxyCache.set(stream.url, pending);
+      pending.catch(() => proxyCache.delete(stream.url));
+    }
+    return pending;
+  };
+
+  /**
+   * One bounded range through the media proxy, as bytes. Split
+   * into 4MB spans so no request ever hits the proxy's upstream
+   * range cap; a 410 stream_expired answer is tagged so the MSE
+   * engine routes it to the re-resolve path, not a retry.
+   */
+  const fetchRange = async (url, start, end, signal) => {
+    const chunks = [];
+    let total = 0;
+    for (let at = start; at <= end; at += 4 * 1024 * 1024) {
+      const spanEnd = Math.min(end, at + 4 * 1024 * 1024 - 1);
+      const res = await fetch(url, {
+        headers: { Range: `bytes=${at}-${spanEnd}` },
+        signal,
+      });
+      if (res.status === 410) {
+        const marker = proxyErrorMarker(await res.text().catch(() => ""));
+        const err = new Error(marker || "stream expired");
+        err.code = "stream_expired";
+        throw err;
+      }
+      if (res.status !== 206 && res.status !== 200) {
+        throw new Error(`media proxy range failed (${res.status})`);
+      }
+      const body = new Uint8Array(await res.arrayBuffer());
+      // A 200 means the range was ignored and the whole file is
+      // coming: only the asked span is usable, and only when the
+      // span starts at 0 is it certainly the right bytes.
+      const usable = res.status === 200
+        ? (at === 0 ? body.slice(0, spanEnd + 1) : null)
+        : body.slice(0, spanEnd - at + 1);
+      if (!usable || usable.length !== spanEnd - at + 1) {
+        throw new Error("media proxy range returned short bytes");
+      }
+      chunks.push(usable);
+      total += usable.length;
+    }
+    if (chunks.length === 1) return chunks[0];
+    const out = new Uint8Array(total);
+    let at = 0;
+    for (const c of chunks) { out.set(c, at); at += c.length; }
+    return out;
+  };
+
+  const destroyMse = () => {
+    if (mse) { mse.destroy(); mse = null; }
+  };
+
+  /** MSE gave up (not expiry): fall back to a src swap in place. */
+  const mseFallback = (err) => {
+    if (stopped) return;
+    mseFailed = true;
+    destroyMse();
+    const t = videoEl.currentTime || 0;
+    const wasPlaying = !videoEl.paused && !videoEl.ended;
+    try {
+      if (attemptId != null) {
+        notePlayback(attemptId, "mse-fallback", {
+          message: String(err?.message || err || "").slice(0, 120),
+          atSecs: Math.round(t),
+        });
+      }
+    } catch { /* ignore */ }
+    load(currentStream, { resumeAt: t, resumePlay: wasPlaying || !firstFrameSeen, forceSrcSwap: true });
+  };
+
+  /**
+   * Starts the MSE engine for `stream`. The audio element is set
+   * exactly as on the src path and then left alone; quality
+   * switches after this never touch it.
+   */
+  const startMse = async (stream, resumeAt, resumePlay) => {
+    const pr = await resolveProxy(stream);
+    if (stopped) return false;
+    const override = audioOverrideUrl();
+    ensureAudio(streamAudioUrl(pr, stream) || override, false);
+    mode = "mse";
+    mse = new MseVideoEngine({
+      videoEl,
+      fetchRange,
+      resolveUrl: async (s) => streamVideoUrl(await resolveProxy(s), s),
+      durationSecs: streamDurationSecs(stream),
+      onFirstAppend: () => { if (resumePlay) tryPlay(); },
+      onSwitch: (s, switchTime) => {
+        try {
+          if (attemptId != null) {
+            notePlayback(attemptId, "quality-switch-seamless", {
+              toHeight: s.height || 0,
+              atSecs: Math.round(switchTime),
+            });
+          }
+        } catch { /* ignore */ }
+      },
+      onExpired: () => {
+        destroyMse();
+        if (opts.onExpired) {
+          setStatus("Stream refused, reloading…");
+          opts.onExpired();
+        } else {
+          mseFallback(new Error("stream expired"));
+        }
+      },
+      onFatal: (err) => mseFallback(err),
+    });
+    // Fire and forget: first frame, expiry and failure all arrive
+    // through the callbacks above, like the media element's own
+    // async load on the src path.
+    mse.start(stream, { startAt: resumeAt }).catch((err) => {
+      if (!stopped && mse) mseFallback(err);
+    });
+    setStatus("");
+    return true;
+  };
+
+  /**
+   * Moves playback to rendition `next`: a segment switch when the
+   * MSE engine is live and `next` carries segment info (buffer,
+   * position, play state and audio all keep going), else the old
+   * src swap at the same position. A failed segment switch falls
+   * back to that same src swap, once, and latches MSE off.
+   */
+  const switchQualityTo = async (next) => {
+    if (!next || next === currentStream) return;
+    const t = videoEl.currentTime || 0;
+    const wasPlaying = !videoEl.paused && !videoEl.ended;
+    if (mse && mse.active && mseEligible(next, streamDurationSecs(next)) && mseSupported(next)) {
+      const seq = ++switchSeq;
+      const ok = await mse.switchTo(next);
+      if (stopped || seq !== switchSeq) return; // a newer pick owns the state
+      if (ok) {
+        const prevAudioUrl = currentStream?.audioUrl || null;
+        currentStream = next;
+        // Same audio track for every quality: the element is only
+        // re-pointed if this rendition somehow carries another.
+        if ((next.audioUrl || null) !== prevAudioUrl && !audioOverrideUrl()) {
+          try {
+            const pr = await resolveProxy(next);
+            if (!stopped && seq === switchSeq) ensureAudio(streamAudioUrl(pr, next), false);
+          } catch { /* keep the playing audio */ }
+        }
+        return;
+      }
+      if (mse && mse.expired) return; // re-resolve already running
+      mseFailed = true;
+      destroyMse();
+    }
+    await load(next, { resumeAt: t, resumePlay: wasPlaying, forceSrcSwap: !!mseFailed });
   };
 
   /**
@@ -963,6 +1154,7 @@ export async function attachPlayer(videoEl, audioEl, streams, opts) {
     const vUrl = streamVideoUrl(pr, stream);
     const aUrl = audioOverrideUrl() ? null : streamAudioUrl(pr, stream);
     if (!vUrl || vUrl === (videoEl.currentSrc || videoEl.src)) return false;
+    destroyMse();
     mode = "proxy";
     loadStartedAt = Date.now();
     waitingSince = null;
@@ -990,6 +1182,7 @@ export async function attachPlayer(videoEl, audioEl, streams, opts) {
     if (!stream || !stream.url) return false;
     const at = videoEl.currentTime || 0;
     const wasPlaying = !videoEl.paused && !videoEl.ended;
+    destroyMse();
     mode = "direct";
     loadStartedAt = Date.now();
     waitingSince = null;
@@ -1006,6 +1199,12 @@ export async function attachPlayer(videoEl, audioEl, streams, opts) {
 
   const onVideoError = async () => {
     if (stopped || busy) return;
+    if (mode === "mse" && mse) {
+      // The MediaSource itself errored (decode): one src-swap
+      // fallback at the same position, MSE latched off.
+      mseFallback(new Error(`MSE playback error (${formatVideoError(videoEl.error)})`));
+      return;
+    }
     // An error with no source is the element being torn down or
     // re-sourced, not a stream failure.
     if (!videoEl.getAttribute("src") && !videoEl.currentSrc) return;
@@ -1128,12 +1327,13 @@ export async function attachPlayer(videoEl, audioEl, streams, opts) {
     qoe.qualitySwitches.push({
       from: currentStream ? currentStream.height || 0 : 0,
       to: target.height || 0, atSecs: Math.round(t), manual: false,
+      seamless: !!(mse && mse.active),
     });
     noteQoe("quality-ramp", { toHeight: target.height || 0 });
-    // Same switch as a manual quality change: position kept, the
-    // dash_pair audio element keeps its buffered track (applySources
-    // only reloads audio when its URL changes).
-    load(target, { resumeAt: t, resumePlay: !videoEl.paused && !videoEl.ended });
+    // Same switch as a manual quality change: on MSE a segment
+    // switch (buffer/position/audio keep playing), else a src
+    // swap keeping position and the buffered audio track.
+    switchQualityTo(target);
   };
   videoEl.addEventListener("timeupdate", onRampCheck);
 
@@ -1153,6 +1353,53 @@ export async function attachPlayer(videoEl, audioEl, streams, opts) {
     triedDirectFallback = false;
     destroyHls();
     busy = false;
+    // Segment playback first: a dash_pair stream with init/index
+    // ranges plays through MSE, so this and every later quality
+    // change is a segment switch, not a src swap. A dash->dash
+    // load while the engine is live (audio-track change,
+    // re-resolve) is that same seamless switch. Any failure
+    // latches MSE off and falls through to the src path below at
+    // the same position.
+    if (!opts.forceSrcSwap && stream.kind === "dash_pair" && !mseFailed &&
+        typeof api.streamProxy === "function" &&
+        mseEligible(stream, streamDurationSecs(stream)) && mseSupported(stream)) {
+      if (mse && mse.active) {
+        const ok = await mse.switchTo(stream);
+        if (stopped || seq !== loadSeq) return;
+        if (ok) {
+          try {
+            const pr = await resolveProxy(stream);
+            if (!stopped && seq === loadSeq) {
+              const before = currentAudioEl?.getAttribute("src");
+              ensureAudio(streamAudioUrl(pr, stream) || audioOverrideUrl(), false);
+              // A changed audio track (not a quality switch: same
+              // src, untouched) starts at the playhead, not at 0.
+              if (currentAudioEl && currentAudioEl.getAttribute("src") !== before) {
+                const at = videoEl.currentTime || 0;
+                const seekAudio = () => {
+                  try { currentAudioEl.currentTime = videoEl.currentTime || at; } catch { /* ignore */ }
+                  if (!videoEl.paused && !videoEl.ended) currentAudioEl.play().catch(() => {});
+                };
+                if (currentAudioEl.readyState >= 1) seekAudio();
+                else currentAudioEl.addEventListener("loadedmetadata", seekAudio, { once: true });
+              }
+            }
+          } catch { /* keep the playing audio */ }
+          mode = "mse";
+          setStatus("");
+          return;
+        }
+        if (mse && mse.expired) return; // re-resolve already running
+        mseFailed = true;
+        destroyMse();
+      } else {
+        try {
+          if (await startMse(stream, resumeAt, resumePlay)) return;
+          if (stopped || seq !== loadSeq) return;
+        } catch { mseFailed = true; destroyMse(); }
+      }
+    }
+    destroyMse();
     videoEl.addEventListener("loadedmetadata", () => {
       if (resumeAt > 0) seekBoth(resumeAt);
       if (resumePlay) tryPlay();
@@ -1788,7 +2035,9 @@ export async function attachPlayer(videoEl, audioEl, streams, opts) {
     const pool = (selectedAudio && streamsForTrack(selectedAudio.id)) || streams;
     const lower = pickDownshift(pool, currentStream);
     const action = stallAction({
-      mode,
+      // MSE fetches already go through the proxy: a stall there
+      // is a connection limit, so it takes the downshift branch.
+      mode: mode === "mse" ? "proxy" : mode,
       explicit: explicitQuality,
       currentHeight: currentStream.height || 0,
       lowerHeight: lower ? lower.height || 0 : 0,
@@ -1796,7 +2045,10 @@ export async function attachPlayer(videoEl, audioEl, streams, opts) {
       firstFrameSeen,
       bufferedAhead: bufferedAheadAt(videoEl.buffered, videoEl.currentTime || 0),
     });
-    if (!action) return;
+    if (!action) {
+      if (mode === "mse" && mse) mse.wake(); // nudge the fetch pump
+      return;
+    }
     lastStallActionAt = now;
     waitingSince = now;
     if (action === "proxy") {
@@ -1812,10 +2064,11 @@ export async function attachPlayer(videoEl, audioEl, streams, opts) {
       qoe.qualitySwitches.push({
         from: currentStream.height || 0, to: lower.height || 0,
         atSecs: Math.round(videoEl.currentTime || 0), manual: false,
+        seamless: !!(mse && mse.active),
       });
       noteQoe("stall-downshift", { toHeight: lower.height || 0 });
       playerToast(`Quality ${lower.height}p (connection)`, 2200);
-      load(lower, { resumeAt: videoEl.currentTime || 0, resumePlay: true });
+      switchQualityTo(lower);
     }
   };
   const stallTimer = typeof setInterval === "function"
@@ -1840,18 +2093,19 @@ export async function attachPlayer(videoEl, audioEl, streams, opts) {
           from: currentStream ? currentStream.height || 0 : 0,
           to: next.height || 0,
           atSecs: Math.round(videoEl.currentTime || 0), manual: true,
+          seamless: !!(mse && mse.active),
         });
         noteQoe("quality-switch", { toHeight: next.height || 0 });
-        // Keep the position and keep playing through the quality switch.
-        const t = videoEl.currentTime || 0;
-        const wasPlaying = !videoEl.paused && !videoEl.ended;
-        await load(next, { resumeAt: t, resumePlay: wasPlaying });
+        // Segment switch on MSE (no restart, audio untouched);
+        // src swap at the same position otherwise.
+        await switchQualityTo(next);
       }
     },
     stop() {
       stopped = true;
       if (stallTimer != null) clearInterval(stallTimer);
       cleanupExtras();
+      destroyMse();
       destroyHls();
       videoEl.removeEventListener("play", onPlay);
       videoEl.removeEventListener("pause", onPause);
@@ -1882,6 +2136,18 @@ export async function attachPlayer(videoEl, audioEl, streams, opts) {
     },
     setStreams(nextStreams, nextSegments) {
       streams = Array.isArray(nextStreams) ? nextStreams : streams;
+      if (mse && mse.active && Array.isArray(nextStreams)) {
+        // Fresh signed URLs for the same video: point the segment
+        // engine (and any pending switch) at them so upcoming
+        // segment fetches do not ride the expiring URLs.
+        const fresh = nextStreams.find((s) => s && s.kind === "dash_pair" &&
+          currentStream && s.height === currentStream.height);
+        if (fresh && fresh.url !== currentStream.url) {
+          mse.retarget(fresh);
+          currentStream = fresh;
+        }
+        mse.replaceDesired(nextStreams);
+      }
       if (Array.isArray(nextStreams)) {
         audioTracks = normalizeAudioTracks(extras.audioTracks, streams);
         if (selectedAudio && !audioTracks.some((t) => t.id === selectedAudio.id)) {
@@ -1924,6 +2190,7 @@ export async function attachPlayer(videoEl, audioEl, streams, opts) {
     get duration() { return videoEl.duration || 0; },
     get stream() { return currentStream; },
     get mode() { return mode; },
+    get seamless() { return !!(mse && mse.active); },
     get rampPending() { return !!rampTarget; },
     get explicitQuality() { return explicitQuality; },
   };

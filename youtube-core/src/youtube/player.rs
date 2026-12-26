@@ -17,7 +17,7 @@ use crate::youtube::clients::{Client, ANDROID, TVHTML5, VISIONOS, WEB};
 use crate::youtube::error::YtError;
 use crate::youtube::innertube::{is_login_required, playability_reason, InnertubeClient};
 use crate::youtube::jsc::{Player, Script, Solver};
-use crate::youtube::models::{AudioTrack, Storyboard, StoryboardLevel, StreamChoice, Subtitle, VideoDetails};
+use crate::youtube::models::{AudioTrack, ByteRange, Storyboard, StoryboardLevel, StreamChoice, Subtitle, VideoDetails};
 use crate::youtube::parse;
 use crate::youtube::sanitize::strip_ads;
 use crate::youtube::session::Session;
@@ -326,6 +326,34 @@ fn pick_audio_format<'a>(formats: &'a [Value], track_id: Option<&str>, usable: i
         .or_else(|| formats.iter().filter(|f| is_audio_format(f) && usable(f)).max_by_key(|f| rank(f)))
 }
 
+/// A player-response number that may arrive as a JSON number or a
+/// decimal string (`contentLength`, `approxDurationMs`, range ends).
+fn value_u64(v: &Value) -> Option<u64> {
+    v.as_u64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
+}
+
+/// An `initRange` / `indexRange` object (`{start, end}`, inclusive),
+/// or `None` when absent or inverted.
+fn byte_range(v: &Value) -> Option<ByteRange> {
+    let start = value_u64(&v["start"])?;
+    let end = value_u64(&v["end"])?;
+    (end >= start).then_some(ByteRange { start, end })
+}
+
+/// Fills a stream choice with the format's segment-level facts
+/// (width, bitrate, size, duration, init/index ranges) so the
+/// renderer can play it through MSE and switch quality at segment
+/// boundaries. Fields the response does not carry stay empty.
+fn with_format_info(mut s: StreamChoice, f: &Value) -> StreamChoice {
+    s.width = value_u64(&f["width"]).unwrap_or(0) as u32;
+    s.bitrate = value_u64(&f["bitrate"]).filter(|b| *b > 0);
+    s.content_length = value_u64(&f["contentLength"]).filter(|b| *b > 0);
+    s.approx_duration_ms = value_u64(&f["approxDurationMs"]).filter(|b| *b > 0);
+    s.init_range = byte_range(&f["initRange"]);
+    s.index_range = byte_range(&f["indexRange"]);
+    s
+}
+
 /// Picks the best H.264 video format at most `max_height` tall and the best AAC
 /// audio format from a player response, as `dash_pair` choices (one per video
 /// height available), plus an `hls` choice when `hlsManifestUrl` exists.
@@ -387,7 +415,7 @@ pub fn pick_streams_with_audio(resp: &Value, max_height: u32, audio_track_id: Op
             if url.is_empty() {
                 continue;
             }
-            out.push(StreamChoice {
+            out.push(with_format_info(StreamChoice {
                 kind: "dash_pair".to_owned(),
                 url,
                 audio_url: audio_url.clone(),
@@ -397,7 +425,8 @@ pub fn pick_streams_with_audio(resp: &Value, max_height: u32, audio_track_id: Op
                 expires_at,
                 audio_track_id: audio_track_id_out.clone(),
                 audio_language: audio_language.clone(),
-            });
+                ..Default::default()
+            }, f));
         }
     }
     // No adaptive H.264: fall back to progressive MP4 formats (video+audio together).
@@ -406,7 +435,7 @@ pub fn pick_streams_with_audio(resp: &Value, max_height: u32, audio_track_id: Op
         prog.sort_by(|a, b| b["height"].as_u64().unwrap_or(0).cmp(&a["height"].as_u64().unwrap_or(0)));
         if let Some(f) = prog.first() {
             let h = f["height"].as_u64().unwrap_or(0) as u32;
-            out.push(StreamChoice {
+            out.push(with_format_info(StreamChoice {
                 kind: "progressive".to_owned(),
                 url: f["url"].as_str().unwrap_or_default().to_owned(),
                 audio_url: None,
@@ -416,7 +445,8 @@ pub fn pick_streams_with_audio(resp: &Value, max_height: u32, audio_track_id: Op
                 expires_at,
                 audio_track_id: None,
                 audio_language: None,
-            });
+                ..Default::default()
+            }, f));
         }
     }
     if let Some(hls) = sd["hlsManifestUrl"].as_str().filter(|u| !u.is_empty()) {
@@ -430,6 +460,7 @@ pub fn pick_streams_with_audio(resp: &Value, max_height: u32, audio_track_id: Op
             expires_at,
             audio_track_id: None,
             audio_language: None,
+            ..Default::default()
         });
     }
     if out.is_empty() {
@@ -956,7 +987,7 @@ async fn solved_streams(resp: &Value, player: Option<&Player>, solver: &Solver, 
                 }
                 seen_heights.push(h);
                 if let Some(vu) = solve_format_url(v, player, solver).await {
-                    out.push(StreamChoice {
+                    out.push(with_format_info(StreamChoice {
                         kind: "dash_pair".to_owned(),
                         url: vu,
                         audio_url: Some(au.clone()),
@@ -966,7 +997,8 @@ async fn solved_streams(resp: &Value, player: Option<&Player>, solver: &Solver, 
                         expires_at,
                         audio_track_id: track_out.clone(),
                         audio_language: language_out.clone(),
-                    });
+                        ..Default::default()
+                    }, v));
                 }
             }
         }
@@ -981,7 +1013,7 @@ async fn solved_streams(resp: &Value, player: Option<&Player>, solver: &Solver, 
         if let Some(f) = prog.first() {
             if let Some(u) = solve_format_url(f, player, solver).await {
                 let h = f["height"].as_u64().unwrap_or(0) as u32;
-                out.push(StreamChoice {
+                out.push(with_format_info(StreamChoice {
                     kind: "progressive".to_owned(),
                     url: u,
                     audio_url: None,
@@ -991,7 +1023,8 @@ async fn solved_streams(resp: &Value, player: Option<&Player>, solver: &Solver, 
                     expires_at,
                     audio_track_id: None,
                     audio_language: None,
-                });
+                    ..Default::default()
+                }, f));
             }
         }
     }
@@ -1006,6 +1039,7 @@ async fn solved_streams(resp: &Value, player: Option<&Player>, solver: &Solver, 
             expires_at,
             audio_track_id: None,
             audio_language: None,
+            ..Default::default()
         });
     }
     Some(out)
@@ -1053,7 +1087,7 @@ mod tests {
             "streamingData": {
                 "hlsManifestUrl": "https://manifest.googlevideo.com/api/manifest/hls_variant/x/file/index.m3u8",
                 "adaptiveFormats": [
-                    {"itag": 137, "mimeType": "video/mp4; codecs=\"avc1.640028\"", "url": "https://rr1---sn-x.googlevideo.com/videoplayback?itag=137&expire=1999999999", "height": 1080, "bitrate": 4000000, "qualityLabel": "1080p", "contentLength": "800"},
+                    {"itag": 137, "mimeType": "video/mp4; codecs=\"avc1.640028\"", "url": "https://rr1---sn-x.googlevideo.com/videoplayback?itag=137&expire=1999999999", "width": 1920, "height": 1080, "bitrate": 4000000, "qualityLabel": "1080p", "contentLength": "800", "approxDurationMs": "213000", "initRange": {"start": "0", "end": "740"}, "indexRange": {"start": "741", "end": "999"}},
                     {"itag": 136, "mimeType": "video/mp4; codecs=\"avc1.4D401F\"", "url": "https://rr1---sn-x.googlevideo.com/videoplayback?itag=136&expire=1999999999", "height": 720, "bitrate": 2000000, "qualityLabel": "720p", "contentLength": "400"},
                     {"itag": 248, "mimeType": "video/webm; codecs=\"vp9\"", "url": "https://rr1---sn-x.googlevideo.com/videoplayback?itag=248", "height": 1080, "bitrate": 3000000},
                     {"itag": 140, "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"", "url": "https://rr1---sn-x.googlevideo.com/videoplayback?itag=140&expire=1999999999", "bitrate": 128000, "contentLength": "300"},
@@ -1095,6 +1129,16 @@ mod tests {
         let hls = streams.iter().find(|s| s.kind == "hls").unwrap();
         assert!(hls.url.contains("hls_variant"));
         assert_eq!(dash[0].expires_at, Some(1999999999));
+        // Segment-level facts ride along for the renderer's MSE path.
+        assert_eq!(dash[0].width, 1920);
+        assert_eq!(dash[0].bitrate, Some(4000000));
+        assert_eq!(dash[0].content_length, Some(800));
+        assert_eq!(dash[0].approx_duration_ms, Some(213000));
+        assert_eq!(dash[0].init_range, Some(ByteRange { start: 0, end: 740 }));
+        assert_eq!(dash[0].index_range, Some(ByteRange { start: 741, end: 999 }));
+        // A format without ranges stays empty, never invented.
+        assert_eq!(dash[1].init_range, None);
+        assert_eq!(dash[1].index_range, None);
     }
 
     #[test]
@@ -1181,6 +1225,7 @@ mod tests {
             expires_at: None,
             audio_track_id: None,
             audio_language: None,
+            ..Default::default()
         };
         let streams = vec![stream("dash_pair", 360), stream("dash_pair", 144), stream("progressive", 360), stream("hls", 0)];
         let preview = pick_preview(&streams).unwrap();

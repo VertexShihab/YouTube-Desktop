@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 use crate::youtube::clients::WEB;
 use crate::youtube::error::YtError;
 use crate::youtube::innertube::InnertubeClient;
-use crate::youtube::models::{LibraryPage, Playlist, PlaylistPage, Video};
+use crate::youtube::models::{HistoryGroup, LibraryPage, LibrarySectionPage, Playlist, PlaylistPage, Video};
 use crate::youtube::parse;
 use crate::youtube::sanitize::strip_ads;
 use crate::youtube::session::Session;
@@ -67,6 +67,221 @@ pub async fn history(client: &InnertubeClient, session: Option<&Session>) -> Res
     Ok(videos_in(&resp))
 }
 
+/// The browse id behind each library section key the renderer uses.
+/// `None` for anything else — the section name is an allowlist, never
+/// passed through as a browse id of the caller's choosing.
+pub fn section_browse_id(section: &str) -> Option<&'static str> {
+    match section {
+        "history" => Some("FEhistory"),
+        "playlists" => Some("FEplaylist_aggregation"),
+        "liked" => Some("VLLL"),
+        "watchLater" => Some("VLWL"),
+        "yourVideos" => Some("FEmy_videos"),
+        _ => None,
+    }
+}
+
+/// The continuation token of a browse response: the
+/// `continuationItemRenderer`'s command token, wherever it sits
+/// (first page under `contents`, later pages under
+/// `onResponseReceivedActions`). Deliberately not "the first token
+/// string anywhere" — chips and menus carry tokens of their own.
+pub fn continuation_token(resp: &Value) -> Option<String> {
+    fn walk(v: &Value) -> Option<String> {
+        match v {
+            Value::Object(map) => {
+                if let Some(item) = map.get("continuationItemRenderer") {
+                    let token = item
+                        .pointer("/continuationEndpoint/continuationCommand/token")
+                        .or_else(|| item.pointer("/button/buttonRenderer/command/continuationCommand/token"))
+                        .and_then(Value::as_str)
+                        .filter(|t| !t.is_empty());
+                    if let Some(t) = token {
+                        return Some(t.to_owned());
+                    }
+                }
+                map.values().find_map(walk)
+            }
+            Value::Array(items) => items.iter().find_map(walk),
+            _ => None,
+        }
+    }
+    walk(resp)
+}
+
+/// History groups: one per titled `itemSectionRenderer` ("Today",
+/// "Yesterday", …), videos in page order, each video once across
+/// groups. No titled sections (older/other shapes) = one untitled
+/// group with everything, so the page still renders flat.
+pub fn history_groups(resp: &Value) -> Vec<HistoryGroup> {
+    fn sections(v: &Value, out: &mut Vec<Value>) {
+        match v {
+            Value::Object(map) => {
+                if let Some(section) = map.get("itemSectionRenderer") {
+                    out.push(section.clone());
+                    return; // a section's own contents hold no nested sections
+                }
+                for c in map.values() {
+                    sections(c, out);
+                }
+            }
+            Value::Array(items) => items.iter().for_each(|x| sections(x, out)),
+            _ => {}
+        }
+    }
+    let mut raw = Vec::new();
+    sections(resp, &mut raw);
+    let mut seen: Vec<String> = Vec::new();
+    let mut groups: Vec<HistoryGroup> = Vec::new();
+    for section in &raw {
+        let title = parse::runs_text(&section["header"]["itemSectionHeaderRenderer"]["title"]);
+        let title = if title.is_empty() {
+            parse::text_of(&section["header"]["itemSectionHeaderRenderer"]["title"])
+        } else {
+            title
+        };
+        let videos: Vec<Video> = videos_in(section)
+            .into_iter()
+            .filter(|v| {
+                if seen.contains(&v.id) {
+                    false
+                } else {
+                    seen.push(v.id.clone());
+                    true
+                }
+            })
+            .collect();
+        if videos.is_empty() {
+            continue;
+        }
+        // Same heading again (continuation pages repeat it): merge.
+        if let Some(last) = groups.last_mut().filter(|g: &&mut HistoryGroup| g.title == title) {
+            last.videos.extend(videos);
+        } else {
+            groups.push(HistoryGroup { title, videos });
+        }
+    }
+    if groups.iter().all(|g| g.title.is_empty()) {
+        let videos = videos_in(resp);
+        return if videos.is_empty() { Vec::new() } else { vec![HistoryGroup { title: String::new(), videos }] };
+    }
+    groups.retain(|g| !g.title.is_empty() || !g.videos.is_empty());
+    groups
+}
+
+/// Remove-from-history feedback tokens, keyed by video id. YouTube
+/// puts a "Remove from watch history" menu item on each history
+/// video; its `feedbackEndpoint.feedbackToken` is what the feedback
+/// call needs. Only that menu item counts — other feedback items
+/// (not interested, …) are not history removal.
+pub fn history_remove_tokens(resp: &Value) -> std::collections::HashMap<String, String> {
+    fn walk(v: &Value, out: &mut std::collections::HashMap<String, String>) {
+        match v {
+            Value::Object(map) => {
+                for key in ["videoRenderer", "compactVideoRenderer", "gridVideoRenderer"] {
+                    if let Some(r) = map.get(key) {
+                        if let Some(id) = r.get("videoId").and_then(Value::as_str).filter(|i| !i.is_empty()) {
+                            if let Some(token) = remove_token_in(r) {
+                                out.entry(id.to_owned()).or_insert(token);
+                            }
+                        }
+                    }
+                }
+                for c in map.values() {
+                    walk(c, out);
+                }
+            }
+            Value::Array(items) => items.iter().for_each(|x| walk(x, out)),
+            _ => {}
+        }
+    }
+    fn remove_token_in(node: &Value) -> Option<String> {
+        match node {
+            Value::Object(map) => {
+                if let Some(item) = map.get("menuServiceItemRenderer") {
+                    let text = parse::runs_text(&item["text"]).to_lowercase();
+                    if text.contains("remove from watch history") || text.contains("remove from history") {
+                        if let Some(token) = item
+                            .pointer("/serviceEndpoint/feedbackEndpoint/feedbackToken")
+                            .and_then(Value::as_str)
+                            .filter(|t| !t.is_empty())
+                        {
+                            return Some(token.to_owned());
+                        }
+                    }
+                }
+                map.values().find_map(remove_token_in)
+            }
+            Value::Array(items) => items.iter().find_map(remove_token_in),
+            _ => None,
+        }
+    }
+    let mut out = std::collections::HashMap::new();
+    walk(resp, &mut out);
+    out
+}
+
+/// Parses one library section's browse response.
+pub fn parse_library_section(resp: &Value, section: &str) -> LibrarySectionPage {
+    let mut page = LibrarySectionPage {
+        section: section.to_owned(),
+        continuation: continuation_token(resp),
+        ..Default::default()
+    };
+    if section == "playlists" {
+        page.playlists = playlists_in(resp);
+    } else {
+        page.videos = videos_in(resp);
+    }
+    if section == "history" {
+        page.groups = history_groups(resp);
+        if page.videos.is_empty() {
+            page.videos = page.groups.iter().flat_map(|g| g.videos.clone()).collect();
+        }
+        page.remove_tokens = history_remove_tokens(resp);
+    }
+    page
+}
+
+/// Loads one library section (first page, or the page behind
+/// `continuation`). Signed in only, like the whole library.
+pub async fn library_section(
+    client: &InnertubeClient,
+    session: Option<&Session>,
+    section: &str,
+    continuation: Option<&str>,
+) -> Result<LibrarySectionPage, YtError> {
+    let session = session.ok_or(YtError::NotSignedIn)?;
+    let browse_id = section_browse_id(section)
+        .ok_or_else(|| YtError::Other(format!("unknown library section: {section}")))?;
+    let body = match continuation.filter(|t| !t.is_empty()) {
+        Some(token) => json!({"continuation": token}),
+        None => json!({"browseId": browse_id}),
+    };
+    let mut resp = client.call(&WEB, "browse", body, Some(session)).await?;
+    strip_ads(&mut resp);
+    Ok(parse_library_section(&resp, section))
+}
+
+/// Removes one video from watch history with the feedback token its
+/// history entry carried (`POST feedback`). The renderer only offers
+/// this when a token was parsed; a rejected token errors honestly.
+pub async fn remove_from_history(
+    client: &InnertubeClient,
+    session: Option<&Session>,
+    feedback_token: &str,
+) -> Result<(), YtError> {
+    let session = session.ok_or(YtError::NotSignedIn)?;
+    let token = feedback_token.trim();
+    if token.is_empty() {
+        return Err(YtError::Other("no remove token for this history entry".into()));
+    }
+    client
+        .call(&WEB, "feedback", json!({"feedbackTokens": [token], "isFeedbackTokenUnencrypted": false}), Some(session))
+        .await?;
+    Ok(())
+}
+
 /// Parses a playlist page (`VL<id>`, `LL`, `WL`).
 pub fn parse_playlist_page(resp: &Value) -> PlaylistPage {
     let header = resp.pointer("/header/playlistHeaderRenderer").cloned().unwrap_or(Value::Null);
@@ -87,7 +302,7 @@ pub fn parse_playlist_page(resp: &Value) -> PlaylistPage {
     if videos.is_empty() {
         collect_renderers(resp, "playlistVideoRenderer", &mut videos);
     }
-    let continuation = parse::first_string(&resp["contents"], "token");
+    let continuation = continuation_token(resp);
     PlaylistPage { playlist, videos, continuation }
 }
 
@@ -359,6 +574,84 @@ mod tests {
         assert_eq!(videos.iter().map(|v| v.id.as_str()).collect::<Vec<_>>(), ["h1", "h2"]);
         assert_eq!(videos[0].resume_progress, Some(0.3));
         assert_eq!(videos[1].resume_progress, Some(0.8));
+    }
+
+    #[test]
+    fn section_browse_ids_are_an_allowlist() {
+        assert_eq!(section_browse_id("history"), Some("FEhistory"));
+        assert_eq!(section_browse_id("watchLater"), Some("VLWL"));
+        assert_eq!(section_browse_id("liked"), Some("VLLL"));
+        assert_eq!(section_browse_id("playlists"), Some("FEplaylist_aggregation"));
+        assert_eq!(section_browse_id("yourVideos"), Some("FEmy_videos"));
+        assert_eq!(section_browse_id("FEhistory"), None);
+        assert_eq!(section_browse_id(""), None);
+    }
+
+    #[test]
+    fn parses_history_section_groups_tokens_and_continuation() {
+        let item = |id: &str, token: &str| {
+            json!({"videoRenderer": {"videoId": id, "title": {"simpleText": id}, "thumbnail": {"thumbnails": []},
+                "menu": {"menuRenderer": {"items": [
+                    {"menuServiceItemRenderer": {"text": {"runs": [{"text": "Not interested"}]},
+                        "serviceEndpoint": {"feedbackEndpoint": {"feedbackToken": "WRONG"}}}},
+                    {"menuServiceItemRenderer": {"text": {"runs": [{"text": "Remove from watch history"}]},
+                        "serviceEndpoint": {"feedbackEndpoint": {"feedbackToken": token}}}}
+                ]}}}})
+        };
+        let resp = json!({"contents": {"sectionListRenderer": {"contents": [
+            {"itemSectionRenderer": {
+                "header": {"itemSectionHeaderRenderer": {"title": {"simpleText": "Today"}}},
+                "contents": [item("h1", "TOK1"), item("h2", "TOK2")]}},
+            {"itemSectionRenderer": {
+                "header": {"itemSectionHeaderRenderer": {"title": {"simpleText": "Yesterday"}}},
+                "contents": [item("h2", "TOK2"), item("h3", "TOK3")]}},
+            {"continuationItemRenderer": {"continuationEndpoint": {"continuationCommand": {"token": "NEXT"}}}}
+        ]}}});
+        let page = parse_library_section(&resp, "history");
+        assert_eq!(page.section, "history");
+        assert_eq!(page.groups.len(), 2);
+        assert_eq!(page.groups[0].title, "Today");
+        assert_eq!(page.groups[0].videos.iter().map(|v| v.id.as_str()).collect::<Vec<_>>(), ["h1", "h2"]);
+        assert_eq!(page.groups[1].title, "Yesterday");
+        assert_eq!(page.groups[1].videos.iter().map(|v| v.id.as_str()).collect::<Vec<_>>(), ["h3"], "dupe across groups dropped");
+        assert_eq!(page.remove_tokens.get("h1").map(String::as_str), Some("TOK1"));
+        assert_eq!(page.remove_tokens.get("h3").map(String::as_str), Some("TOK3"));
+        assert_eq!(page.continuation.as_deref(), Some("NEXT"));
+    }
+
+    #[test]
+    fn parses_section_continuation_page_and_playlists() {
+        // Continuation answers nest items under onResponseReceivedActions.
+        let resp = json!({"onResponseReceivedActions": [{"appendContinuationItemsAction": {"continuationItems": [
+            {"itemSectionRenderer": {"contents": [
+                {"videoRenderer": {"videoId": "w1", "title": {"simpleText": "Saved"}, "thumbnail": {"thumbnails": []}}}
+            ]}},
+            {"continuationItemRenderer": {"button": {"buttonRenderer": {"command": {"continuationCommand": {"token": "MORE2"}}}}}}
+        ]}}]});
+        let page = parse_library_section(&resp, "watchLater");
+        assert_eq!(page.videos.len(), 1);
+        assert_eq!(page.videos[0].id, "w1");
+        assert_eq!(page.continuation.as_deref(), Some("MORE2"));
+
+        let resp = json!({"contents": [
+            {"gridPlaylistRenderer": {"playlistId": "PL1", "title": {"simpleText": "List 1"}, "videoCountText": {"simpleText": "4 videos"}, "thumbnail": {"thumbnails": [{"url": "https://i/p.jpg", "width": 360, "height": 202}]}}},
+            {"continuationItemRenderer": {"continuationEndpoint": {"continuationCommand": {"token": "PLNEXT"}}}}
+        ]});
+        let page = parse_library_section(&resp, "playlists");
+        assert_eq!(page.playlists.len(), 1);
+        assert_eq!(page.playlists[0].video_count, 4);
+        assert_eq!(page.continuation.as_deref(), Some("PLNEXT"));
+        assert!(page.videos.is_empty());
+    }
+
+    #[tokio::test]
+    async fn section_and_remove_without_session_or_token_fail_honestly() {
+        let client = InnertubeClient::new(reqwest::Client::new());
+        assert!(matches!(library_section(&client, None, "history", None).await.unwrap_err(), YtError::NotSignedIn));
+        let session = Session::new("SID=a; SAPISID=k".into(), 0, None);
+        assert!(library_section(&client, Some(&session), "nope", None).await.is_err());
+        assert!(matches!(remove_from_history(&client, None, "TOK").await.unwrap_err(), YtError::NotSignedIn));
+        assert!(remove_from_history(&client, Some(&session), "  ").await.is_err());
     }
 
     #[test]

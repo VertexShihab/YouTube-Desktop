@@ -2394,6 +2394,8 @@ fn main() {
             yt_commands::yt_replies,
             yt_commands::yt_subscriptions,
             yt_commands::yt_library,
+            yt_commands::yt_library_section,
+            yt_commands::yt_history_remove,
             yt_commands::yt_playlist,
             yt_commands::yt_channel,
             yt_commands::yt_action,
@@ -2420,6 +2422,11 @@ fn main() {
             yt_commands::yt_playlist_delete,
             yt_commands::yt_subscriptions_export,
             yt_commands::yt_subscriptions_import,
+            yt_commands::yt_subscriptions_feed,
+            yt_commands::yt_subscribed_channels,
+            yt_commands::yt_subscription_notification,
+            yt_commands::yt_shorts_feed,
+            yt_commands::yt_shorts_item,
             yt_commands::yt_dearrow
         ])
         .build(tauri::generate_context!())

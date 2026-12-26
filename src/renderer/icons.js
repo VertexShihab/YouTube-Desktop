@@ -169,4 +169,19 @@ const BODIES = {
     `<rect x="2" y="6" width="20" height="12" rx="2" />` +
     `<path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M6 14h.01M18 14h.01M9 14h6" />`,
   info: `<circle cx="12" cy="12" r="9" /><path d="M12 16v-4M12 8h.01" />`,
+  // Shorts / subscriptions round, same grid/stroke: notification
+  // bell (outline = personalized, filled arcs = all, slashed =
+  // none), remix (two chasing arrows), heart for the Shorts rail.
+  bell: `<path d="M6 16.5v-5a6 6 0 0 1 12 0v5l1.6 2.8H4.4z" /><path d="M10 21a2.2 2.2 0 0 0 4 0" />`,
+  bellRing:
+    `<path d="M6 16.5v-5a6 6 0 0 1 12 0v5l1.6 2.8H4.4z" /><path d="M10 21a2.2 2.2 0 0 0 4 0" />` +
+    `<path d="M3.6 5.4a8.6 8.6 0 0 1 1.8-2M20.4 5.4a8.6 8.6 0 0 0-1.8-2" />`,
+  bellOff:
+    `<path d="M9.5 5.2A6 6 0 0 1 18 11.5v5l1.6 2.8H8" /><path d="M6 13.5v3l-1.6 2.8h3.4" />` +
+    `<path d="M10 21a2.2 2.2 0 0 0 4 0" /><path d="m4 4 16 16" />`,
+  remix:
+    `<path d="M17 3.5 21 7.5l-4 4" /><path d="M3.5 12.5v-1a4 4 0 0 1 4-4H21" />` +
+    `<path d="m7 20.5-4-4 4-4" /><path d="M20.5 11.5v1a4 4 0 0 1-4 4H3" />`,
+  heart: `<path d="M12 20.3 4.8 13a4.6 4.6 0 0 1 0-6.5 4.9 4.9 0 0 1 7.2 0 4.9 4.9 0 0 1 7.2 0 4.6 4.6 0 0 1 0 6.5z" />`,
+  heartFill: `<path d="M12 20.3 4.8 13a4.6 4.6 0 0 1 0-6.5 4.9 4.9 0 0 1 7.2 0 4.9 4.9 0 0 1 7.2 0 4.6 4.6 0 0 1 0 6.5z" fill="currentColor" />`,
 };

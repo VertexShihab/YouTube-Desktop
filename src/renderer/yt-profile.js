@@ -18,13 +18,20 @@ import {
 import { icon } from "./icons.js";
 
 const MENU = [
-  { hash: "#/library?tab=history", iconName: "clock", label: "History", hint: "Videos you watched", countKey: "history" },
+  { hash: "#/history", iconName: "clock", label: "History", hint: "Videos you watched", countKey: "history" },
+  { hash: "#/library?tab=watchLater", iconName: "bookmark", label: "Watch later", hint: "Saved for later", countKey: "watchLater" },
   { hash: "#/library?tab=playlists", iconName: "listView", label: "Playlists", hint: "Created and saved playlists", countKey: "playlists" },
   { hash: "#/library?tab=liked", iconName: "thumbUp", label: "Liked videos", hint: "Videos you liked", countKey: "liked" },
-  { hash: "#/library?tab=watchLater", iconName: "bookmark", label: "Watch later", hint: "Saved for later", countKey: "watchLater" },
+  { hash: "#/library?tab=yourVideos", iconName: "film", label: "Your videos", hint: "Videos from your channel", countKey: "yourVideos" },
   { hash: "#/subscriptions", iconName: "users", label: "Subscriptions", hint: "Channels you follow" },
   { hash: "#/downloads", iconName: "download", label: "Downloads", hint: "Offline videos on this computer" },
-  { hash: "#/settings", iconName: "gear", label: "Settings", hint: "Appearance, playback and more" },
+];
+
+const STATS = [
+  { hash: "#/history", label: "History", countKey: "history" },
+  { hash: "#/library?tab=watchLater", label: "Watch later", countKey: "watchLater" },
+  { hash: "#/library?tab=playlists", label: "Playlists", countKey: "playlists" },
+  { hash: "#/library?tab=liked", label: "Liked", countKey: "liked" },
 ];
 
 /** Profile markup. account: yt_account info; counts optional. */
@@ -35,7 +42,8 @@ export function renderProfilePage(account, counts = {}, opts = {}) {
   const channels = Array.isArray(s.channels) ? s.channels : [];
   const switchRows =
     channels.length > 1
-      ? `<div class="yt-channel-switch"><div class="yt-menu-section">Switch channel</div>` +
+      ? `<div class="yt-profile-group"><div class="yt-profile-group-title">Switch channel</div>` +
+        `<div class="menu yt-profile-menu">` +
         channels
           .map(
             (ch, i) =>
@@ -49,8 +57,15 @@ export function renderProfilePage(account, counts = {}, opts = {}) {
               `</button>`
           )
           .join("") +
-        `</div>`
+        `</div></div>`
       : "";
+  const stats = STATS.filter((st) => Number.isFinite(counts[st.countKey]))
+    .map(
+      (st) =>
+        `<a class="yt-profile-stat" href="${st.hash}"><span class="yt-profile-stat-num">${counts[st.countKey]}</span>` +
+        `<span class="yt-profile-stat-label">${escapeHtml(st.label)}</span></a>`
+    )
+    .join("");
   const rows = MENU.map((item) => {
     const count = item.countKey && Number.isFinite(counts[item.countKey]) ? counts[item.countKey] : null;
     return (
@@ -68,13 +83,22 @@ export function renderProfilePage(account, counts = {}, opts = {}) {
     (s.photo
       ? `<img class="yt-profile-photo" src="${escapeHtml(s.photo)}" alt="" />`
       : initialDisc(name, "yt-initial yt-initial-hero")) +
-    `<div class="yt-profile-info"><h1 class="yt-page-title">${escapeHtml(name)}</h1>` +
-    `<div class="yt-watch-meta">${escapeHtml(sub)}</div></div>` +
+    `<div class="yt-profile-info"><h1 class="yt-page-title yt-profile-name">${escapeHtml(name)}</h1>` +
+    `<div class="yt-watch-meta">${escapeHtml(sub)}</div>` +
+    (opts.incognito ? `<div class="yt-profile-incognito-note">${icon("shield", 13)} Incognito is on</div>` : "") +
+    `</div>` +
     `<button type="button" class="yt-btn" id="yt-profile-signout">Sign out</button>` +
     `</div>` +
+    (stats ? `<div class="yt-profile-stats">${stats}</div>` : "") +
     switchRows +
-    `<div class="menu">${rows}</div>` +
-    `<div class="menu yt-profile-toggles">` +
+    `<div class="yt-profile-group"><div class="yt-profile-group-title">Your library</div>` +
+    `<div class="menu yt-profile-menu">${rows}</div></div>` +
+    `<div class="yt-profile-group"><div class="yt-profile-group-title">Account</div>` +
+    `<div class="menu yt-profile-menu yt-profile-toggles">` +
+    `<a class="menu-item" href="#/settings"><span class="mi-ico">${icon("gear", 18)}</span>` +
+    `<span class="mi-body"><span class="mi-label">Settings</span>` +
+    `<span class="mi-hint">Appearance, playback and more</span></span>` +
+    `<span class="mi-arrow">${icon("chevronRight", 16)}</span></a>` +
     `<button type="button" class="menu-item" id="yt-profile-incognito" aria-pressed="${!!opts.incognito}">` +
     `<span class="mi-ico">${icon("shield", 18)}</span>` +
     `<span class="mi-body"><span class="mi-label">Incognito</span>` +
@@ -85,7 +109,7 @@ export function renderProfilePage(account, counts = {}, opts = {}) {
         `<span class="mi-body"><span class="mi-label">Queue</span><span class="mi-hint">${opts.queueCount} video${opts.queueCount === 1 ? "" : "s"} queued</span></span>` +
         `<button type="button" class="btn small" id="yt-profile-queue-clear">Clear</button></div>`
       : "") +
-    `</div>` +
+    `</div></div>` +
     `</div>`
   );
 }
@@ -122,6 +146,7 @@ export async function mountProfile(root, deps = {}) {
       playlists: (lib.playlists || []).length,
       liked: (lib.liked || []).length,
       watchLater: (lib.watchLater || []).length,
+      yourVideos: (lib.yourVideos || []).length,
     };
   } catch { /* counts stay empty */ }
   let account = null;

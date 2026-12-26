@@ -1,15 +1,20 @@
-// Library views (round 3): Library with working tabs (History /
-// Playlists / Liked / Watch later / Your videos), History page,
-// playlist page with Play all, Subscriptions grid, Shorts portrait
-// grid. Downloads live in yt-downloads.js (round 7) and are
-// re-exported here for existing callers/tests.
+// Library views: Library opens on dedicated category boxes
+// (History / Watch later / Playlists / Liked videos / Your videos,
+// VertexTV channel-box geometry); a box opens that section's own
+// page, which pages through its backend continuation on scroll
+// instead of loading everything at once. Playlists are dedicated
+// boxes too (cover, title, count); a playlist page pages the same
+// way. History is its own page: dated groups, search over the
+// loaded entries, remove when YouTube gave a feedback token, and
+// the same infinite scroll. Subscriptions/Shorts mounts live below;
+// downloads in yt-downloads.js (re-exported for existing callers).
 
 import {
-  escapeHtml, isIncognito, saveLocalSubscriptions, saveLocalPlaylists,
+  escapeHtml, isIncognito, saveLocalSubscriptions, saveLocalPlaylists, bestThumbnail,
 } from "./yt-state.js";
 import { readDiskCache, LIBRARY_DISK_KEY, SUBSCRIPTIONS_DISK_KEY } from "./yt-cache.js";
 import { offlineBannerHtml, applyDeArrow } from "./yt-home.js";
-import { renderPlaylistCard, renderVideoRow } from "./yt-search.js";
+import { renderVideoRow } from "./yt-search.js";
 import { renderVideoCard, renderShortCard, wireHoverPreview } from "./yt-home.js";
 import {
   skeletonGridPage,
@@ -20,6 +25,7 @@ import {
   wireStateActions,
   isOfflineError,
   paintPage,
+  toast,
 } from "./yt-shell.js";
 import { icon } from "./icons.js";
 export { renderDownloadItem, renderDownloadsPage, mountDownloads } from "./yt-downloads.js";
@@ -29,13 +35,17 @@ export function renderVideoLine(video) {
   return renderVideoRow(video);
 }
 
-export const LIBRARY_TABS = [
-  { key: "history", label: "History" },
-  { key: "playlists", label: "Playlists" },
-  { key: "liked", label: "Liked videos" },
-  { key: "watchLater", label: "Watch later" },
-  { key: "yourVideos", label: "Your videos" },
+/** The five library sections, in box order. `tint` is the VertexTV
+    category-box hue (--box-tint) for that box. */
+export const LIBRARY_SECTIONS = [
+  { key: "history", label: "History", hint: "Videos you watched", iconName: "clock", tint: 212 },
+  { key: "watchLater", label: "Watch later", hint: "Saved for later", iconName: "bookmark", tint: 262 },
+  { key: "playlists", label: "Playlists", hint: "Created and saved playlists", iconName: "listView", tint: 152 },
+  { key: "liked", label: "Liked videos", hint: "Videos you liked", iconName: "thumbUp", tint: 348 },
+  { key: "yourVideos", label: "Your videos", hint: "Videos from your channel", iconName: "film", tint: 32 },
 ];
+export const LIBRARY_TABS = LIBRARY_SECTIONS.map(({ key, label }) => ({ key, label }));
+export const sectionMeta = (key) => LIBRARY_SECTIONS.find((s) => s.key === key) || null;
 
 const TAB_EMPTY = {
   history: ["No watch history yet", "Videos you watch while signed in will show up here."],
@@ -45,34 +55,108 @@ const TAB_EMPTY = {
   yourVideos: ["No videos of your own", "Videos from your channel will show up here."],
 };
 
-/** One library tab's body. */
+const countLabel = (n, noun) => `${n} ${noun}${n === 1 ? "" : "s"}`;
+
+/** Cover thumb for a section box: its first video/playlist cover. */
+function sectionCover(library, key) {
+  const lib = library || {};
+  const first = key === "playlists" ? (lib.playlists || [])[0] : (lib[key] || [])[0];
+  return first ? bestThumbnail(first.thumbnails, 480) || first.thumb || "" : "";
+}
+function sectionCount(library, key) {
+  const lib = library || {};
+  const list = key === "playlists" ? lib.playlists : lib[key];
+  return Array.isArray(list) ? list.length : 0;
+}
+
+/** One category box (VertexTV cat-box: cover disc, name, sub, chevron). */
+export function renderLibraryBox(library, section) {
+  const s = typeof section === "string" ? sectionMeta(section) : section;
+  if (!s) return "";
+  const cover = sectionCover(library, s.key);
+  const n = sectionCount(library, s.key);
+  const noun = s.key === "playlists" ? "playlist" : "video";
+  return (
+    `<a class="yt-cat-box" style="--box-tint:${s.tint}" href="#/library?tab=${s.key}" data-library-section="${s.key}">` +
+    (cover
+      ? `<span class="yt-cat-box-cover"><img src="${escapeHtml(cover)}" alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer" /><span class="yt-cat-box-badge">${icon(s.iconName, 14)}</span></span>`
+      : `<span class="yt-cat-box-cover yt-cat-box-icon">${icon(s.iconName, 26)}</span>`) +
+    `<span class="yt-cat-box-main"><span class="yt-cat-box-name">${escapeHtml(s.label)}</span>` +
+    `<span class="yt-cat-box-sub">${escapeHtml(countLabel(n, noun))} · ${escapeHtml(s.hint)}</span></span>` +
+    `<span class="yt-cat-box-arrow">${icon("chevronRight", 18)}</span></a>`
+  );
+}
+
+/** The Library landing: the five category boxes. */
+export function renderLibraryBoxes(library) {
+  return (
+    `<div class="yt-page yt-library">` +
+    `<h1 class="yt-page-title">Library</h1>` +
+    `<div class="yt-cat-box-grid">${LIBRARY_SECTIONS.map((s) => renderLibraryBox(library, s)).join("")}</div>` +
+    `</div>`
+  );
+}
+
+/** One playlist as a dedicated box: stacked cover, count, title. */
+export function renderPlaylistBox(playlist) {
+  const p = playlist || {};
+  const thumb = bestThumbnail(p.thumbnails, 720) || p.thumb || "";
+  const n = Number(p.videoCount) || 0;
+  const sub = [p.author || "", n ? countLabel(n, "video") : ""].filter(Boolean).join(" · ");
+  return (
+    `<a class="yt-playlist-box" href="#/playlist/${escapeHtml(p.id)}" data-playlist-id="${escapeHtml(p.id)}">` +
+    `<span class="yt-playlist-cover">` +
+    (thumb
+      ? `<img src="${escapeHtml(thumb)}" alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer" />`
+      : `<span class="yt-card-thumb-empty"></span>`) +
+    `<span class="yt-playlist-count">${icon("listView", 14)} ${n ? escapeHtml(countLabel(n, "video")) : "Playlist"}</span>` +
+    `</span>` +
+    `<span class="yt-playlist-box-title">${escapeHtml(p.title || "Playlist")}</span>` +
+    (sub ? `<span class="yt-playlist-box-sub">${escapeHtml(sub)}</span>` : "") +
+    `</a>`
+  );
+}
+export const renderPlaylistBoxes = (playlists) =>
+  (Array.isArray(playlists) ? playlists : []).map(renderPlaylistBox).join("");
+
+/** One library section's body from an all-sections library object. */
 export function renderLibraryTab(library, tab) {
   const lib = library || {};
-  const active = LIBRARY_TABS.some((t) => t.key === tab) ? tab : "history";
+  const active = sectionMeta(tab) ? tab : "history";
   if (active === "playlists") {
     const lists = Array.isArray(lib.playlists) ? lib.playlists : [];
     return lists.length
-      ? `<div class="yt-grid">${lists.map((pl) => renderPlaylistCard(pl)).join("")}</div>`
+      ? `<div class="yt-grid" id="yt-section-grid">${renderPlaylistBoxes(lists)}</div>`
       : emptyState({ iconName: "listView", title: TAB_EMPTY.playlists[0], sub: TAB_EMPTY.playlists[1] });
   }
   const videos = Array.isArray(lib[active]) ? lib[active] : [];
   return videos.length
-    ? `<div class="yt-grid">${videos.map((v, i) => renderVideoCard(v, { eager: i < 4 })).join("")}</div>`
-    : emptyState({ iconName: "clock", title: TAB_EMPTY[active][0], sub: TAB_EMPTY[active][1] });
+    ? `<div class="yt-grid" id="yt-section-grid">${videos.map((v, i) => renderVideoCard(v, { eager: i < 4 })).join("")}</div>`
+    : emptyState({ iconName: sectionMeta(active).iconName, title: TAB_EMPTY[active][0], sub: TAB_EMPTY[active][1] });
 }
 
-/** The library page with its tab row. `tab` picks the open tab. */
-export function renderLibraryPage(library, tab = "history") {
-  const active = LIBRARY_TABS.some((t) => t.key === tab) ? tab : "history";
+/** Section page shell: back to the boxes, title, body, scroll sentinel. */
+export function renderLibrarySectionPage(sectionKey, bodyHtml, opts = {}) {
+  const s = sectionMeta(sectionKey) || LIBRARY_SECTIONS[0];
   return (
-    `<div class="yt-page yt-library">` +
-    `<h1 class="yt-page-title">Library</h1>` +
-    `<div class="yt-tabs" role="tablist">${LIBRARY_TABS.map(
-      (t) => `<a class="yt-tab${t.key === active ? " active" : ""}" href="#/library?tab=${t.key}" data-library-tab="${t.key}">${escapeHtml(t.label)}</a>`
-    ).join("")}</div>` +
-    `<div id="yt-library-body">${renderLibraryTab(library, active)}</div>` +
+    `<div class="yt-page yt-library yt-library-section-page">` +
+    `<div class="yt-section-head"><a class="yt-back-link" href="#/library">${icon("arrowLeft", 16)} Library</a>` +
+    `<h1 class="yt-page-title">${escapeHtml(s.label)}</h1>` +
+    `<div class="yt-section-hint">${escapeHtml(s.hint)}</div></div>` +
+    `<div id="yt-library-body">${bodyHtml}</div>` +
+    (opts.continuation
+      ? `<div class="yt-feed-sentinel" id="yt-section-sentinel"></div>` +
+        `<div class="yt-feed-status" id="yt-section-status"></div>` +
+        `<button type="button" class="yt-more" id="yt-section-more">Load more</button>`
+      : "") +
     `</div>`
   );
+}
+
+/** Library page: no tab = category boxes; a tab = that section page. */
+export function renderLibraryPage(library, tab = "") {
+  if (!sectionMeta(tab)) return renderLibraryBoxes(library);
+  return renderLibrarySectionPage(tab, renderLibraryTab(library, tab));
 }
 
 /** A section with a heading and a grid of videos (kept for callers). */
@@ -84,18 +168,117 @@ export function renderVideoSection(title, videos, emptyText = "Nothing here yet.
   return `<section class="yt-library-section"><h2 class="yt-shelf-title">${escapeHtml(title)}</h2>${body}</section>`;
 }
 
-/** A playlist page: header, Play all, numbered rows. */
+/* ------------------------------- history ------------------------------ */
+
+/** Groups from a section page (or a flat video list as one group). */
+export function historyGroupsOf(page) {
+  if (Array.isArray(page)) return page.length ? [{ title: "", videos: page }] : [];
+  const groups = Array.isArray(page?.groups) ? page.groups.filter((g) => (g.videos || []).length) : [];
+  if (groups.length) return groups;
+  const videos = Array.isArray(page?.videos) ? page.videos : [];
+  return videos.length ? [{ title: "", videos }] : [];
+}
+
+/** Merge a continuation page's groups into the loaded ones: same
+    heading merges, videos dedupe by id. Pure. */
+export function mergeHistoryGroups(existing, next) {
+  const out = (existing || []).map((g) => ({ title: g.title || "", videos: [...(g.videos || [])] }));
+  const seen = new Set(out.flatMap((g) => g.videos.map((v) => v.id)));
+  for (const group of next || []) {
+    const fresh = (group.videos || []).filter((v) => v?.id && !seen.has(v.id) && seen.add(v.id));
+    if (!fresh.length) continue;
+    const last = out[out.length - 1];
+    if (last && last.title === (group.title || "")) last.videos.push(...fresh);
+    else out.push({ title: group.title || "", videos: fresh });
+  }
+  return out;
+}
+
+/** Search filter over loaded history groups (title + channel). Pure. */
+export function filterHistoryGroups(groups, query) {
+  const q = String(query || "").trim().toLowerCase();
+  if (!q) return groups || [];
+  return (groups || [])
+    .map((g) => ({
+      title: g.title,
+      videos: (g.videos || []).filter((v) =>
+        `${v.title || ""} ${v.channelName || ""}`.toLowerCase().includes(q)
+      ),
+    }))
+    .filter((g) => g.videos.length);
+}
+
+function renderHistoryItem(video, removeTokens, eager) {
+  const token = removeTokens?.[video.id];
+  const search = `${video.title || ""} ${video.channelName || ""}`.toLowerCase();
+  return (
+    `<div class="yt-history-item" data-history-id="${escapeHtml(video.id)}" data-search="${escapeHtml(search)}">` +
+    renderVideoCard(video, { eager }) +
+    (token
+      ? `<button type="button" class="yt-history-remove" data-remove-history="${escapeHtml(video.id)}" data-feedback-token="${escapeHtml(token)}" aria-label="Remove from watch history" title="Remove from watch history">${icon("close", 15)}</button>`
+      : "") +
+    `</div>`
+  );
+}
+
+export function renderHistoryGroups(groups, removeTokens = {}) {
+  let i = 0;
+  return (groups || [])
+    .map(
+      (g) =>
+        `<section class="yt-history-group" data-history-group="${escapeHtml(g.title || "")}">` +
+        (g.title ? `<h2 class="yt-history-group-title">${escapeHtml(g.title)}</h2>` : "") +
+        `<div class="yt-grid">${(g.videos || []).map((v) => renderHistoryItem(v, removeTokens, i++ < 4)).join("")}</div>` +
+        `</section>`
+    )
+    .join("");
+}
+
+/** The History page: search over loaded entries + dated groups. */
+export function renderHistoryPage(page, opts = {}) {
+  const groups = historyGroupsOf(page);
+  const removeTokens = opts.removeTokens || page?.removeTokens || {};
+  const total = groups.reduce((n, g) => n + g.videos.length, 0);
+  return (
+    `<div class="yt-page yt-history">` +
+    `<div class="yt-section-head"><h1 class="yt-page-title">History</h1>` +
+    `<div class="yt-section-hint">Videos you watched${total ? ` · ${countLabel(total, "video")} loaded` : ""}</div></div>` +
+    (total
+      ? `<label class="yt-history-search">${icon("search", 16)}` +
+        `<input type="search" id="yt-history-search" placeholder="Search loaded history" autocomplete="off" /></label>` +
+        `<div id="yt-history-groups">${renderHistoryGroups(groups, removeTokens)}</div>` +
+        `<div class="yt-empty-small" id="yt-history-noresults" hidden>No loaded history matches that search. Scroll to load more, then search again.</div>`
+      : emptyState({ iconName: "clock", title: "No watch history yet", sub: "Videos you watch while signed in will show up here." })) +
+    (opts.continuation ?? page?.continuation
+      ? `<div class="yt-feed-sentinel" id="yt-section-sentinel"></div>` +
+        `<div class="yt-feed-status" id="yt-section-status"></div>` +
+        `<button type="button" class="yt-more" id="yt-section-more">Load more</button>`
+      : "") +
+    `</div>`
+  );
+}
+
+/* ------------------------------ playlist ------------------------------ */
+
+/** A playlist page: cover, title, count, Play all, numbered rows. */
 export function renderPlaylistPage(page) {
   const p = page || {};
   const pl = p.playlist || {};
   const videos = Array.isArray(p.videos) ? p.videos : [];
   const first = videos[0];
+  const cover = bestThumbnail(pl.thumbnails, 720) || (first ? bestThumbnail(first.thumbnails, 720) || first.thumb || "" : "");
+  const total = Number(pl.videoCount) || videos.length;
   return (
     `<div class="yt-page yt-playlist-page">` +
+    `<a class="yt-back-link" href="#/library?tab=playlists">${icon("arrowLeft", 16)} Playlists</a>` +
     `<div class="yt-playlist-head">` +
+    (cover
+      ? `<span class="yt-playlist-cover yt-playlist-cover-lg"><img src="${escapeHtml(cover)}" alt="" decoding="async" referrerpolicy="no-referrer" />` +
+        `<span class="yt-playlist-count">${icon("listView", 14)} ${escapeHtml(countLabel(total, "video"))}</span></span>`
+      : "") +
     `<div class="yt-playlist-info"><h1 class="yt-page-title">${escapeHtml(pl.title || "Playlist")}</h1>` +
     (pl.author ? `<div class="yt-watch-meta">${escapeHtml(pl.author)}</div>` : "") +
-    `<div class="yt-watch-meta">${videos.length} video${videos.length === 1 ? "" : "s"}</div>` +
+    `<div class="yt-watch-meta">${escapeHtml(countLabel(total, "video"))}</div>` +
     (first
       ? `<div class="btns yt-playlist-actions"><a class="btn primary" href="#/watch/${escapeHtml(first.id)}?list=${escapeHtml(pl.id || "")}">${icon("play", 16)} Play all</a></div>`
       : "") +
@@ -108,9 +291,90 @@ export function renderPlaylistPage(page) {
           )
           .join("")}</div>`
       : emptyState({ iconName: "listView", title: "This playlist is empty", sub: "Videos added to this playlist will show up here." })) +
-    (p.continuation ? `<button type="button" class="yt-more" id="yt-playlist-more">Load more</button>` : "") +
+    (p.continuation
+      ? `<div class="yt-feed-sentinel" id="yt-section-sentinel"></div>` +
+        `<div class="yt-feed-status" id="yt-section-status"></div>` +
+        `<button type="button" class="yt-more" id="yt-playlist-more">Load more</button>`
+      : "") +
     `</div>`
   );
+}
+
+/* --------------------------- infinite paging -------------------------- */
+
+/** Continuation pager: dedupes by id, stops on a repeated/empty
+    page, keeps the token after a failed fetch so retry works. Pure
+    state machine; `fetchPage(continuation)` resolves the raw page,
+    `itemsOf(page)` extracts its items. */
+export function createPager({ continuation = null, seenIds = [], fetchPage, itemsOf }) {
+  const seen = new Set(seenIds);
+  let token = continuation || null;
+  let loading = false;
+  return {
+    get continuation() { return token; },
+    get hasMore() { return !!token; },
+    get loading() { return loading; },
+    async loadNext() {
+      if (!token || loading) return { items: [], page: null, done: !token };
+      loading = true;
+      const used = token;
+      try {
+        const page = await fetchPage(used);
+        const raw = itemsOf(page) || [];
+        const items = raw.filter((it) => it?.id && !seen.has(it.id) && seen.add(it.id));
+        token = page?.continuation && page.continuation !== used ? page.continuation : null;
+        if (!raw.length) token = null;
+        return { items, page, done: !token };
+      } finally {
+        loading = false;
+      }
+    },
+  };
+}
+
+/** Wire sentinel + Load more button to a pager. `append(items, page)`
+    paints the new items. Errors keep the button as Try again. */
+export function wireInfinite(root, pager, append) {
+  const sentinel = root.querySelector("#yt-section-sentinel");
+  const status = root.querySelector("#yt-section-status");
+  const more = root.querySelector("#yt-section-more, #yt-playlist-more");
+  if (!pager.hasMore) {
+    more?.remove();
+    return null;
+  }
+  let observer = null;
+  const finish = () => {
+    observer?.disconnect();
+    sentinel?.remove();
+    more?.remove();
+    if (status) status.textContent = "";
+  };
+  const load = async () => {
+    if (pager.loading || !pager.hasMore) return;
+    if (more) { more.disabled = true; more.textContent = "Loading…"; }
+    if (status) status.textContent = "Loading more…";
+    try {
+      const { items, page, done } = await pager.loadNext();
+      if (items.length || page) append(items, page);
+      if (done) finish();
+      else {
+        if (status) status.textContent = "";
+        if (more) { more.disabled = false; more.textContent = "Load more"; }
+      }
+    } catch (e) {
+      if (status) status.textContent = e?.message || "Could not load more.";
+      if (more) { more.disabled = false; more.textContent = "Try again"; }
+    }
+  };
+  more?.addEventListener("click", load);
+  if (sentinel && typeof IntersectionObserver !== "undefined") {
+    observer = new IntersectionObserver(
+      (entries) => { if (entries.some((en) => en.isIntersecting)) load(); },
+      { root: root.closest?.("#view") || null, rootMargin: "900px 0px" }
+    );
+    observer.observe(sentinel);
+  }
+  return { load, disconnect: () => observer?.disconnect() };
 }
 
 /** The subscriptions feed. */
@@ -139,6 +403,7 @@ export function renderShortsPage(shorts) {
   );
 }
 
+
 /* ------------------------------- mounts ----------------------------- */
 
 function diskStore() {
@@ -154,11 +419,16 @@ function incognitoGate(root, title) {
   })}</div>`;
 }
 
-/** Paints the disk copy with the offline banner; true when painted. */
+/** Paints the disk copy with the offline banner; true when painted.
+    No tab = boxes, a tab = that section, "history-page" = History. */
 function paintLibraryOffline(root, tab) {
   const lib = readDiskCache(diskStore(), LIBRARY_DISK_KEY);
   if (!lib) return false;
-  root.innerHTML = offlineBannerHtml() + renderLibraryPage(lib, tab);
+  if (tab === "history-page") {
+    root.innerHTML = offlineBannerHtml() + renderHistoryPage({ videos: lib.history || [] });
+  } else {
+    root.innerHTML = offlineBannerHtml() + renderLibraryPage(lib, tab || "");
+  }
   paintPage(root);
   return true;
 }
@@ -184,69 +454,187 @@ function mountError(root, e, retry) {
   root.innerHTML = `<div class="yt-page">${errorState({ message: e?.message || "", offline: isOfflineError(e) })}</div>`;
   wireStateActions(root, { onRetry: retry });
 }
+const isNotSignedIn = (e) => (e?.message || String(e)).startsWith("not_signed_in:") ||
+  (e?.message || String(e)).startsWith("sign_in_required:");
 
-/** Mounts the library view on `tab`. Handles the not-signed-in state. */
-export async function mountLibrary(root, deps = {}, tab = "history") {
+/** One section page from the backend; older bridges without
+    librarySection fall back to the all-sections fetch (first page
+    only, no continuation — honest, not faked). */
+async function fetchSection(api, tab, continuation = null) {
+  if (typeof api.librarySection === "function") return api.librarySection(tab, continuation);
+  if (continuation) throw new Error("Loading more needs the updated backend.");
+  const lib = await api.library();
+  return {
+    section: tab,
+    videos: tab === "playlists" ? [] : lib?.[tab] || [],
+    playlists: tab === "playlists" ? lib?.playlists || [] : [],
+    groups: [],
+    removeTokens: {},
+    continuation: null,
+  };
+}
+
+function sectionBody(tab, page) {
+  if (tab === "playlists") {
+    const lists = page.playlists || [];
+    return lists.length
+      ? `<div class="yt-grid" id="yt-section-grid">${renderPlaylistBoxes(lists)}</div>`
+      : emptyState({ iconName: "listView", title: TAB_EMPTY.playlists[0], sub: TAB_EMPTY.playlists[1] });
+  }
+  const videos = page.videos || [];
+  return videos.length
+    ? `<div class="yt-grid" id="yt-section-grid">${videos.map((v, i) => renderVideoCard(v, { eager: i < 4 })).join("")}</div>`
+    : emptyState({ iconName: sectionMeta(tab).iconName, title: TAB_EMPTY[tab][0], sub: TAB_EMPTY[tab][1] });
+}
+
+/** Mounts Library: no tab = category boxes; a tab = that section's
+    page with infinite scroll through its continuation. */
+export async function mountLibrary(root, deps = {}, tab = "") {
   const api = deps.youtube || window.youtube;
-  if (isIncognito() && tab === "history") {
+  const section = sectionMeta(tab) ? tab : "";
+  if (isIncognito() && section === "history") {
     incognitoGate(root, "History is hidden in incognito");
     return;
   }
-  if (isOfflineNow() && paintLibraryOffline(root, tab)) {
+  if (isOfflineNow() && paintLibraryOffline(root, section)) {
     wireHoverPreview(root, { api, onSave: deps.onSave });
     return;
   }
-  root.innerHTML = skeletonGridPage("Library");
+  root.innerHTML = skeletonGridPage(section ? sectionMeta(section).label : "Library");
   try {
-    const lib = await api.library();
-    if (Array.isArray(lib?.playlists)) saveLocalPlaylists(lib.playlists);
-    root.innerHTML = renderLibraryPage(lib, tab);
+    if (!section) {
+      const lib = await api.library();
+      if (Array.isArray(lib?.playlists)) saveLocalPlaylists(lib.playlists);
+      root.innerHTML = renderLibraryBoxes(lib);
+      paintPage(root);
+      return;
+    }
+    const page = await fetchSection(api, section);
+    if (section === "playlists" && Array.isArray(page.playlists)) saveLocalPlaylists(page.playlists);
+    root.innerHTML = renderLibrarySectionPage(section, sectionBody(section, page), { continuation: page.continuation });
     paintPage(root);
     wireHoverPreview(root, { api, onSave: deps.onSave });
     applyDeArrow(root);
+    const firstItems = section === "playlists" ? page.playlists || [] : page.videos || [];
+    const pager = createPager({
+      continuation: page.continuation,
+      seenIds: firstItems.map((it) => it.id),
+      fetchPage: (token) => fetchSection(api, section, token),
+      itemsOf: (p) => (section === "playlists" ? p.playlists : p.videos) || [],
+    });
+    wireInfinite(root, pager, (items) => {
+      const grid = root.querySelector("#yt-section-grid");
+      if (!grid || !items.length) return;
+      grid.insertAdjacentHTML(
+        "beforeend",
+        section === "playlists" ? renderPlaylistBoxes(items) : items.map((v) => renderVideoCard(v)).join("")
+      );
+      paintPage(root);
+      wireHoverPreview(root, { api, onSave: deps.onSave });
+      applyDeArrow(root);
+    });
   } catch (e) {
-    const msg = e?.message || String(e);
-    if (msg.startsWith("not_signed_in:")) signInGate(root, "Sign in to see your library", deps);
-    else if (isOfflineError(e) && paintLibraryOffline(root, tab)) {
+    if (isNotSignedIn(e)) signInGate(root, "Sign in to see your library", deps);
+    else if (isOfflineError(e) && paintLibraryOffline(root, section)) {
       wireHoverPreview(root, { api, onSave: deps.onSave });
     } else mountError(root, e, () => mountLibrary(root, deps, tab));
   }
 }
 
-/** Mounts the History page (library history tab in its own route). */
+/** Mounts the History page: dated groups, search over loaded
+    entries, remove (only with a backend feedback token), infinite
+    scroll through the history continuation. */
 export async function mountHistory(root, deps = {}) {
   const api = deps.youtube || window.youtube;
   if (isIncognito()) {
     incognitoGate(root, "History is hidden in incognito");
     return;
   }
-  if (isOfflineNow() && paintLibraryOffline(root, "history")) {
+  if (isOfflineNow() && paintLibraryOffline(root, "history-page")) {
     wireHoverPreview(root, { api, onSave: deps.onSave });
     return;
   }
   root.innerHTML = skeletonGridPage("History");
   try {
-    const lib = await api.library();
-    const videos = Array.isArray(lib.history) ? lib.history : [];
-    root.innerHTML =
-      `<div class="yt-page yt-history"><h1 class="yt-page-title">History</h1>` +
-      (videos.length
-        ? `<div class="yt-grid">${videos.map((v, i) => renderVideoCard(v, { eager: i < 4 })).join("")}</div>`
-        : emptyState({ iconName: "clock", title: "No watch history yet", sub: "Videos you watch while signed in will show up here." })) +
-      `</div>`;
+    const page = await fetchSection(api, "history");
+    let groups = historyGroupsOf(page);
+    let removeTokens = { ...(page.removeTokens || {}) };
+    root.innerHTML = renderHistoryPage(page, { removeTokens });
     paintPage(root);
     wireHoverPreview(root, { api, onSave: deps.onSave });
     applyDeArrow(root);
+
+    const applySearch = () => {
+      const q = (root.querySelector("#yt-history-search")?.value || "").trim().toLowerCase();
+      let visible = 0;
+      root.querySelectorAll(".yt-history-group").forEach((groupEl) => {
+        let groupVisible = 0;
+        groupEl.querySelectorAll(".yt-history-item").forEach((item) => {
+          const show = !q || (item.dataset.search || "").includes(q);
+          item.hidden = !show;
+          if (show) groupVisible++;
+        });
+        groupEl.hidden = groupVisible === 0;
+        visible += groupVisible;
+      });
+      const none = root.querySelector("#yt-history-noresults");
+      if (none) none.hidden = visible !== 0;
+    };
+    root.querySelector("#yt-history-search")?.addEventListener("input", applySearch);
+
+    const wireRemove = () => {
+      root.querySelectorAll("[data-remove-history]:not([data-wired])").forEach((btn) => {
+        btn.dataset.wired = "1";
+        btn.addEventListener("click", async (ev) => {
+          ev.preventDefault();
+          ev.stopPropagation();
+          if (typeof api.removeFromHistory !== "function") {
+            toast("Removing history needs the updated backend.");
+            return;
+          }
+          btn.disabled = true;
+          try {
+            await api.removeFromHistory(btn.dataset.feedbackToken);
+            const item = btn.closest(".yt-history-item");
+            const groupEl = btn.closest(".yt-history-group");
+            item?.remove();
+            if (groupEl && !groupEl.querySelector(".yt-history-item")) groupEl.remove();
+            toast("Removed from watch history");
+          } catch (e) {
+            btn.disabled = false;
+            toast(e?.message || "Could not remove that video from history");
+          }
+        });
+      });
+    };
+    wireRemove();
+
+    const pager = createPager({
+      continuation: page.continuation,
+      seenIds: groups.flatMap((g) => g.videos.map((v) => v.id)),
+      fetchPage: (token) => fetchSection(api, "history", token),
+      itemsOf: (p) => historyGroupsOf(p).flatMap((g) => g.videos),
+    });
+    wireInfinite(root, pager, (_items, nextPage) => {
+      removeTokens = { ...removeTokens, ...(nextPage?.removeTokens || {}) };
+      groups = mergeHistoryGroups(groups, historyGroupsOf(nextPage));
+      const holder = root.querySelector("#yt-history-groups");
+      if (holder) holder.innerHTML = renderHistoryGroups(groups, removeTokens);
+      paintPage(root);
+      wireHoverPreview(root, { api, onSave: deps.onSave });
+      applyDeArrow(root);
+      wireRemove();
+      applySearch();
+    });
   } catch (e) {
-    const msg = e?.message || String(e);
-    if (msg.startsWith("not_signed_in:")) signInGate(root, "Sign in to see your history", deps);
-    else if (isOfflineError(e) && paintLibraryOffline(root, "history")) {
+    if (isNotSignedIn(e)) signInGate(root, "Sign in to see your history", deps);
+    else if (isOfflineError(e) && paintLibraryOffline(root, "history-page")) {
       wireHoverPreview(root, { api, onSave: deps.onSave });
     } else mountError(root, e, () => mountHistory(root, deps));
   }
 }
 
-/** Mounts a playlist page. */
+/** Mounts a playlist page with infinite scroll through its items. */
 export async function mountPlaylist(root, playlistId, deps = {}) {
   const api = deps.youtube || window.youtube;
   root.innerHTML = skeletonRowsPage("Playlist");
@@ -254,33 +642,21 @@ export async function mountPlaylist(root, playlistId, deps = {}) {
     const page = await api.playlist(playlistId);
     root.innerHTML = renderPlaylistPage(page);
     paintPage(root);
-    let continuation = page.continuation || null;
     let count = (page.videos || []).length;
-    const more = root.querySelector("#yt-playlist-more");
-    more?.addEventListener("click", async () => {
-      if (!continuation) return;
-      more.disabled = true;
-      more.textContent = "Loading…";
-      try {
-        const next = await api.playlist(playlistId, continuation);
-        const list = root.querySelector(".yt-search-results");
-        list?.insertAdjacentHTML(
-          "beforeend",
-          (next.videos || [])
-            .map((v) => `<div class="yt-playlist-row"><span class="yt-playlist-num">${++count}</span>${renderVideoRow(v)}</div>`)
-            .join("")
-        );
-        paintPage(root);
-        continuation = next.continuation || null;
-        if (!continuation) more.remove();
-        else {
-          more.disabled = false;
-          more.textContent = "Load more";
-        }
-      } catch {
-        more.disabled = false;
-        more.textContent = "Try again";
-      }
+    const pager = createPager({
+      continuation: page.continuation,
+      seenIds: (page.videos || []).map((v) => v.id),
+      fetchPage: (token) => api.playlist(playlistId, token),
+      itemsOf: (p) => p.videos || [],
+    });
+    wireInfinite(root, pager, (items) => {
+      const list = root.querySelector(".yt-search-results");
+      if (!list || !items.length) return;
+      list.insertAdjacentHTML(
+        "beforeend",
+        items.map((v) => `<div class="yt-playlist-row"><span class="yt-playlist-num">${++count}</span>${renderVideoRow(v)}</div>`).join("")
+      );
+      paintPage(root);
     });
   } catch (e) {
     mountError(root, e, () => mountPlaylist(root, playlistId, deps));

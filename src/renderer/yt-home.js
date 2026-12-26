@@ -1,10 +1,12 @@
 // Home feed view: AniFam hero (max 8 slides, 7s, dots and arrows)
 // over a YouTube-style feed — compact filter chips, Continue
-// watching from the signed-in account history merged with local
-// resume positions, a 4-across video grid with Shorts shelves
-// (7 across at desktop width, portrait) inserted where YouTube
+// watching (one row + See more) from the signed-in account
+// history merged with local resume positions, a 4-across video
+// grid in a fixed rhythm: 3-4 rows of normal videos, then exactly
+// one row of Shorts (9 across at 1920, 8 at 1800), repeating.
+// Backend shelves are pooled into that rhythm (planFeedBlocks);
 // unlimited scroll through the feed continuation (each chip keeps
-// its own continuation). Hovering a card plays a muted inline
+// its own continuation and rhythm state). Hovering a card plays a muted inline
 // preview inside the thumbnail, like youtube.com; there is no
 // floating preview cover.
 //
@@ -56,10 +58,16 @@ export function channelAvatar(video, cls = "") {
 export const CARD_THUMB_SIZES =
   "(max-width: 820px) 92vw, (max-width: 1180px) 44vw, (max-width: 1540px) 30vw, 340px";
 /* Shorts slot by viewport (container breakpoints in yt.css: 7 across
-   at >=1600px container, 6 at 1280-1600, then 5/4/3/2 stepping down;
-   the sidebar+gutter offset is folded into these viewport widths). */
+   at desktop widths, then 6/5/4/3/2 stepping down; cards land
+   ~165-225px, ~224px in a 1920 window and ~207px at 1800 with the
+   sidebar open. The sidebar+gutter offset is folded into these
+   viewport widths). */
 export const SHORT_THUMB_SIZES =
-  "(max-width: 760px) 44vw, (max-width: 1100px) 26vw, (max-width: 1550px) 16vw, (max-width: 1870px) 14vw, 230px";
+  "(max-width: 760px) 34vw, (max-width: 1000px) 24vw, (max-width: 1300px) 17vw, (max-width: 1600px) 15vw, 240px";
+/** Shorts cards rendered per home shelf: one full row at the widest
+ *  grid (7 across); yt.css hides the overflow past one row at every
+ *  narrower breakpoint, so the shelf is exactly one row anywhere. */
+export const SHORTS_ROW_MAX = 7;
 
 /** Bare video id: strips the shortsLockup entityId prefixes older
  *  cached feeds may still carry (`shortsshelfitem<id>`). */
@@ -269,8 +277,9 @@ export function isShortsShelf(shelf) {
 }
 
 /** A feed section: normal videos in the 4-across grid, Shorts in
- *  their 5-across portrait shelf. opts.eagerFirstRow marks the
- *  first row eager + fetchpriority high; the rest stay lazy. */
+ *  their portrait shelf — exactly one row (SHORTS_ROW_MAX cards,
+ *  CSS hides past the row at narrower widths). opts.eagerFirstRow
+ *  marks the first row eager + fetchpriority high; rest lazy. */
 export function renderShelf(shelf, index = 0, opts = {}) {
   const s = shelf || {};
   const videos = Array.isArray(s.videos) ? s.videos : [];
@@ -280,8 +289,8 @@ export function renderShelf(shelf, index = 0, opts = {}) {
       `<section class="section yt-shelf yt-shorts-shelf">` +
       `<div class="yt-shelf-head"><span class="yt-shorts-mark">${icon("bolt", 16)}</span><h2>Shorts</h2></div>` +
       `<div class="yt-shorts-grid">${videos
-        .slice(0, 14)
-        .map((v, i) => renderShortCard(v, { eager: !!opts.eagerFirstRow && i < 7 }))
+        .slice(0, SHORTS_ROW_MAX)
+        .map((v, i) => renderShortCard(v, { eager: !!opts.eagerFirstRow && i < SHORTS_ROW_MAX }))
         .join("")}</div>` +
       `</section>`
     );
@@ -344,7 +353,11 @@ export function mergeContinue(history, local, cap = 12) {
   return out;
 }
 
-/** Continue Watching section from mergeContinue entries. */
+/** Continue Watching section from mergeContinue entries: a single
+ *  row only (4 across at desktop width; yt.css hides past the row
+ *  at narrower breakpoints) with AniFam's sec-link "See more" on
+ *  the right of the head, opening the full History list. */
+export const CONTINUE_ROW_MAX = 4;
 export function renderContinueShelf(entries) {
   const list = Array.isArray(entries) ? entries : [];
   if (!list.length) return "";
@@ -353,7 +366,7 @@ export function renderContinueShelf(entries) {
     e.video ? e : { video: { id: e.id, title: e.title, channelName: e.channelName, thumbnails: e.thumb ? [{ url: e.thumb, width: 480, height: 270 }] : [], durationSecs: e.durationSecs }, progress: e.progress || 0, t: Math.floor(e.t || 0) }
   );
   const cards = norm
-    .slice(0, 8)
+    .slice(0, CONTINUE_ROW_MAX)
     .map((e) =>
       renderVideoCard(e.video, {
         href: `#/watch/${escapeHtml(e.video.id)}${e.t > 0 ? `?t=${e.t}` : ""}`,
@@ -363,7 +376,8 @@ export function renderContinueShelf(entries) {
     .join("");
   return (
     `<section class="section yt-shelf yt-continue">` +
-    `<div class="yt-shelf-head"><h2>Continue watching</h2></div>` +
+    `<div class="yt-shelf-head"><h2>Continue watching</h2>` +
+    `<a class="sec-link" href="#/history">See more</a></div>` +
     `<div class="yt-feed-grid">${cards}</div></section>`
   );
 }
@@ -480,24 +494,145 @@ export function renderChips(chips, activeIndex = defaultChipIndex(chips)) {
   );
 }
 
-/** Feed sections HTML (shelves in order). Only the first shelf's
- *  first row is eager, and only when the caller says this paint is
- *  the top of the page (appended pages stay lazy). */
-export function renderFeedShelves(shelves, opts = {}) {
-  return (Array.isArray(shelves) ? shelves : [])
-    .map((s, i) => renderShelf(s, i, { eagerFirstRow: !!opts.eagerFirstShelf && i === 0 }))
+/* ------------------------- feed rhythm ---------------------------- */
+// Home rhythm: 3-4 rows of normal videos (12 then 16 cards at the
+// 4-across grid, alternating), then exactly one row of Shorts
+// (SHORTS_ROW_MAX cards, CSS trims to the row at narrower widths),
+// repeating. Backend shelves arrive in YouTube's order with Shorts
+// shelves wherever YouTube put them, so videos are pooled by type
+// and emitted in rhythm order instead: normal videos keep their
+// relative order, Shorts keep theirs, surplus Shorts wait for the
+// next row (never two rows at once), and a partial video block or
+// partial Shorts row waits in the buffer for the next continuation
+// page instead of leaving a gap row. Titled shelves (topic rows
+// from YouTube) keep their title and place: pending loose videos
+// flush ahead of them and they count as the video block a Shorts
+// row can follow. State lives per chip (mountHome), so infinite
+// scroll, chip switches and session restore continue the pattern
+// mid-stream; flush=true (end of feed, or a failed page) emits
+// whatever is buffered so nothing is ever hidden. Pure; tested.
+export const FEED_VIDEO_BLOCKS = [12, 16]; // 3 rows, then 4 rows, at 4 across
+
+export function createFeedRhythm() {
+  return { normals: [], shorts: [], block: 0, sinceShorts: 0, seen: new Set() };
+}
+
+export function planFeedBlocks(shelves, rhythm, { flush = false } = {}) {
+  const r = rhythm || createFeedRhythm();
+  const blocks = [];
+  const emitVideos = (videos, title = "") => {
+    if (!videos.length) return;
+    blocks.push({ kind: "videos", title, videos });
+    r.sinceShorts++;
+  };
+  const emitShorts = (videos) => {
+    if (!videos.length) return;
+    blocks.push({ kind: "shorts", title: "Shorts", videos });
+    r.sinceShorts = 0;
+  };
+  const drain = () => {
+    for (;;) {
+      if (r.shorts.length >= SHORTS_ROW_MAX && r.sinceShorts >= 1) {
+        emitShorts(r.shorts.splice(0, SHORTS_ROW_MAX));
+        continue;
+      }
+      const size = FEED_VIDEO_BLOCKS[r.block % FEED_VIDEO_BLOCKS.length];
+      // Hold a second video block until a Shorts row is ready to
+      // sit between them, so rows-between-Shorts stays 3-4 even
+      // when Shorts supply lags a page behind. The hold is capped:
+      // two full blocks waiting emit one anyway, so a Shorts-less
+      // feed still paints and scrolls instead of chaining fetches.
+      const held = r.sinceShorts >= 1 && r.shorts.length < SHORTS_ROW_MAX;
+      if (r.normals.length >= size && (!held || r.normals.length >= size * 2)) {
+        emitVideos(r.normals.splice(0, size));
+        r.block++;
+        continue;
+      }
+      return;
+    }
+  };
+  for (const shelf of Array.isArray(shelves) ? shelves : []) {
+    const s = shelf || {};
+    const videos = (Array.isArray(s.videos) ? s.videos : []).filter(
+      (v) => v?.id && !r.seen.has(v.id) && r.seen.add(v.id)
+    );
+    if (!videos.length) continue;
+    const title = String(s.title || "").trim();
+    if (isShortsShelf(s) || /^shorts$/i.test(title)) {
+      r.shorts.push(...videos);
+    } else if (title) {
+      // Titled row keeps its place: loose videos ahead of it flush
+      // as their own (possibly partial) block, Shorts inside it
+      // join the pool, the titled normals emit as one block.
+      drain();
+      emitVideos(r.normals.splice(0));
+      r.shorts.push(...videos.filter((v) => v.isShort));
+      emitVideos(videos.filter((v) => !v.isShort), title);
+    } else {
+      for (const v of videos) (v.isShort ? r.shorts : r.normals).push(v);
+    }
+    // No drain per shelf: the whole batch pools first, so a Shorts
+    // shelf late in the page still lands between the video blocks
+    // ahead of it. Titled shelves drain their segment (above).
+  }
+  drain();
+  if (flush) {
+    while (r.normals.length) {
+      const size = FEED_VIDEO_BLOCKS[r.block % FEED_VIDEO_BLOCKS.length];
+      emitVideos(r.normals.splice(0, size));
+      r.block++;
+      if (r.shorts.length >= SHORTS_ROW_MAX) emitShorts(r.shorts.splice(0, SHORTS_ROW_MAX));
+    }
+    while (r.shorts.length) emitShorts(r.shorts.splice(0, SHORTS_ROW_MAX));
+  }
+  return blocks;
+}
+
+/** Rhythm blocks as section HTML. Only the first block's first row
+ *  is eager, and only when the caller says this paint is the top
+ *  of the page (appended pages stay lazy). */
+export function renderFeedBlocks(blocks, opts = {}) {
+  return (Array.isArray(blocks) ? blocks : [])
+    .map((b, i) =>
+      renderShelf(
+        { title: b.title, kind: b.kind === "shorts" ? "shorts" : undefined, videos: b.videos },
+        i,
+        { eagerFirstRow: !!opts.eagerFirstShelf && i === 0 }
+      )
+    )
     .filter(Boolean)
     .join("");
 }
 
-/** The whole home page. */
-export function renderHomePage(page, continueEntries = []) {
+/** Feed sections HTML in home rhythm. Pass opts.rhythm (per chip)
+ *  to continue the pattern across continuation pages; without one
+ *  the shelves render standalone and flush, so nothing is held. */
+export function renderFeedShelves(shelves, opts = {}) {
+  const rhythm = opts.rhythm || createFeedRhythm();
+  const blocks = planFeedBlocks(shelves, rhythm, { flush: opts.flush ?? !opts.rhythm });
+  return renderFeedBlocks(blocks, opts);
+}
+
+/** The whole home page. opts.rhythm/flush thread the rhythm state
+ *  mountHome keeps for continuation pages. */
+export function renderHomePage(page, continueEntries = [], opts = {}) {
   const p = page || {};
   const shelves = Array.isArray(p.shelves) ? p.shelves : [];
   const slides = heroSlides(p);
+  const rendered = renderFeedShelves(shelves, {
+    eagerFirstShelf: !(continueEntries || []).length,
+    rhythm: opts.rhythm,
+    flush: opts.flush,
+  });
+  // Shelves that only buffered (e.g. a Shorts row waiting for its
+  // video block) are not an empty feed: the sentinel/loadMore
+  // chain fills the rhythm from the continuation.
+  const hasVideos = shelves.some((s) => (s?.videos || []).length);
   const body =
-    renderFeedShelves(shelves, { eagerFirstShelf: !(continueEntries || []).length }) ||
-    emptyState({ iconName: "compass", title: "No videos to show", sub: "The feed came back empty. Try again in a moment." });
+    rendered ||
+    (hasVideos
+      ? ""
+      : emptyState({ iconName: "compass", title: "No videos to show", sub: "The feed came back empty. Try again in a moment." }));
   return (
     `<div class="yt-home">` +
     renderHero(slides) +
@@ -684,7 +819,7 @@ export function stripPaintClasses(html) {
 /* ------------------------------- mount ------------------------------ */
 
 function skeletonFeedOnly() {
-  return `<section class="section"><div class="yt-feed-grid">${Array.from(
+  return `<section class="section yt-feed-skeleton"><div class="yt-feed-grid">${Array.from(
     { length: 8 },
     () => `<div class="yt-card sk"><div class="sk-thumb"></div><div class="sk-line"></div><div class="sk-line short"></div></div>`
   ).join("")}</div></section>`;
@@ -732,7 +867,7 @@ export async function mountHome(root, deps = {}) {
   let loading = false;
   let activeChip = 0;
   let defaultIndex = 0;
-  let states = new Map(); // chip index -> {html, continuation, seen}
+  let states = new Map(); // chip index -> {html, continuation, seen, rhythm}
   let renderCleanups = [];
   let virtual = null; // bounded DOM window over #yt-home-feed
 
@@ -778,8 +913,12 @@ export async function mountHome(root, deps = {}) {
       // loop forever; treat it as the end of the feed.
       st.continuation =
         next?.continuation && next.continuation !== usedToken ? next.continuation : null;
-      const html = renderFeedShelves(shelves);
+      // Rhythm state carries across pages; at the end of the feed
+      // the buffers flush so no video stays held back.
+      st.rhythm = st.rhythm || createFeedRhythm();
+      const html = renderFeedShelves(shelves, { rhythm: st.rhythm, flush: !st.continuation });
       if (html && feedEl()) {
+        feedEl().querySelector(".yt-feed-skeleton")?.remove();
         feedEl().insertAdjacentHTML("beforeend", html);
         st.html = (st.html || "") + html; // model HTML, never read back from the bounded DOM
         paintPage(root);
@@ -787,14 +926,28 @@ export async function mountHome(root, deps = {}) {
         applyDeArrow(feedEl());
       }
       setStatus("");
-      // A page that added nothing but still has a continuation:
-      // keep going so the scroll never dead-ends on an empty page.
+      // A page that added nothing visible (all buffered for the
+      // rhythm) but still has a continuation: keep going so the
+      // scroll never dead-ends on an empty page.
       if (!html && st.continuation) {
         loading = false;
         return loadMore();
       }
     } catch (e) {
       if (!disposed) {
+        // A failed page must not hide buffered videos: flush the
+        // rhythm buffers into the feed, retry continues after them.
+        const st2 = states.get(activeChip);
+        const flushed = st2?.rhythm
+          ? renderFeedShelves([], { rhythm: st2.rhythm, flush: true })
+          : "";
+        if (flushed && feedEl()) {
+          feedEl().querySelector(".yt-feed-skeleton")?.remove();
+          feedEl().insertAdjacentHTML("beforeend", flushed);
+          st2.html = (st2.html || "") + flushed;
+          paintPage(root);
+          virtual?.refresh(true);
+        }
         setStatus(`<button type="button" class="yt-more" id="yt-home-retry">Couldn't load more. Try again</button>`);
         statusEl()?.querySelector("#yt-home-retry")?.addEventListener("click", () => loadMore());
         deps.onError?.(e);
@@ -802,6 +955,16 @@ export async function mountHome(root, deps = {}) {
     } finally {
       loading = false;
     }
+  }
+
+  // First paint buffered everything (no complete rhythm block
+  // yet): pull the next page now instead of waiting for a scroll
+  // that has nothing to scroll.
+  function maybeFillFeed() {
+    const st = states.get(activeChip);
+    if (!st?.continuation || loading || disposed) return;
+    if (feedEl()?.querySelector(".yt-shelf:not(.yt-continue) .yt-card, .yt-short-card")) return;
+    loadMore();
   }
 
   function wireChips() {
@@ -822,12 +985,13 @@ export async function mountHome(root, deps = {}) {
         if (!feed) return;
         const cached = states.get(index);
         if (cached) {
-          feed.innerHTML = stripPaintClasses(cached.html);
+          feed.innerHTML = stripPaintClasses(cached.html) || skeletonFeedOnly();
           paintPage(root);
           paintContinue();
           virtual?.refresh(true);
           applyDeArrow(feed);
           setStatus("");
+          maybeFillFeed();
           return;
         }
         const params = chip.dataset.chipParams;
@@ -863,16 +1027,31 @@ export async function mountHome(root, deps = {}) {
           const next = await api.homeContinue(params);
           if (disposed || activeChip !== index) return;
           const shelves = next?.shelves || [];
-          const html = renderFeedShelves(shelves, { eagerFirstShelf: true });
+          const rhythm = createFeedRhythm();
+          const continuation = next?.continuation || null;
+          const html = renderFeedShelves(shelves, {
+            eagerFirstShelf: true,
+            rhythm,
+            flush: !continuation,
+          });
+          const hasVideos = shelves.some((s) => (s?.videos || []).length);
+          // Buffered-only first page: keep the skeleton and let
+          // loadMore fill the first rhythm block; model HTML stays
+          // empty until real cards land.
           feed.innerHTML =
             html ||
-            emptyState({ iconName: "compass", title: "Nothing here yet", sub: "This topic has no videos right now." });
+            (hasVideos
+              ? skeletonFeedOnly()
+              : emptyState({ iconName: "compass", title: "Nothing here yet", sub: "This topic has no videos right now." }));
           states.set(index, {
-            html: feed.innerHTML,
-            continuation: next?.continuation || null,
+            html: html || (hasVideos ? "" : feed.innerHTML),
+            continuation,
             seen: seenOf(shelves),
+            rhythm,
           });
           paintPage(root);
+          loading = false; // let maybeFillFeed pull the next page
+          maybeFillFeed();
         } catch (e) {
           if (disposed || activeChip !== index) return;
           feed.innerHTML = errorState({ message: e?.message || "", offline: isOfflineError(e) });
@@ -888,7 +1067,14 @@ export async function mountHome(root, deps = {}) {
     renderCleanups.forEach((fn) => fn?.());
     renderCleanups = [];
     page = nextPage;
-    root.innerHTML = renderHomePage(page, continueEntries);
+    // Session restore repaints stored model HTML + rhythm states,
+    // so the page shelves must not be re-ingested into a rhythm;
+    // a fresh paint starts one and flushes only at end of feed.
+    const rhythm = restore?.states ? null : createFeedRhythm();
+    root.innerHTML = renderHomePage(page, continueEntries, {
+      rhythm: rhythm || undefined,
+      flush: rhythm ? !page.continuation : undefined,
+    });
     paintPage(root);
     defaultIndex = defaultChipIndex(page.chips);
     // Model HTML excludes Continue Watching (painted separately),
@@ -909,6 +1095,7 @@ export async function mountHome(root, deps = {}) {
             html: modelHtml,
             continuation: page.continuation || null,
             seen: seenOf(page.shelves),
+            rhythm,
           },
         ],
       ]);
@@ -950,6 +1137,7 @@ export async function mountHome(root, deps = {}) {
       renderCleanups.push(() => observer.disconnect());
     }
     wireChips();
+    maybeFillFeed();
   }
 
   function maybeRepaint(fresh) {
@@ -1208,6 +1396,10 @@ export function boundFeedDom(feed, opts = {}) {
     // Dematerialise first (frees nodes), then materialise.
     list.forEach((el, i) => {
       if (keep.has(i) || el.classList.contains("yt-card-spacer")) return;
+      // CSS-hidden overflow cards (past one Shorts/Continue row at
+      // this width) have no box; a spacer would take a grid cell
+      // and shift the layout, so they stay materialised.
+      if (!rects[i].height) return;
       if (el.classList.contains("previewing") || el.matches?.(":hover, :focus-within")) return;
       const spacer = document.createElement("div");
       spacer.className = "yt-card-spacer";

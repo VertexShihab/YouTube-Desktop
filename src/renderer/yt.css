@@ -464,39 +464,55 @@ body.reduce-motion .yt-card:hover { transform: none; }
 /* ---------- home fix round: YouTube feed in AniFam glass ---------- */
 /* Container queries drive the grid density off the content width
    (sidebar expanded/collapsed both land right): normal videos
-   4 across; Shorts 7 across at >=1600px container (~223px cards in
-   a 1920 window), 6 across at 1280-1600, stepping down 5/4/3/2.
-   Same .yt-shorts-grid on the home shelf, Shorts page and channel
-   Shorts tab, so all three stay consistent. */
+   4 across; Shorts 7 across at desktop widths (Shihab 2026-12-26:
+   6-7 per line, a bit bigger than the 9x172px round — ~224px cards
+   in a 1920 window, ~207px at 1800, sidebar open — shelf, Shorts
+   grid and channel tab alike), stepping down 6/5/4/3/2 so cards
+   stay ~165-225px. Same .yt-shorts-grid on the home shelf, library
+   and channel Shorts tab, so all stay consistent. The home Shorts
+   shelf and Continue Watching are exactly one row: cards past the
+   row capacity at each breakpoint are hidden (the shelf renders
+   SHORTS_ROW_MAX=7, Continue renders 4). */
 .yt-home, .yt-page { container-type: inline-size; }
 .yt-feed-grid {
   display: grid; grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 28px 16px;
 }
 .yt-shorts-grid {
-  display: grid; grid-template-columns: repeat(6, minmax(0, 1fr));
-  gap: 20px 14px;
+  display: grid; grid-template-columns: repeat(7, minmax(0, 1fr));
+  gap: 20px 12px;
 }
 .yt-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 28px 16px; }
-@container (min-width: 1600px) {
-  .yt-shorts-grid { grid-template-columns: repeat(7, minmax(0, 1fr)); }
+.yt-shorts-shelf .yt-short-card:nth-child(n+8) { display: none; }
+@container (max-width: 1400px) {
+  .yt-shorts-grid { grid-template-columns: repeat(6, minmax(0, 1fr)); }
+  .yt-shorts-shelf .yt-short-card:nth-child(n+7) { display: none; }
 }
 @container (max-width: 1280px) {
   .yt-feed-grid, .yt-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .yt-continue .yt-card:nth-child(n+4) { display: none; }
+}
+@container (max-width: 1150px) {
   .yt-shorts-grid { grid-template-columns: repeat(5, minmax(0, 1fr)); }
+  .yt-shorts-shelf .yt-short-card:nth-child(n+6) { display: none; }
 }
 @container (max-width: 920px) {
   .yt-feed-grid, .yt-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .yt-shorts-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  .yt-shorts-shelf .yt-short-card:nth-child(n+5) { display: none; }
+  .yt-continue .yt-card:nth-child(n+3) { display: none; }
 }
-@container (max-width: 640px) {
+@container (max-width: 700px) {
   .yt-shorts-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .yt-shorts-shelf .yt-short-card:nth-child(n+4) { display: none; }
 }
 @container (max-width: 560px) {
   .yt-feed-grid, .yt-grid { grid-template-columns: minmax(0, 1fr); }
+  .yt-continue .yt-card:nth-child(n+2) { display: none; }
 }
-@container (max-width: 460px) {
+@container (max-width: 380px) {
   .yt-shorts-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .yt-shorts-shelf .yt-short-card:nth-child(n+3) { display: none; }
 }
 .yt-home .section { padding-top: 28px; }
 .yt-shelf-head { align-items: center; gap: 10px; margin-bottom: 16px; }
@@ -646,7 +662,7 @@ body.reduce-motion .yt-preview-video { transition: none; }
   content-visibility: auto;
   contain-intrinsic-size: auto 320px;
 }
-.yt-short-card { contain-intrinsic-size: auto 450px; }
+.yt-short-card { contain-intrinsic-size: auto 470px; }
 
 /* Card thumbs must never stay invisible: paintPage's img-fade leaves
    opacity 0 until load, and restored model HTML can carry img-fade
@@ -806,3 +822,137 @@ body.is-scrolling .yt-card,
 body.is-scrolling .yt-card-thumb img { transition: none; }
 .yt-card-text { padding-right: 30px; }
 .yt-short-title, .yt-short-card .yt-card-meta { padding-right: 30px; }
+
+/* ---------- round 2: library boxes, history, profile ---------- */
+/* Category boxes follow VertexTV's cat-box geometry (2 across,
+   tint wash from --box-tint, cover disc, name/sub, hover lift),
+   dressed in this app's tokens so dark and light both hold. */
+.yt-cat-box-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+.yt-cat-box {
+  display: flex; align-items: center; gap: 14px; text-align: left;
+  padding: 16px; border-radius: var(--r-lg); border: 1px solid var(--line);
+  background: color-mix(in srgb, hsl(var(--box-tint, 0) 55% 45%) 14%, var(--card));
+  color: var(--text); text-decoration: none;
+  transition: transform var(--fast) var(--ease), border-color var(--fast) var(--ease);
+}
+.yt-cat-box:hover { transform: translateY(-2px); border-color: var(--accent-edge); }
+body.reduce-motion .yt-cat-box { transition: none; }
+body.reduce-motion .yt-cat-box:hover { transform: none; }
+.yt-cat-box-cover {
+  position: relative; width: 56px; height: 56px; border-radius: 50%;
+  flex: none; background: var(--ov-1); display: grid; place-items: center;
+  color: hsl(var(--box-tint, 0) 60% 55%);
+}
+.yt-cat-box-cover img { width: 100%; height: 100%; border-radius: 50%; object-fit: cover; display: block; }
+.yt-cat-box-badge {
+  position: absolute; right: -3px; bottom: -3px; width: 22px; height: 22px;
+  border-radius: 50%; display: grid; place-items: center; color: #fff;
+  background: hsl(var(--box-tint, 0) 55% 42%); border: 2px solid var(--bg);
+}
+.yt-cat-box-main { display: flex; flex-direction: column; gap: 3px; min-width: 0; flex: 1; }
+.yt-cat-box-name { font-weight: 700; font-size: 15.5px; color: var(--text-strong); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.yt-cat-box-sub { color: var(--muted); font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.yt-cat-box-arrow { color: var(--muted); display: grid; place-items: center; flex: none; }
+@container (max-width: 760px) { .yt-cat-box-grid { grid-template-columns: minmax(0, 1fr); } }
+
+/* Section page head + back link. */
+.yt-section-head { display: flex; flex-direction: column; gap: 2px; }
+.yt-section-hint { color: var(--muted); font-size: 13px; }
+.yt-back-link {
+  display: inline-flex; align-items: center; gap: 5px; align-self: flex-start;
+  color: var(--muted); text-decoration: none; font-size: 13px; font-weight: 600;
+  padding: 4px 8px 4px 2px; border-radius: var(--pill);
+}
+.yt-back-link:hover { color: var(--text-strong); background: var(--ov-1); }
+
+/* Playlist boxes: stacked cover (YouTube playlist card), count pill,
+   title + author/count below. */
+.yt-playlist-box { display: flex; flex-direction: column; gap: 8px; text-decoration: none; color: inherit; min-width: 0; }
+.yt-playlist-cover {
+  position: relative; display: block; width: 100%; aspect-ratio: 16 / 9;
+  border-radius: 12px; background: var(--card);
+}
+.yt-playlist-cover::before, .yt-playlist-cover::after {
+  content: ""; position: absolute; left: 10px; right: 10px; height: 100%;
+  border-radius: 12px; background: var(--ov-2); z-index: 0;
+}
+.yt-playlist-cover::before { top: -5px; left: 14px; right: 14px; opacity: 0.55; }
+.yt-playlist-cover::after { top: -10px; left: 28px; right: 28px; opacity: 0.3; }
+.yt-playlist-box .yt-playlist-cover { margin-top: 10px; }
+.yt-playlist-cover img, .yt-playlist-cover .yt-card-thumb-empty {
+  position: relative; z-index: 1; width: 100%; height: 100%;
+  object-fit: cover; display: block; border-radius: 12px;
+}
+.yt-playlist-count {
+  position: absolute; z-index: 2; right: 8px; bottom: 8px;
+  display: inline-flex; align-items: center; gap: 5px;
+  background: rgba(0, 0, 0, 0.82); color: #fff;
+  font-size: 12px; font-weight: 600; padding: 3px 8px; border-radius: var(--pill);
+}
+.yt-playlist-box-title {
+  font-size: 14.5px; font-weight: 650; color: var(--text-strong); line-height: 1.3;
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+}
+.yt-playlist-box-sub { font-size: 12.5px; color: var(--muted); }
+.yt-playlist-cover-lg { width: 320px; flex: 0 0 320px; max-width: 100%; }
+.yt-playlist-head { align-items: center; margin-top: 10px; }
+@container (max-width: 760px) { .yt-playlist-cover-lg { flex-basis: 100%; width: 100%; } }
+
+/* History: search over loaded entries, dated groups, remove button. */
+.yt-history-search {
+  display: flex; align-items: center; gap: 9px; max-width: 480px;
+  padding: 0 14px; height: 40px; border-radius: var(--pill);
+  background: var(--card); border: 1px solid var(--line); color: var(--muted);
+}
+.yt-history-search:focus-within { border-color: var(--line-2); color: var(--text-strong); }
+.yt-history-search input {
+  flex: 1; min-width: 0; border: 0; background: none; outline: none;
+  color: var(--text); font: inherit; font-size: 13.5px;
+}
+.yt-history-group { display: flex; flex-direction: column; gap: 14px; }
+.yt-history-group[hidden], .yt-history-item[hidden] { display: none; }
+.yt-history-group-title { font-size: 17px; font-weight: 800; margin: 6px 0 0; color: var(--text-strong); }
+.yt-history-item { position: relative; min-width: 0; }
+.yt-history-remove {
+  position: absolute; top: 8px; right: 8px; z-index: 3;
+  width: 30px; height: 30px; border-radius: 50%; border: 0; cursor: pointer;
+  display: grid; place-items: center; color: #fff;
+  background: rgba(0, 0, 0, 0.72); opacity: 0;
+  transition: opacity var(--fast) var(--ease);
+}
+.yt-history-item:hover .yt-history-remove,
+.yt-history-item:focus-within .yt-history-remove { opacity: 1; }
+.yt-history-remove:hover { background: rgba(0, 0, 0, 0.9); }
+.yt-history-remove:disabled { opacity: 0.5; cursor: default; }
+
+/* Profile: bigger hero, stat boxes, grouped menus. */
+.yt-profile { gap: 16px; }
+.yt-profile-hero { padding: 26px; gap: 20px; }
+.yt-profile-photo { width: 96px; height: 96px; }
+.yt-profile .yt-initial-hero { flex-basis: 96px; width: 96px; height: 96px; font-size: 40px; }
+.yt-profile-name { font-size: 26px; margin: 0; }
+.yt-profile-incognito-note {
+  display: inline-flex; align-items: center; gap: 5px; margin-top: 4px;
+  font-size: 12px; font-weight: 600; color: var(--accent-soft, var(--accent));
+}
+.yt-profile-stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+.yt-profile-stat {
+  display: flex; flex-direction: column; align-items: center; gap: 2px;
+  padding: 16px 8px; border-radius: var(--r-lg); text-decoration: none;
+  background: var(--card); border: 1px solid var(--line); color: var(--text);
+  transition: transform var(--fast) var(--ease), border-color var(--fast) var(--ease);
+}
+.yt-profile-stat:hover { transform: translateY(-2px); border-color: var(--accent-edge); }
+body.reduce-motion .yt-profile-stat { transition: none; }
+body.reduce-motion .yt-profile-stat:hover { transform: none; }
+.yt-profile-stat-num { font-size: 22px; font-weight: 800; color: var(--text-strong); font-variant-numeric: tabular-nums; }
+.yt-profile-stat-label { font-size: 12.5px; color: var(--muted); font-weight: 600; }
+.yt-profile-group { display: flex; flex-direction: column; gap: 8px; }
+.yt-profile-group-title {
+  font-size: 11.5px; font-weight: 700; letter-spacing: 0.4px;
+  text-transform: uppercase; color: var(--faint); padding: 0 2px;
+}
+.yt-profile .yt-profile-menu { margin-top: 0; }
+.yt-profile .yt-profile-toggles { margin-top: 0; }
+@container (max-width: 620px) { .yt-profile-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+.yt-profile .mi-body { flex: 1; }

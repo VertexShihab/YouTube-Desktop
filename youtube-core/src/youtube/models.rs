@@ -74,6 +74,15 @@ pub struct Subtitle {
     pub is_default: bool,
 }
 
+/// Inclusive byte range `[start, end]` inside a stream file, as the
+/// player response's `initRange` / `indexRange` describe them.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ByteRange {
+    pub start: u64,
+    pub end: u64,
+}
+
 /// One way to play the video.
 ///
 /// - `kind: "dash_pair"`: `url` is the video stream, `audioUrl` the audio stream;
@@ -98,6 +107,27 @@ pub struct StreamChoice {
     /// Language code of that track (e.g. `en-US`, `hi`), when known.
     #[serde(default)]
     pub audio_language: Option<String>,
+    /// Video width in px (0 when the response did not say).
+    #[serde(default)]
+    pub width: u32,
+    /// Declared bitrate in bits/s, when known.
+    #[serde(default)]
+    pub bitrate: Option<u64>,
+    /// File size in bytes (`contentLength`), when known.
+    #[serde(default)]
+    pub content_length: Option<u64>,
+    /// Media duration in ms (`approxDurationMs`), when known.
+    #[serde(default)]
+    pub approx_duration_ms: Option<u64>,
+    /// fMP4 initialisation segment (`ftyp`+`moov`) byte range. With
+    /// `index_range` this is what lets the renderer play a
+    /// `dash_pair` video through MSE segment by segment (seamless
+    /// quality switching) instead of swapping the element `src`.
+    #[serde(default)]
+    pub init_range: Option<ByteRange>,
+    /// `sidx` segment-index byte range (segment sizes + durations).
+    #[serde(default)]
+    pub index_range: Option<ByteRange>,
 }
 
 /// One audio track of a video (original, manual dub, AI auto-dub or
@@ -396,6 +426,34 @@ pub struct LibraryPage {
     pub continuation: Option<String>,
 }
 
+/// One dated run of history videos ("Today", "Yesterday", a date…),
+/// as YouTube's history page sections them. Empty title = ungrouped.
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct HistoryGroup {
+    pub title: String,
+    pub videos: Vec<Video>,
+}
+
+/// One library section's page (history / watchLater / liked /
+/// playlists / yourVideos), loaded on its own so the section page can
+/// page through its continuation instead of the all-sections fetch.
+/// `groups` is history-only; `remove_tokens` maps a history video id
+/// to the feedback token YouTube gave for removing it (only present
+/// when the response carried one — no token, no remove control).
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct LibrarySectionPage {
+    pub section: String,
+    pub videos: Vec<Video>,
+    pub playlists: Vec<Playlist>,
+    #[serde(default)]
+    pub groups: Vec<HistoryGroup>,
+    #[serde(default)]
+    pub remove_tokens: std::collections::HashMap<String, String>,
+    pub continuation: Option<String>,
+}
+
 /// A channel page.
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 #[serde(rename_all = "camelCase")]
@@ -525,6 +583,99 @@ pub struct SubscriptionsExport {
 pub struct SubscriptionsImport {
     pub subscribed: u32,
     pub failed_channel_ids: Vec<String>,
+}
+
+/// One Short in the Shorts player feed. Counts are YouTube's own
+/// display text ("342K", "1,086") when the reel overlay gave them;
+/// empty means not offered, never invented. `subscribed` is `None`
+/// when the overlay did not say. `search_query` is the overlay's
+/// suggested-search chip text ("" when none was served).
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ShortItem {
+    pub id: String,
+    pub title: String,
+    pub channel_id: String,
+    pub channel_name: String,
+    pub channel_handle: String,
+    pub thumbnails: Vec<Thumbnail>,
+    pub channel_thumbnails: Vec<Thumbnail>,
+    pub view_count: Option<u64>,
+    pub like_count: String,
+    pub comment_count: String,
+    #[serde(default)]
+    pub subscribed: Option<bool>,
+    #[serde(default)]
+    pub search_query: String,
+    /// Comments continuation from the reel overlay, when served.
+    #[serde(default)]
+    pub comments_continuation: Option<String>,
+}
+
+/// One page of the Shorts feed; `continuation` is the opaque
+/// sequence token for the next `reel/reel_watch_sequence` batch.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ShortsFeed {
+    pub items: Vec<ShortItem>,
+    pub continuation: Option<String>,
+}
+
+/// The served `modifyChannelNotificationPreferenceEndpoint.params`
+/// per bell level. These are minted by YouTube per channel/level;
+/// the app only sends back the one it was served, never builds one.
+/// Empty string = that level was not offered for this channel.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct NotificationParams {
+    pub all: String,
+    pub personalized: String,
+    pub none: String,
+}
+
+/// One channel the account subscribes to, as the Subscriptions page
+/// shows it. `notification_level` is `"all"` / `"personalized"` /
+/// `"none"` when YouTube reported the bell state, else `None`.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SubscribedChannel {
+    pub id: String,
+    pub title: String,
+    pub handle: String,
+    pub thumbnails: Vec<Thumbnail>,
+    pub subscribers: String,
+    #[serde(default)]
+    pub notification_level: Option<String>,
+    #[serde(default)]
+    pub notification_params: NotificationParams,
+}
+
+/// One page of subscribed channels (`FEchannels`).
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SubscribedChannelsPage {
+    pub channels: Vec<SubscribedChannel>,
+    pub continuation: Option<String>,
+}
+
+/// One page of subscription videos (`FEsubscriptions`).
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SubscriptionsFeed {
+    pub videos: Vec<Video>,
+    pub continuation: Option<String>,
+}
+
+/// Result of a bell-level write. `verified` is true only when
+/// YouTube's reply carried a bell standing at the level asked for;
+/// false means the write was accepted but the reply did not confirm
+/// the level, so the UI must not claim more than "sent".
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct NotificationPreferenceResult {
+    pub channel_id: String,
+    pub level: String,
+    pub verified: bool,
 }
 
 /// One offline download.

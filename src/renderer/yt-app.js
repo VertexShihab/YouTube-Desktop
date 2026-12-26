@@ -9,8 +9,9 @@
 //   #/                 Home feed
 //   #/search/<query>   Search results
 //   #/watch/<id>?t=&list=  Watch page (AniFam chrome, mini on leave)
-//   #/shorts           Shorts portrait grid
-//   #/subscriptions    Subscriptions feed
+//   #/shorts[/<id>]    Shorts snap player (seedless, or seeded by a Short)
+//   #/subscriptions    Channel row + subscription videos feed
+//   #/subscriptions/channels  All subscribed channels (See all)
 //   #/library?tab=     Library (history/playlists/liked/watchLater/yourVideos)
 //   #/history          History
 //   #/playlist/<id>    A playlist (Play all)
@@ -60,6 +61,8 @@ const loadSearch = () => import("./yt-search.js");
 const loadWatch = () => import("./yt-watch.js");
 const loadLibrary = () => import("./yt-library.js");
 const loadDownloads = () => import("./yt-downloads.js");
+const loadShorts = () => import("./yt-shorts.js");
+const loadSubscriptions = () => import("./yt-subscriptions.js");
 const loadChannel = () => import("./yt-channel.js");
 const loadProfile = () => import("./yt-profile.js");
 let settingsMod = null;
@@ -406,13 +409,15 @@ async function routeInner(opts = {}) {
     if (!isCurrent()) return;
     await mountSearch(view, arg, { youtube: api });
   } else if (page === "subscriptions") {
-    const { mountSubscriptions } = await loadLibrary();
+    const { mountSubscriptionsPage, mountAllChannels } = await loadSubscriptions();
     if (!isCurrent()) return;
-    await mountSubscriptions(view, { youtube: api, onSignIn: doSignIn, onSave });
+    cleanup = arg === "channels"
+      ? await mountAllChannels(view, { youtube: api, onSignIn: doSignIn, onSave })
+      : await mountSubscriptionsPage(view, { youtube: api, onSignIn: doSignIn, onSave });
   } else if (page === "library") {
     const { mountLibrary } = await loadLibrary();
     if (!isCurrent()) return;
-    await mountLibrary(view, { youtube: api, onSignIn: doSignIn, onSave }, params.get("tab") || "history");
+    await mountLibrary(view, { youtube: api, onSignIn: doSignIn, onSave }, params.get("tab") || "");
   } else if (page === "history") {
     const { mountHistory } = await loadLibrary();
     if (!isCurrent()) return;
@@ -449,9 +454,9 @@ async function routeInner(opts = {}) {
     if (!isCurrent()) return;
     await mountProfile(view, { youtube: api, onSignIn: doSignIn, onSignOut: () => refreshStatus(), onSwitchChannel: () => refreshStatus(), onIncognitoToggle: () => { paintIncognito(); clearHomeSession(); } });
   } else if (page === "shorts") {
-    const { mountShorts } = await loadLibrary();
+    const { mountShortsPlayer } = await loadShorts();
     if (!isCurrent()) return;
-    await mountShorts(view, { youtube: api });
+    cleanup = await mountShortsPlayer(view, { youtube: api, seedId: arg || "" });
   } else {
     cleanup = await mountHome(view, {
       youtube: api,
@@ -491,6 +496,8 @@ function scheduleWarm() {
     loadWatch().catch(() => {});
     loadLibrary().catch(() => {});
     loadSearch().catch(() => {});
+    loadShorts().catch(() => {});
+    loadSubscriptions().catch(() => {});
     idle(() => {
       loadSettingsMod().catch(() => {});
       loadDownloads().catch(() => {});
@@ -903,6 +910,17 @@ paintIncognito();
 if (getPref(PREF_KEYS.autostart)) window.desktop?.setAutostart?.(true).catch(() => {});
 if (getPref(PREF_KEYS.closeToTray)) window.desktop?.setCloseToTray?.(true).catch(() => {});
 wireShell();
+/* Any Short card (home shelf, channel Shorts tab, search) opens the
+   Shorts snap player seeded with that Short, not the watch page.
+   The card's own menu button keeps its menu. */
+document.addEventListener("click", (e) => {
+  const card = e.target.closest?.("a.yt-short-card");
+  if (!card || e.target.closest("[data-card-menu]")) return;
+  const id = card.dataset.videoId;
+  if (!id) return;
+  e.preventDefault();
+  location.hash = `#/shorts/${encodeURIComponent(id)}`;
+});
 wireDownloadEvents();
 wireScrollBlur();
 refreshStatus();

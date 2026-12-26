@@ -1,0 +1,124 @@
+// Node tests for yt-shorts.js pure helpers + slide rendering.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+
+globalThis.localStorage = { getItem: () => null, setItem: () => {}, removeItem: () => {} };
+globalThis.window = { matchMedia: () => ({ matches: false, addEventListener: () => {} }) };
+globalThis.document = {
+  documentElement: { dataset: {}, classList: { add: () => {}, remove: () => {}, contains: () => false }, style: { setProperty: () => {}, removeProperty: () => {} }, setAttribute: () => {}, removeAttribute: () => {} },
+  body: { classList: { toggle: () => {}, contains: () => false } },
+};
+const shorts = await import("./yt-shorts.js");
+
+test("formatCountLabel groups small, compacts large, passes served text", () => {
+  assert.equal(shorts.formatCountLabel(1086), "1,086");
+  assert.equal(shorts.formatCountLabel(342000), "342K");
+  assert.equal(shorts.formatCountLabel(1200000), "1.2M");
+  assert.equal(shorts.formatCountLabel("342K"), "342K");
+  assert.equal(shorts.formatCountLabel(""), "");
+  assert.equal(shorts.formatCountLabel(null), "");
+});
+
+test("searchChipFor prefers the served query, else title search", () => {
+  assert.deepEqual(
+    shorts.searchChipFor({ searchQuery: "iron man 2 arc reactor scene", title: "Tony" }),
+    { query: "iron man 2 arc reactor scene", label: 'Search "iron man 2 arc reactor scene"', served: true }
+  );
+  const derived = shorts.searchChipFor({ title: '"Tony\'s greatest Creation" #ironman #tony' });
+  assert.equal(derived.served, false);
+  assert.ok(!derived.query.includes("#"));
+  assert.equal(shorts.searchChipFor({ title: "" }), null);
+});
+
+test("pickShortStream targets 720p portrait, progressive wins ties", () => {
+  const streams = [
+    { kind: "dash_pair", url: "d1920", height: 1920 },
+    { kind: "dash_pair", url: "d1280", height: 1280 },
+    { kind: "progressive", url: "p640", height: 640 },
+    { kind: "hls", url: "h", height: 1280 },
+  ];
+  assert.equal(shorts.pickShortStream(streams).url, "d1280");
+  assert.equal(
+    shorts.pickShortStream([...streams, { kind: "progressive", url: "p1280", height: 1280 }]).url,
+    "p1280"
+  );
+  assert.equal(shorts.pickShortStream([{ kind: "dash_pair", url: "big", height: 1920 }]).url, "big");
+  assert.equal(shorts.pickShortStream([]), null);
+  assert.equal(shorts.pickShortStream([{ kind: "progressive", url: "", height: 640 }]), null);
+});
+
+test("mergeShortDetail fills from overlay then watch, never invents", () => {
+  const merged = shorts.mergeShortDetail(
+    { id: "s1" },
+    { id: "s1", channelHandle: "@chan", likeCount: "342K", subscribed: false, searchQuery: "q" },
+    {
+      details: { title: "Title", channelId: "UC1", channelName: "Chan", likeCount: 999, viewCount: 5000 },
+      commentsContinuation: "CMT",
+    }
+  );
+  assert.equal(merged.title, "Title");
+  assert.equal(merged.channelHandle, "@chan");
+  assert.equal(merged.likeCount, "342K"); // served label beats raw number
+  assert.equal(merged.subscribed, false);
+  assert.equal(merged.commentsContinuation, "CMT");
+  const bare = shorts.mergeShortDetail({ id: "s2" }, null, null);
+  assert.equal(bare.subscribed, null);
+  assert.equal(bare.likeCount, "");
+});
+
+test("dedupeAppend drops repeats and id-less items", () => {
+  const added = shorts.dedupeAppend(
+    [{ id: "a" }],
+    [{ id: "a" }, { id: "b" }, { id: "" }, { videoId: "c" }, { id: "b" }]
+  );
+  assert.deepEqual(added.map((x) => x.id), ["b", "c"]);
+});
+
+test("indexForKey snaps and clamps", () => {
+  assert.equal(shorts.indexForKey("ArrowDown", 0, 5), 1);
+  assert.equal(shorts.indexForKey("ArrowDown", 4, 5), 4);
+  assert.equal(shorts.indexForKey("ArrowUp", 0, 5), 0);
+  assert.equal(shorts.indexForKey("k", 3, 5), 2);
+  assert.equal(shorts.indexForKey("x", 3, 5), null);
+  assert.equal(shorts.indexForKey("ArrowDown", 0, 0), null);
+});
+
+test("renderShortSlide has rail counts, channel, subscribe, chip, progress", () => {
+  const html = shorts.renderShortSlide({
+    id: "s1",
+    title: "Tony's greatest Creation",
+    channelId: "UC9",
+    channelHandle: "@IndxKhaleesi",
+    channelName: "Khaleesi Clips",
+    likeCount: "342K",
+    commentCount: "1,086",
+    searchQuery: "iron man 2 arc reactor scene",
+    subscribed: false,
+    thumbnails: [{ url: "https://i.ytimg.com/vi/s1/oardefault.jpg", width: 405, height: 720 }],
+  }, { active: true });
+  assert.ok(html.includes("yt-short-slide active"));
+  assert.ok(html.includes('data-short-action="like"'));
+  assert.ok(html.includes("342K"));
+  assert.ok(html.includes('data-short-action="dislike"'));
+  assert.ok(html.includes('data-short-action="comments"'));
+  assert.ok(html.includes("1,086"));
+  assert.ok(html.includes('data-short-action="save"'));
+  assert.ok(html.includes('data-short-action="share"'));
+  assert.ok(html.includes("@IndxKhaleesi"));
+  assert.ok(html.includes('href="#/channel/UC9"'));
+  assert.ok(html.includes(">Subscribe</button>"));
+  assert.ok(html.includes("Search &quot;iron man 2 arc reactor scene&quot;"));
+  assert.ok(html.includes("data-short-progress"));
+  assert.ok(html.includes('data-short-action="mute"'));
+  assert.ok(html.includes("loop"));
+  // No emoji anywhere in the slide.
+  assert.ok(!/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/u.test(html));
+});
+
+test("renderShortsPlayer shell has feed, nav and comments panel", () => {
+  const html = shorts.renderShortsPlayer([{ id: "a", title: "A" }, { id: "b", title: "B" }]);
+  assert.ok(html.includes("yt-shorts-feed"));
+  assert.equal((html.match(/yt-short-slide/g) || []).length >= 2, true);
+  assert.ok(html.includes('data-shorts-nav="next"'));
+  assert.ok(html.includes("yt-shorts-comments"));
+});

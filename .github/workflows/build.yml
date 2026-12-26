@@ -42,7 +42,7 @@ jobs:
         run: cargo test --workspace
 
       - name: Run renderer tests
-        run: node --test src/renderer/yt-cache.test.mjs src/renderer/yt-bridge.test.mjs src/renderer/yt-chrome.test.mjs src/renderer/yt-downloads.test.mjs src/renderer/yt-home.test.mjs src/renderer/yt-library.test.mjs src/renderer/yt-player.test.mjs src/renderer/yt-shell.test.mjs src/renderer/yt-state.test.mjs src/renderer/yt-watch.test.mjs
+        run: node --test src/renderer/yt-cache.test.mjs src/renderer/yt-bridge.test.mjs src/renderer/yt-chrome.test.mjs src/renderer/yt-downloads.test.mjs src/renderer/yt-home.test.mjs src/renderer/yt-library.test.mjs src/renderer/yt-mse.test.mjs src/renderer/yt-player.test.mjs src/renderer/yt-shell.test.mjs src/renderer/yt-shorts.test.mjs src/renderer/yt-state.test.mjs src/renderer/yt-subscriptions.test.mjs src/renderer/yt-watch.test.mjs
 
       - name: Install Tauri CLI (prebuilt)
         # Prebuilt binary from the official tauri-apps/tauri release;
@@ -65,33 +65,38 @@ jobs:
         with:
           name: YouTube ${{ github.ref_name }}
           body: |
-            ## What's new in 1.2.1
-            - Shorts thumbnails load again: the backend now
-              parses every Shorts thumbnail shape YouTube sends,
-              falls back to the video's ytimg thumbnail when one
-              is missing, and retries the next size if an image
-              fails. The first row loads eagerly.
-            - Shorts cards are smaller and denser, YouTube-style:
-              7 across at 1920 wide (was 5), on the home shelf,
-              the Shorts page and channel Shorts tabs alike.
-            - Opening a video paints instantly: poster, spinner,
-              title and channel show on click instead of a stuck
-              skeleton, and if the watch data does not arrive in
-              45 seconds you get an error with Retry.
-            - Playback starts faster with less buffering: streams
-              go through the local proxy first, playback starts
-              at 720p (straight to 1080p on a fast connection,
-              no mid-play quality swap), quality steps down on
-              its own if the connection stalls, and audio sync
-              no longer flushes the buffer with repeated seeks.
+            ## What's new in 1.3.0
+            - Quality changes no longer restart the video. Like
+              YouTube, playback keeps going and the upcoming
+              segments arrive at the new quality; position and
+              audio are untouched. When segment data is missing
+              the player falls back to the old source swap.
+            - Shorts cards are 7 across at 1920 wide, and the
+              home feed runs 3-4 rows of videos, one row of
+              Shorts, then repeats with no empty gaps.
+            - Continue watching is a single row with See more.
+            - New Shorts player: sidebar Shorts and any Shorts
+              card open the portrait player with like, comments,
+              save and share on the right rail; scroll for the
+              next Short, unlimited.
+            - Subscriptions shows a channel row on top with
+              See all for every channel; each channel has a
+              menu for notification level and unsubscribe.
+              The subscription video feed stays below.
+            - Library is dedicated boxes (History, Watch later,
+              Playlists, Liked, Your videos); opening one loads
+              its videos as you scroll. Playlists are boxes too.
+            - Profile and History pages are rebuilt: profile
+              hero with stats, history grouped by date with
+              search and infinite scroll.
 
             ## Honest notes
             - Sign-in uses YouTube's unofficial web API. It may
               break when YouTube changes it, and Google may ask
               you to sign in again.
-            - Thumbnail loading, Shorts card size, watch loading
-              and real-network buffering still need testing on a
-              real PC.
+            - Seamless quality switching, the Shorts feed,
+              bell/unsubscribe and library continuations still
+              need testing on a real PC and network.
             - The installers are unsigned, so Windows SmartScreen
               may warn on first run. Choose "More info" then
               "Run anyway" if you trust this build.

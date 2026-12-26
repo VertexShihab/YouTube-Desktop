@@ -84,7 +84,14 @@
       unlikeComment: fail,
       replies: fail,
       subscriptions: fail,
+      subscriptionsFeed: fail,
+      subscribedChannels: fail,
+      subscriptionNotification: fail,
+      shortsFeed: fail,
+      shortsItem: fail,
       library: fail,
+      librarySection: fail,
+      removeFromHistory: fail,
       playlist: fail,
       playlists: fail,
       createPlaylist: fail,
@@ -508,6 +515,70 @@
         opts
       );
     },
+    // One page of subscription videos: { videos, continuation }.
+    // First page also refreshes the offline disk copy.
+    subscriptionsFeed: function (continuation, opts) {
+      return cachedRead(
+        "subscriptions:feed|" + (continuation || ""),
+        function () {
+          return invoke("yt_subscriptions_feed", { continuation: continuation || null }).then(function (page) {
+            if (!continuation && page && Array.isArray(page.videos)) {
+              cacheOrNull().then(function (cache) {
+                if (cache && !incognitoOn() && cache.trimSubscriptionsForDisk) {
+                  try {
+                    cache.writeDiskCache(diskStore(), cache.SUBSCRIPTIONS_DISK_KEY,
+                      cache.trimSubscriptionsForDisk(page.videos));
+                  } catch (e) { /* ignore */ }
+                }
+              });
+            }
+            return page;
+          });
+        },
+        continuation
+          ? { freshMs: 300000, maxStaleMs: 300000 }
+          : { freshMs: 60000, maxStaleMs: 600000 },
+        opts
+      );
+    },
+    // Subscribed channels with bell state: { channels: [{ id, title,
+    // handle, thumbnails, subscribers, notificationLevel,
+    // notificationParams }], continuation }.
+    subscribedChannels: function (continuation, opts) {
+      return cachedRead(
+        "subscriptions:channels|" + (continuation || ""),
+        function () {
+          return invoke("yt_subscribed_channels", { continuation: continuation || null });
+        },
+        continuation
+          ? { freshMs: 300000, maxStaleMs: 300000 }
+          : { freshMs: 60000, maxStaleMs: 600000 },
+        opts
+      );
+    },
+    // Bell level write with the params YouTube served for that
+    // channel/level. Resolves { channelId, level, verified }.
+    subscriptionNotification: function (channelId, level, params) {
+      return invoke("yt_subscription_notification", {
+        channelId: channelId, level: level, params: params || ""
+      }).then(function (result) {
+        invalidatePrefixes(["subscriptions"]);
+        return result;
+      });
+    },
+    // Shorts player feed: seedless (both null), seeded by a clicked
+    // Short, or the next sequence batch. Never cached — a sequence
+    // is a live, personalised stream, not a page.
+    shortsFeed: function (seedVideoId, continuation) {
+      return invoke("yt_shorts_feed", {
+        seedVideoId: seedVideoId || null, continuation: continuation || null
+      });
+    },
+    // Overlay detail for one Short (handle, counts, subscribe state,
+    // search chip, comments token). Best-effort in the player.
+    shortsItem: function (videoId) {
+      return invoke("yt_shorts_item", { videoId: videoId });
+    },
     library: function (opts) {
       return cachedRead(
         "library",
@@ -527,6 +598,30 @@
         { freshMs: 45000, maxStaleMs: 600000 },
         opts
       );
+    },
+    // One library section's page: { section, videos, playlists,
+    // groups (history), removeTokens (history), continuation }.
+    // First page cached like library(); continuation pages are
+    // immutable enough to cache longer, same as playlist pages.
+    librarySection: function (section, continuation, opts) {
+      return cachedRead(
+        "library:section:" + section + "|" + (continuation || ""),
+        function () {
+          return invoke("yt_library_section", { section: section, continuation: continuation || null });
+        },
+        continuation
+          ? { freshMs: 300000, maxStaleMs: 300000 }
+          : { freshMs: 45000, maxStaleMs: 600000 },
+        opts
+      );
+    },
+    // Remove one history entry by its feedback token (only offered
+    // when the history page parsed one for that video).
+    removeFromHistory: function (feedbackToken) {
+      return invoke("yt_history_remove", { feedbackToken: feedbackToken }).then(function (r) {
+        invalidatePrefixes(["library", "history"]);
+        return r;
+      });
     },
     playlist: function (playlistId, continuation, opts) {
       return cachedRead(

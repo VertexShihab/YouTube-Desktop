@@ -33,6 +33,7 @@ pub mod proxy;
 pub mod sanitize;
 pub mod search;
 pub mod session;
+pub mod shorts;
 pub mod sponsorblock;
 pub mod subscriptions;
 pub mod watch;

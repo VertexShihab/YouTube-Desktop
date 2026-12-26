@@ -30,20 +30,31 @@ test("renderVideoLine has link, title, channel, duration", () => {
   assert.ok(html.includes("1:05"));
 });
 
-test("renderLibraryPage tabs switch bodies", () => {
+test("renderLibraryPage opens on category boxes, a tab opens its section", () => {
   const lib = {
-    history: [{ id: "h1", title: "Watched" }],
+    history: [{ id: "h1", title: "Watched", thumbnails: [{ url: "https://i/h.jpg", width: 360, height: 202 }] }],
     playlists: [{ id: "PL1", title: "List", videoCount: 2, thumbnails: [] }],
     liked: [],
     watchLater: [{ id: "w1", title: "Saved One" }],
     yourVideos: [],
   };
+  const boxes = library.renderLibraryPage(lib);
+  for (const key of ["history", "watchLater", "playlists", "liked", "yourVideos"]) {
+    assert.ok(boxes.includes(`data-library-section="${key}"`), key);
+    assert.ok(boxes.includes(`href="#/library?tab=${key}"`), key);
+  }
+  assert.ok(boxes.includes("yt-cat-box-grid"));
+  assert.ok(boxes.includes("1 video · Videos you watched"));
+  assert.ok(boxes.includes("1 playlist · Created and saved playlists"));
+  assert.ok(!boxes.includes("Watched"), "boxes do not dump section videos");
   const history = library.renderLibraryPage(lib, "history");
   assert.ok(history.includes("Watched"));
-  assert.ok(history.includes('href="#/library?tab=playlists"'));
+  assert.ok(history.includes('href="#/library"'), "back to boxes");
   assert.ok(!history.includes("Saved One"));
   const playlists = library.renderLibraryPage(lib, "playlists");
   assert.ok(playlists.includes('href="#/playlist/PL1"'));
+  assert.ok(playlists.includes("yt-playlist-box"));
+  assert.ok(playlists.includes("2 videos"));
   const liked = library.renderLibraryPage(lib, "liked");
   assert.ok(liked.includes("No liked videos yet"));
   const later = library.renderLibraryPage(lib, "watchLater");
@@ -51,6 +62,88 @@ test("renderLibraryPage tabs switch bodies", () => {
   const yours = library.renderLibraryPage(lib, "yourVideos");
   assert.ok(yours.includes("No videos of your own"));
   assert.ok(library.libraryVideoCount({ history: [1, 2], liked: [1], watchLater: [], yourVideos: [1] }) === 4);
+});
+
+test("renderPlaylistBox has cover, count and title", () => {
+  const html = library.renderPlaylistBox({
+    id: "PL9", title: "Road <Trip>", videoCount: 12, author: "Me",
+    thumbnails: [{ url: "https://i/pl.jpg", width: 720, height: 404 }],
+  });
+  assert.ok(html.includes('href="#/playlist/PL9"'));
+  assert.ok(html.includes("https://i/pl.jpg"));
+  assert.ok(html.includes("12 videos"));
+  assert.ok(html.includes("Road &lt;Trip&gt;"));
+  assert.ok(html.includes("Me · 12 videos"));
+});
+
+test("history page groups, search data and remove only with a token", () => {
+  const page = {
+    groups: [
+      { title: "Today", videos: [{ id: "h1", title: "Alpha Song", channelName: "Chan A" }] },
+      { title: "Yesterday", videos: [{ id: "h2", title: "Beta Talk", channelName: "Chan B" }] },
+    ],
+    removeTokens: { h1: "TOK1" },
+    continuation: "NEXT",
+  };
+  const html = library.renderHistoryPage(page);
+  assert.ok(html.includes("Today"));
+  assert.ok(html.includes("Yesterday"));
+  assert.ok(html.includes('id="yt-history-search"'));
+  assert.ok(html.includes("Search loaded history"));
+  assert.ok(html.includes('data-remove-history="h1"'));
+  assert.ok(html.includes('data-feedback-token="TOK1"'));
+  assert.ok(!html.includes('data-remove-history="h2"'), "no token, no remove control");
+  assert.ok(html.includes('id="yt-section-sentinel"'));
+  assert.ok(html.includes('id="yt-section-more"'));
+  const filtered = library.filterHistoryGroups(page.groups, "beta");
+  assert.equal(filtered.length, 1);
+  assert.equal(filtered[0].videos[0].id, "h2");
+  assert.equal(library.filterHistoryGroups(page.groups, "").length, 2);
+  const merged = library.mergeHistoryGroups(page.groups, [
+    { title: "Yesterday", videos: [{ id: "h2", title: "Beta Talk" }, { id: "h3", title: "Gamma" }] },
+    { title: "Last week", videos: [{ id: "h4", title: "Delta" }] },
+  ]);
+  assert.deepEqual(merged.map((g) => [g.title, g.videos.map((v) => v.id)]), [
+    ["Today", ["h1"]],
+    ["Yesterday", ["h2", "h3"]],
+    ["Last week", ["h4"]],
+  ]);
+});
+
+test("createPager dedupes, ends, and keeps the token after an error", async () => {
+  const pages = {
+    T1: { videos: [{ id: "a" }, { id: "b" }], continuation: "T2" },
+    T2: { videos: [{ id: "b" }, { id: "c" }], continuation: null },
+  };
+  const pager = library.createPager({
+    continuation: "T1",
+    seenIds: ["a"],
+    fetchPage: async (t) => pages[t],
+    itemsOf: (p) => p.videos,
+  });
+  assert.equal(pager.hasMore, true);
+  const first = await pager.loadNext();
+  assert.deepEqual(first.items.map((v) => v.id), ["b"]);
+  assert.equal(first.done, false);
+  const second = await pager.loadNext();
+  assert.deepEqual(second.items.map((v) => v.id), ["c"]);
+  assert.equal(second.done, true);
+  assert.equal(pager.hasMore, false);
+
+  let calls = 0;
+  const flaky = library.createPager({
+    continuation: "T1",
+    fetchPage: async () => {
+      calls++;
+      if (calls === 1) throw new Error("boom");
+      return { videos: [{ id: "x" }], continuation: null };
+    },
+    itemsOf: (p) => p.videos,
+  });
+  await assert.rejects(() => flaky.loadNext(), /boom/);
+  assert.equal(flaky.continuation, "T1", "token kept for retry");
+  const retried = await flaky.loadNext();
+  assert.deepEqual(retried.items.map((v) => v.id), ["x"]);
 });
 
 test("renderPlaylistPage lists videos and load more", () => {
@@ -208,13 +301,16 @@ test("renderProfilePage shows account photo, handle and channel switch", async (
       { name: "Shihab", handle: "@shihab", hasChannel: true, pageId: null, selected: true },
       { name: "Brand", handle: "@brand", hasChannel: true, pageId: "PAGE1", selected: false },
     ],
-  }, { history: 3 });
+  }, { history: 3, watchLater: 2, playlists: 1, liked: 4 });
   assert.ok(html.includes("yt-profile-photo"));
   assert.ok(html.includes("https://yt3/me.jpg"));
   assert.ok(html.includes("@shihab · s@example.com"));
   assert.ok(html.includes("Switch channel"));
   assert.ok(html.includes("Current channel"));
   assert.ok(html.includes('data-switch-channel="1"'));
+  assert.ok(html.includes("yt-profile-stats"));
+  assert.ok(html.includes("Your library"));
+  assert.ok(html.includes('href="#/library?tab=yourVideos"'));
 });
 
 test("renderShortsPage uses portrait short cards with views", () => {
