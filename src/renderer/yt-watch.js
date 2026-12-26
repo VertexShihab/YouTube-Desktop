@@ -119,9 +119,27 @@ export function linkifyDescription(text) {
   return out;
 }
 
+/**
+ * Description text with playlist boilerplate lines dropped: a bare
+ * "Playlist" / "Playlist..." header, or a "Playlist: <url>" line
+ * (optionally bulleted, "Full playlist:" counts too) is upload
+ * boilerplate, not description. A line that says anything more
+ * ("Playlist of my favourites: ...") is the creator's and stays.
+ * Blank runs left behind collapse to one.
+ */
+export function cleanDescription(description) {
+  const junk = /^\s*[▶►•·\-–—*]*\s*(?:full\s+)?playlist\s*(?:\.\.\.|…)?\s*[:\-–—]?\s*(?:https?:\/\/\S+)?\s*\.?\s*$/i;
+  return String(description || "")
+    .split(/\r?\n/)
+    .filter((line) => !junk.test(line))
+    .join("\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
 /** The description panel (AniFam wp-panel, expandable). */
 export function renderWatchDescription(description) {
-  const text = description || "";
+  const text = cleanDescription(description);
   if (!text) return "";
   return (
     `<div class="wp-panel yt-description" id="yt-description">` +
@@ -394,17 +412,27 @@ export function posterForMeta(meta, videoId) {
     : "";
 }
 
-/** Poster + spinner + stage label filling the player slot. */
+/**
+ * Poster + spinner + stage label filling the player slot. With
+ * `stage: null` the overlay is poster only: once the full page is
+ * painted the player chrome attaches over the slot with its own
+ * loading title card (spinner + "LOADING VIDEO…"), and a second
+ * spinner/stage here doubled the indicator.
+ */
 export function renderWatchLoadOverlay(meta, videoId, stage = "Loading video…") {
   const poster = posterForMeta(meta, videoId);
   return (
-    `<div class="yt-watch-load" id="yt-watch-loading" role="status" aria-live="polite">` +
+    `<div class="yt-watch-load" id="yt-watch-loading"` +
+    (stage ? ` role="status" aria-live="polite"` : ` aria-hidden="true"`) + `>` +
     (poster ? `<img class="yt-watch-load-poster" src="${escapeHtml(poster)}" alt="" fetchpriority="high" decoding="async" />` : "") +
     `<div class="yt-watch-load-shade"></div>` +
-    `<div class="yt-watch-load-center">` +
-    `<span class="yt-watch-spinner" aria-hidden="true"></span>` +
-    `<span class="yt-watch-stage" id="yt-watch-stage">${escapeHtml(stage)}</span>` +
-    `</div></div>`
+    (stage
+      ? `<div class="yt-watch-load-center">` +
+        `<span class="yt-watch-spinner" aria-hidden="true"></span>` +
+        `<span class="yt-watch-stage" id="yt-watch-stage">${escapeHtml(stage)}</span>` +
+        `</div>`
+      : "") +
+    `</div>`
   );
 }
 
@@ -702,9 +730,10 @@ export async function mountWatch(root, videoId, deps = {}) {
     `<div class="wp-mini-copy"><strong>${escapeHtml(details.title || "")}</strong>` +
     `<span>Playing in the mini player</span>` +
     `<button type="button" class="wp-pill on" id="yt-mini-restore">Back to player</button></div></div>` +
-    // Poster + spinner stay over the slot until the player session
-    // attaches; title/up-next/comments are already painted around it.
-    renderWatchLoadOverlay(details, videoId, "Starting player…") +
+    // Poster only over the slot until the player session attaches:
+    // the chrome's loading title card is the one spinner + stage
+    // label from here on. Title/up-next/comments paint around it.
+    renderWatchLoadOverlay(details, videoId, null) +
     `</div>` +
     renderWatchHeader(details) +
     renderWatchDescription(details.description) +
@@ -800,14 +829,15 @@ export async function mountWatch(root, videoId, deps = {}) {
   if (openError) {
     if (loadOverlay) {
       loadOverlay.classList.add("yt-watch-load-failed");
+      loadOverlay.removeAttribute("aria-hidden");
       loadOverlay.setAttribute("role", "alert");
+      const card =
+        `<div class="yt-watch-error-card"><strong>Couldn't start the player</strong>` +
+        `<span>${escapeHtml(openError.message || String(openError))}</span>` +
+        `<button type="button" class="wp-pill on" id="yt-watch-retry">Retry</button></div>`;
       const center = loadOverlay.querySelector(".yt-watch-load-center");
-      if (center) {
-        center.outerHTML =
-          `<div class="yt-watch-error-card"><strong>Couldn't start the player</strong>` +
-          `<span>${escapeHtml(openError.message || String(openError))}</span>` +
-          `<button type="button" class="wp-pill on" id="yt-watch-retry">Retry</button></div>`;
-      }
+      if (center) center.outerHTML = card;
+      else loadOverlay.insertAdjacentHTML("beforeend", card);
       root.querySelector("#yt-watch-retry")?.addEventListener("click", (ev) => {
         ev.currentTarget.disabled = true;
         invalidateWatchEntry(api, videoId);
@@ -898,7 +928,7 @@ export async function mountWatch(root, videoId, deps = {}) {
   const descToggle = root.querySelector("#yt-description-toggle");
   if (desc && descToggle) {
     const text = desc.querySelector(".yt-description-text");
-    if ((details.description || "").length < 220) descToggle.hidden = true;
+    if (cleanDescription(details.description).length < 220) descToggle.hidden = true;
     descToggle.addEventListener("click", () => {
       const open = desc.classList.toggle("open");
       descToggle.textContent = open ? "Show less" : "Show more";

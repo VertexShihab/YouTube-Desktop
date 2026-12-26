@@ -82,7 +82,7 @@ test("watch header pills and up next head", () => {
     assert.ok(html.includes(`id="${id}"`), id);
   }
   assert.ok(html.includes("wp-pill"));
-  assert.ok(html.includes("2,500"));
+  assert.ok(html.includes("2.5K"));
   const head = watch.renderUpNextHead(true);
   assert.ok(head.includes("Up next"));
   assert.ok(head.includes('aria-checked="true"'));

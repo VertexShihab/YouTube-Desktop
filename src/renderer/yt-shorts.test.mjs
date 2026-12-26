@@ -3,12 +3,19 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 
 globalThis.localStorage = { getItem: () => null, setItem: () => {}, removeItem: () => {} };
-globalThis.window = { matchMedia: () => ({ matches: false, addEventListener: () => {} }) };
+const audioEvents = [];
+globalThis.window = {
+  matchMedia: () => ({ matches: false, addEventListener: () => {} }),
+  addEventListener: () => {},
+  removeEventListener: () => {},
+  dispatchEvent: (e) => { audioEvents.push(e); return true; },
+};
 globalThis.document = {
   documentElement: { dataset: {}, classList: { add: () => {}, remove: () => {}, contains: () => false }, style: { setProperty: () => {}, removeProperty: () => {} }, setAttribute: () => {}, removeAttribute: () => {} },
   body: { classList: { toggle: () => {}, contains: () => false } },
 };
 const shorts = await import("./yt-shorts.js");
+const chrome = await import("./yt-chrome.js");
 
 test("formatCountLabel groups small, compacts large, passes served text", () => {
   assert.equal(shorts.formatCountLabel(1086), "1,086");
@@ -96,7 +103,7 @@ test("renderShortSlide has rail counts, channel, subscribe, chip, progress", () 
     subscribed: false,
     thumbnails: [{ url: "https://i.ytimg.com/vi/s1/oardefault.jpg", width: 405, height: 720 }],
   }, { active: true });
-  assert.ok(html.includes("yt-short-slide active"));
+  assert.ok(html.includes("yt-short-slide loading active"));
   assert.ok(html.includes('data-short-action="like"'));
   assert.ok(html.includes("342K"));
   assert.ok(html.includes('data-short-action="dislike"'));
@@ -121,4 +128,42 @@ test("renderShortsPlayer shell has feed, nav and comments panel", () => {
   assert.equal((html.match(/yt-short-slide/g) || []).length >= 2, true);
   assert.ok(html.includes('data-shorts-nav="next"'));
   assert.ok(html.includes("yt-shorts-comments"));
+});
+
+test("slide paints poster + spinner in loading state, never black", () => {
+  const html = shorts.renderShortSlide({ id: "s9", title: "T" }, { active: true });
+  assert.ok(html.includes("yt-short-slide loading active"));
+  // No served thumbnails: portrait poster derived from the id.
+  assert.ok(html.includes('class="yt-short-poster" src="https://i.ytimg.com/vi/s9/oardefault.jpg"'));
+  assert.ok(html.includes('poster="https://i.ytimg.com/vi/s9/oardefault.jpg"'));
+  assert.ok(html.includes('class="yt-short-spinner"'));
+  assert.ok(html.includes('loading="eager"'));
+  assert.ok(html.includes('fetchpriority="high"'));
+});
+
+test("player preloads posters for active + next, lazy beyond", () => {
+  const html = shorts.renderShortsPlayer([{ id: "a" }, { id: "b" }, { id: "c" }]);
+  assert.equal((html.match(/loading="eager"/g) || []).length, 2);
+  assert.equal((html.match(/loading="lazy"/g) || []).length >= 1, true);
+});
+
+test("channel avatar is an initial disc, never '?'", () => {
+  const seedOnly = shorts.renderShortSlide({ id: "s1" });
+  assert.ok(!seedOnly.includes(">?<"));
+  assert.ok(seedOnly.includes("yt-short-ava yt-initial"));
+  assert.ok(seedOnly.includes(">Y</span>")); // neutral disc until detail lands
+  assert.ok(shorts.avatarHtml({ channelHandle: "@khaleesi" }).includes(">K</span>"));
+  assert.ok(shorts.avatarHtml({ channelName: "Chan" }).includes(">C</span>"));
+  const img = shorts.avatarHtml({ channelThumbnails: [{ url: "https://i/a.jpg", width: 88, height: 88 }] });
+  assert.ok(img.includes('<img class="yt-short-ava" src="https://i/a.jpg"'));
+});
+
+test("single audio source: claim dispatches owner, pause is safe with no session", () => {
+  audioEvents.length = 0;
+  chrome.claimAudio("shorts");
+  assert.equal(audioEvents.length, 1);
+  assert.equal(audioEvents[0].type, chrome.AUDIO_OWNER_EVENT);
+  assert.equal(audioEvents[0].detail.owner, "shorts");
+  // Player never built in this harness: pausing must not build or throw.
+  assert.equal(chrome.pauseSessionAudio(), false);
 });

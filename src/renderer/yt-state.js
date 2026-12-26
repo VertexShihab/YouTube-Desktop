@@ -63,10 +63,25 @@ export function escapeHtml(value) {
     .replace(/'/g, "&#39;");
 }
 
-/** "1,234,567" for a number, or "" for null/undefined. */
+/**
+ * YouTube's short count format: 999, 1K, 1.6K, 52K, 999K, 1M,
+ * 1.4B. Truncated, never rounded up (9,999 is 9.9K, 999,999 is
+ * 999K), one decimal under 100 of a unit, ".0" trimmed.
+ * "" for null/undefined/non-finite.
+ */
 export function formatViews(n) {
-  if (n === null || n === undefined || !Number.isFinite(Number(n))) return "";
-  return Number(n).toLocaleString("en-US");
+  if (n === null || n === undefined || n === "" || !Number.isFinite(Number(n))) return "";
+  const value = Math.max(0, Math.floor(Number(n)));
+  if (value < 1000) return String(value);
+  const units = [[1e12, "T"], [1e9, "B"], [1e6, "M"], [1e3, "K"]];
+  for (const [div, suffix] of units) {
+    if (value < div) continue;
+    const scaled = value / div;
+    if (scaled >= 100) return `${Math.floor(scaled)}${suffix}`;
+    const truncated = Math.floor(scaled * 10) / 10;
+    return `${Number.isInteger(truncated) ? truncated : truncated.toFixed(1)}${suffix}`;
+  }
+  return String(value);
 }
 
 /** "1:05" / "1:02:03" for seconds. */

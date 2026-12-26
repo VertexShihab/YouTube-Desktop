@@ -319,5 +319,5 @@ test("renderShortsPage uses portrait short cards with views", () => {
   ]);
   assert.ok(html.includes("yt-shorts-grid"));
   assert.ok(html.includes("yt-short-title"));
-  assert.ok(html.includes("476,000 views"));
+  assert.ok(html.includes("476K views"));
 });

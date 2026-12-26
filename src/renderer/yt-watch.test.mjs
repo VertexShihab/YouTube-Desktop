@@ -26,7 +26,7 @@ const details = {
 test("renderWatchHeader shows title, views, channel, buttons", () => {
   const html = watch.renderWatchHeader(details);
   assert.ok(html.includes("Song &lt;Title&gt;"));
-  assert.ok(html.includes("1,234,567 views"));
+  assert.ok(html.includes("1.2M views"));
   assert.ok(html.includes("Oct 24, 2009"));
   assert.ok(html.includes('href="#/channel/UC1"'));
   assert.ok(html.includes("Artist"));
@@ -51,6 +51,21 @@ test("renderWatchDescription escapes and is empty when no description", () => {
   assert.equal(watch.renderWatchDescription(null), "");
 });
 
+test("cleanDescription drops playlist boilerplate lines only", () => {
+  assert.equal(
+    watch.cleanDescription("Real line\nPlaylist: https://www.youtube.com/playlist?list=PL1\n\nMore"),
+    "Real line\n\nMore");
+  assert.equal(watch.cleanDescription("Playlist...\nSong credits"), "Song credits");
+  assert.equal(watch.cleanDescription("▶ Full playlist - https://youtu.be/x\nBody"), "Body");
+  assert.equal(watch.cleanDescription("Playlist"), "");
+  // A creator's own sentence about a playlist is not boilerplate.
+  assert.equal(
+    watch.cleanDescription("Playlist of my favourites: https://example.com"),
+    "Playlist of my favourites: https://example.com");
+  assert.equal(watch.cleanDescription("Line 1\n\n\n\nLine 2"), "Line 1\n\nLine 2");
+  assert.equal(watch.renderWatchDescription("Playlist: https://youtube.com/playlist?list=PL1"), "");
+});
+
 test("renderRelatedVideo", () => {
   const html = watch.renderRelatedVideo({
     id: "r1",
@@ -63,7 +78,7 @@ test("renderRelatedVideo", () => {
   assert.ok(html.includes('href="#/watch/r1"'));
   assert.ok(html.includes("Related &amp; One"));
   assert.ok(html.includes("1:05"));
-  assert.ok(html.includes("5,000 views"));
+  assert.ok(html.includes("5K views"));
   assert.ok(html.includes("https://i/r1.jpg"));
 });
 
@@ -304,6 +319,18 @@ test("loading shell without metadata still paints poster fallback + spinner", ()
   assert.ok(html.includes("https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg"));
   assert.ok(html.includes("yt-watch-spinner"));
   assert.ok(!html.includes("undefined"));
+});
+
+test("attach-phase overlay is poster only: chrome card is the one loading indicator", () => {
+  const html = watch.renderWatchLoadOverlay({ thumbnails: [] }, "vid1", null);
+  assert.ok(html.includes("yt-watch-load-poster"));
+  assert.ok(!html.includes("yt-watch-spinner"));
+  assert.ok(!html.includes("yt-watch-stage"));
+  assert.ok(!html.includes("Loading"));
+  // The shell phase (no chrome yet) keeps its single stage label.
+  const shell = watch.renderWatchLoadOverlay({ thumbnails: [] }, "vid1");
+  assert.equal(shell.split("Loading video…").length - 1, 1);
+  assert.ok(shell.includes("yt-watch-spinner"));
 });
 
 test("error shell shows message + Retry, no skeleton anywhere", () => {

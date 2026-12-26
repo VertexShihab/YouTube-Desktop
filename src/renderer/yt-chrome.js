@@ -134,6 +134,40 @@ function savePrefs(patch) {
 
 let P = null; // built DOM refs + session, lazily on first use
 
+/* ------------------------- single audio source -------------------------
+   Watch/mini/PiP (this module) and the Shorts player are separate
+   <video>/<audio> elements, so nothing stopped both sounding at
+   once: leaving watch for Shorts dropped the session into the mini
+   card still playing under the Short. One owner at a time: whoever
+   starts sounding claims audio, the other side pauses. Hover
+   previews are always muted and never claim. */
+export const AUDIO_OWNER_EVENT = "yt:audio-owner";
+export function claimAudio(owner) {
+  try {
+    window.dispatchEvent(new CustomEvent(AUDIO_OWNER_EVENT, { detail: { owner } }));
+  } catch { /* node test harness */ }
+}
+/** Pauses the watch/mini session (video + separate audio element,
+ *  PiP window included) without closing it: the mini card stays,
+ *  position and queue intact, for a later manual resume — which
+ *  claims audio back and pauses Shorts. Returns true if it had
+ *  been playing. No-op before the player was ever built. */
+export function pauseSessionAudio() {
+  if (!P?.session) return false;
+  const wasPlaying = !P.video.paused || P.pipOut;
+  if (P.pipOut) {
+    // PiP owns playback in its own window; closing it normally
+    // resumes here, so flag the return as suspended (wirePipEvents).
+    P._pipSuspended = true;
+    P.pipOut = false;
+    P.root.classList.remove("pip-out");
+    window.desktop?.pipClose?.().catch(() => {});
+  }
+  P.video.pause();
+  P.engine?.audioEl?.pause?.();
+  return wasPlaying;
+}
+
 function el(tag, attrs = {}, ...children) {
   const node = document.createElement(tag);
   for (const [k, v] of Object.entries(attrs)) {
@@ -326,7 +360,10 @@ function wireChrome() {
     savePrefs({ volume: v.volume, muted: v.muted });
   });
 
-  v.addEventListener("play", () => { if (p.countdown) dismissCountdown(); paintPlay(); wake(); ambientSync(); });
+  v.addEventListener("play", () => { claimAudio("watch"); if (p.countdown) dismissCountdown(); paintPlay(); wake(); ambientSync(); });
+  window.addEventListener(AUDIO_OWNER_EVENT, (e) => {
+    if (e.detail?.owner && e.detail.owner !== "watch") pauseSessionAudio();
+  });
   v.addEventListener("pause", () => { paintPlay(); wake(true); ambientSync(); });
   v.addEventListener("waiting", () => spinnerArm());
   v.addEventListener("playing", () => { p.hasPlayed = true; p.playbackFailed = false; spinnerHide(); shellSwitching(false); });
@@ -1373,18 +1410,20 @@ async function togglePip() {
 function wirePipEvents() {
   const p = P;
   const resume = (payload) => {
+    const suspended = !!p._pipSuspended;
+    p._pipSuspended = false;
     if (!p.pipOut && !payload) return;
-    const wasOut = p.pipOut;
+    const wasOut = p.pipOut || suspended;
     p.pipOut = false;
     p.root.classList.remove("pip-out");
     const st = payload?.state || payload;
     if (st && st.videoId && p.session && st.videoId !== p.session.videoId) {
       // PiP advanced to another video: take over that session.
-      p.session.onNavigate?.(st.videoId, p.session, { startAt: st.time || 0, resumePlay: st.playing !== false });
+      p.session.onNavigate?.(st.videoId, p.session, { startAt: st.time || 0, resumePlay: st.playing !== false && !suspended });
       return;
     }
     if (st && Number.isFinite(st.time)) seekTo(st.time);
-    if (st && st.playing !== false) p.video.play().catch(() => {});
+    if (st && st.playing !== false && !suspended) p.video.play().catch(() => {});
     if (wasOut) p.session?.onMiniChange?.(false);
     wake(true);
   };

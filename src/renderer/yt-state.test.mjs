@@ -12,11 +12,24 @@ test("escapeHtml escapes the five characters", () => {
   assert.equal(escapeHtml(42), "42");
 });
 
-test("formatViews", () => {
-  assert.equal(formatViews(1234567), "1,234,567");
+test("formatViews: YouTube short format, truncated, .0 trimmed", () => {
   assert.equal(formatViews(0), "0");
+  assert.equal(formatViews(999), "999");
+  assert.equal(formatViews(1000), "1K");
+  assert.equal(formatViews(1200), "1.2K");
+  assert.equal(formatViews(1600), "1.6K");
+  assert.equal(formatViews(9999), "9.9K"); // truncate, never round up
+  assert.equal(formatViews(52000), "52K");
+  assert.equal(formatViews(999999), "999K");
+  assert.equal(formatViews(1000000), "1M");
+  assert.equal(formatViews(1234567), "1.2M");
+  assert.equal(formatViews(2500000), "2.5M");
+  assert.equal(formatViews(1400000000), "1.4B");
+  assert.equal(formatViews(1000000000), "1B");
   assert.equal(formatViews(null), "");
   assert.equal(formatViews(undefined), "");
+  assert.equal(formatViews(""), "");
+  assert.equal(formatViews("nope"), "");
 });
 
 test("formatDuration", () => {

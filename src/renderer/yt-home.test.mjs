@@ -26,7 +26,7 @@ test("renderVideoCard has link, escaped title, channel, duration and views", () 
   assert.ok(html.includes("Test &amp; &lt;Video&gt;"));
   assert.ok(html.includes("Test Channel"));
   assert.ok(html.includes("2:05"));
-  assert.ok(html.includes("1,200 views"));
+  assert.ok(html.includes("1.2K views"));
   assert.ok(html.includes("https://i/2.jpg")); // widest thumb up to 720
   assert.ok(html.includes("2 days ago"));
 });
@@ -157,7 +157,7 @@ test("shorts shelf renders portrait cards with views, one row capped at 7", () =
   assert.ok(html.includes("yt-shorts-mark"));
   assert.equal((html.match(/yt-short-card/g) || []).length, 7);
   assert.equal(home.SHORTS_ROW_MAX, 7);
-  assert.ok(html.includes("2,500,000 views"));
+  assert.ok(html.includes("2.5M views"));
 });
 
 test("mergeContinue: account history first, local wins, finished excluded", () => {
@@ -581,4 +581,179 @@ test("css: Shorts 7 across desktop stepping down, shelf and Continue hide past o
   assert.ok(subs.includes(".yt-short-bottom .yt-short-title {")); // player title must not whiten card titles in light
   assert.ok(!subs.includes("\n.yt-short-title {"));
   assert.ok(css.includes(".yt-continue .yt-card:nth-child(n+4) { display: none; }"));
+});
+
+test("continuation chain: 10 pages, rhythm intact, no dup or gap", () => {
+  const state = { seen: new Set(), continuation: "T0", rhythm: home.createFeedRhythm() };
+  const emitted = [];
+  let shortsRows = 0;
+  for (let pageNo = 0; pageNo < 10; pageNo++) {
+    const normals = Array.from({ length: 20 }, (_, i) => ({ id: `v${pageNo}-${i}`, title: "t" }));
+    const shorts = Array.from({ length: 7 }, (_, i) => ({ id: `s${pageNo}-${i}`, title: "t", isShort: true }));
+    // Page 4 repeats page 3's videos (dedupe must eat them, chain on).
+    const shelves = pageNo === 4
+      ? [{ title: "", videos: Array.from({ length: 20 }, (_, i) => ({ id: `v3-${i}`, title: "t" })) }]
+      : [{ title: "", videos: normals }, { title: "Shorts", kind: "shorts", videos: shorts }];
+    const merged = home.mergeHomePage(state, { shelves, continuation: `T${pageNo + 1}` }, `T${pageNo}`);
+    assert.equal(merged.sameToken, false);
+    assert.equal(state.continuation, `T${pageNo + 1}`);
+    const blocks = home.planFeedBlocks(merged.shelves, state.rhythm, { flush: pageNo === 9 });
+    for (const b of blocks) {
+      if (b.kind === "shorts") { shortsRows++; assert.equal(b.videos.length, 7); }
+      else assert.ok([12, 16].includes(b.videos.length) || pageNo === 9, `block ${b.videos.length}`);
+      emitted.push(...b.videos.map((v) => v.id));
+    }
+  }
+  assert.equal(new Set(emitted).size, emitted.length, "no duplicates emitted");
+  assert.equal(emitted.length, 9 * 27, "every non-duplicate video emitted");
+  assert.ok(shortsRows >= 8, `shorts rows ${shortsRows}`);
+});
+
+test("adoptFreshHome rescues a tokenless disk paint", () => {
+  const state = { seen: new Set(["a", "b"]), continuation: null };
+  const fresh = { continuation: "NEXT", shelves: [{ title: "", videos: [{ id: "a" }, { id: "c" }] }] };
+  const { adopted, shelves } = home.adoptFreshHome(state, fresh);
+  assert.equal(adopted, true);
+  assert.equal(state.continuation, "NEXT");
+  assert.deepEqual(shelves[0].videos.map((v) => v.id), ["c"]);
+  // Already has a token: no-op, fresh page never clobbers the chain.
+  const again = home.adoptFreshHome(state, { continuation: "OTHER", shelves: [] });
+  assert.equal(again.adopted, false);
+  assert.equal(state.continuation, "NEXT");
+});
+
+test("nextLoadAction chains near sentinel, caps empty pages", () => {
+  assert.equal(home.nextLoadAction({ painted: true, continuation: "T", emptyStreak: 0, sentinelNear: true }), "chain");
+  assert.equal(home.nextLoadAction({ painted: true, continuation: "T", emptyStreak: 0, sentinelNear: false }), "idle");
+  assert.equal(home.nextLoadAction({ painted: false, continuation: "T", emptyStreak: 1, sentinelNear: false }), "chain");
+  assert.equal(home.nextLoadAction({ painted: false, continuation: "T", emptyStreak: home.MAX_EMPTY_PAGES, sentinelNear: true }), "button");
+  assert.equal(home.nextLoadAction({ painted: false, continuation: null, emptyStreak: 0, sentinelNear: true }), "idle");
+  const state = { seen: new Set(), continuation: "T" };
+  const merged = home.mergeHomePage(state, { shelves: [], continuation: "T" }, "T");
+  assert.equal(merged.sameToken, true);
+  assert.equal(state.continuation, null);
+});
+
+// --- home fix round: shorts spacing, dedupe, short-card views ---
+test("rhythm flush: never back-to-back Shorts rows, surplus skipped", () => {
+  // End of feed with far more Shorts than normals.
+  const r1 = home.createFeedRhythm();
+  const end1 = home.planFeedBlocks([
+    { title: "", videos: mkVideos("a", 12) },
+    { title: "Shorts", kind: "shorts", videos: mkVideos("s", 21, true) },
+  ], r1, { flush: true });
+  assert.deepEqual(blockShape(end1), ["videos:12", "shorts:7"]);
+  // Only a partial video block before a mountain of Shorts.
+  const r2 = home.createFeedRhythm();
+  const end2 = home.planFeedBlocks([
+    { title: "", videos: mkVideos("a", 3) },
+    { title: "Shorts", kind: "shorts", videos: mkVideos("s", 14, true) },
+  ], r2, { flush: true });
+  assert.deepEqual(blockShape(end2), ["videos:3", "shorts:7"]);
+  // Shorts-only flush: one row, the rest merged/skipped.
+  const r3 = home.createFeedRhythm();
+  const end3 = home.planFeedBlocks([
+    { title: "Shorts", kind: "shorts", videos: mkVideos("s", 14, true) },
+  ], r3, { flush: true });
+  assert.deepEqual(blockShape(end3), ["shorts:7"]);
+});
+
+test("rhythm: consecutive Shorts shelves across pages wait for 12 normals", () => {
+  const rhythm = home.createFeedRhythm();
+  const p1 = home.planFeedBlocks([
+    { title: "", videos: mkVideos("a", 12) },
+    { title: "Shorts", kind: "shorts", videos: mkVideos("s", 7, true) },
+  ], rhythm);
+  assert.deepEqual(blockShape(p1), ["videos:12", "shorts:7"]);
+  // Next page is Shorts-only, then another: no second row until
+  // 3 normal rows have shown between them.
+  const p2 = home.planFeedBlocks([
+    { title: "Shorts", kind: "shorts", videos: mkVideos("t", 14, true) },
+  ], rhythm);
+  assert.deepEqual(p2, []);
+  const p3 = home.planFeedBlocks([
+    { title: "Shorts", kind: "shorts", videos: mkVideos("u", 7, true) },
+    { title: "", videos: mkVideos("b", 11) },
+  ], rhythm);
+  assert.deepEqual(p3, []); // 11 normals is not 3 rows yet
+  const p4 = home.planFeedBlocks([{ title: "", videos: mkVideos("c", 5) }], rhythm);
+  assert.deepEqual(blockShape(p4), ["videos:16", "shorts:7"]);
+  // Flush right after a Shorts row with only Shorts left: skipped.
+  const end = home.planFeedBlocks([
+    { title: "Shorts", kind: "shorts", videos: mkVideos("w", 7, true) },
+  ], rhythm, { flush: true });
+  assert.deepEqual(end, []);
+});
+
+test("rhythm: small titled shelf does not unlock a Shorts row", () => {
+  const rhythm = home.createFeedRhythm();
+  const blocks = home.planFeedBlocks([
+    { title: "Breaking news", videos: mkVideos("n", 4) },
+    { title: "Shorts", kind: "shorts", videos: mkVideos("s", 7, true) },
+    { title: "", videos: mkVideos("a", 20) },
+  ], rhythm);
+  // 4 titled + top-up 8 = 3 rows, then Shorts, then the rest held.
+  assert.deepEqual(blockShape(blocks), ["videos:4", "videos:8", "shorts:7"]);
+  assert.equal(blocks[0].title, "Breaking news");
+});
+
+test("dedupe: within one page, across shelves, prefixed Shorts ids", () => {
+  const state = { seen: new Set(), continuation: "T0" };
+  const merged = home.mergeHomePage(state, {
+    shelves: [
+      { title: "", videos: [{ id: "a" }, { id: "b" }] },
+      { title: "", videos: [{ id: "a" }, { id: "c" }] },
+      { title: "Shorts", kind: "shorts", videos: [{ id: "shortsshelfitemXYZ1234567", isShort: true }] },
+      { title: "Shorts", kind: "shorts", videos: [{ id: "XYZ1234567", isShort: true }] },
+    ],
+    continuation: "T1",
+  }, "T0");
+  assert.deepEqual(merged.shelves.flatMap((s) => s.videos.map((v) => v.id)),
+    ["a", "b", "c", "shortsshelfitemXYZ1234567"]);
+  assert.equal(merged.added, 4);
+  // Adopt path (disk paint + fresh page) dedupes the same way.
+  const disk = { seen: new Set(["a"]), continuation: null };
+  const adopted = home.adoptFreshHome(disk, {
+    continuation: "NEXT",
+    shelves: [{ title: "", videos: [{ id: "a" }, { id: "d" }, { id: "d" }] }],
+  });
+  assert.deepEqual(adopted.shelves[0].videos.map((v) => v.id), ["d"]);
+});
+
+test("dedupe: Continue Watching ids never repeat in the feed", () => {
+  const rhythm = home.createFeedRhythm();
+  const state = { seen: new Set(), continuation: "T" };
+  home.markSeen(rhythm, state, ["a0", "a1"]);
+  const blocks = home.planFeedBlocks([
+    { title: "", videos: mkVideos("a", 14) },
+  ], rhythm);
+  const ids = blocks.flatMap((b) => b.videos.map((v) => v.id));
+  assert.ok(!ids.includes("a0") && !ids.includes("a1"));
+  assert.equal(ids.length, 12);
+  assert.ok(state.seen.has("a0"));
+  // Buffered copies are purged too, not just future pages.
+  const r2 = home.createFeedRhythm();
+  home.planFeedBlocks([{ title: "", videos: mkVideos("b", 5) }], r2);
+  home.markSeen(r2, null, ["b2"]);
+  const flushed = home.planFeedBlocks([], r2, { flush: true });
+  assert.deepEqual(flushed.flatMap((b) => b.videos.map((v) => v.id)), ["b0", "b1", "b3", "b4"]);
+});
+
+test("short card: views line whenever a count or text is present", () => {
+  const base = { id: "abc123XYZ_-", title: "S", isShort: true, thumbnails: [] };
+  assert.ok(home.renderShortCard({ ...base, viewCount: 0 }).includes("0 views"));
+  assert.ok(home.renderShortCard({ ...base, viewCount: 1600 }).includes("1.6K views"));
+  assert.ok(home.renderShortCard({ ...base, viewCount: null, viewCountText: "1.2M views" }).includes("1.2M views"));
+  assert.ok(home.renderShortCard({ ...base, viewCountText: "52K" }).includes("52K views"));
+  assert.ok(home.renderShortCard({ ...base, viewCountText: "No views" }).includes("0 views"));
+  assert.ok(!home.renderShortCard({ ...base }).includes("yt-short-views"));
+  assert.equal(home.viewsLabel({ viewCount: 1000000 }), "1M views");
+});
+
+test("css: short title 2-line clamp reserves both lines", async () => {
+  const { readFileSync } = await import("node:fs");
+  const css = readFileSync(new URL("./yt.css", import.meta.url), "utf8");
+  assert.ok(css.includes("-webkit-line-clamp: 2; line-clamp: 2;"));
+  assert.ok(css.includes("min-height: calc(1.35em * 2);"));
+  assert.ok(css.includes(".yt-short-views {"));
 });

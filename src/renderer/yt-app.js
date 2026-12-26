@@ -316,6 +316,8 @@ function openSettingsSheet(page) {
 const scrollStore = createScrollStore();
 let popstatePending = false;
 let routing = false;
+let restoringScroll = false; // suppress store saves mid-restore
+let cancelScrollRestore = null;
 
 async function route(opts = {}) {
   routing = true;
@@ -339,6 +341,7 @@ async function routeInner(opts = {}) {
   const navKind = opts.freshScroll
     ? "fresh"
     : classifyNavigation({ viaPopstate: !!opts.viaPopstate, hash, lastHash: prevHash });
+  cancelScrollRestore?.();
   // Remember where the outgoing page was scrolled to.
   scrollStore.save(prevHash, view.scrollTop);
   const restoreTop =
@@ -367,12 +370,42 @@ async function routeInner(opts = {}) {
   const isCurrent = () => token === routeToken;
   const restoreScroll = () => {
     if (restoreTop === null || !isCurrent()) return;
-    view.scrollTop = restoreTop;
-    // One more frame: late layout (thumbs, shelves) can clamp the
-    // first set before the page reaches its full height.
-    requestAnimationFrame(() => {
-      if (isCurrent()) view.scrollTop = restoreTop;
-    });
+    // Home restores by card anchor (exact card + offset); the
+    // stored pixel position no longer maps to that card after
+    // model-HTML re-materialisation, so do not overwrite it.
+    if (activeCleanup?.scrollRestored) return;
+    cancelScrollRestore?.();
+    // Late layout (async shelves, thumbs, virtual-window spacers,
+    // content-visibility estimates) can clamp the first set before
+    // the page reaches full height, and one rAF was not enough:
+    // re-apply over a short window until the position sticks.
+    // Any real user scroll input cancels at once, and store saves
+    // are suppressed meanwhile so an intermediate clamped value
+    // cannot overwrite the remembered position for the next back.
+    let cancelled = false;
+    const timers = [];
+    const finish = () => {
+      cancelled = true;
+      restoringScroll = false;
+      for (const t of timers) clearTimeout(t);
+      for (const type of ["wheel", "touchstart", "pointerdown", "keydown"]) {
+        view.removeEventListener(type, finish);
+      }
+      if (cancelScrollRestore === finish) cancelScrollRestore = null;
+    };
+    cancelScrollRestore = finish;
+    restoringScroll = true;
+    for (const type of ["wheel", "touchstart", "pointerdown", "keydown"]) {
+      view.addEventListener(type, finish, { passive: true });
+    }
+    const apply = () => {
+      if (cancelled || !isCurrent()) return;
+      if (Math.abs(view.scrollTop - restoreTop) > 1) view.scrollTop = restoreTop;
+    };
+    apply();
+    requestAnimationFrame(apply);
+    for (const delay of [60, 180, 400]) timers.push(setTimeout(apply, delay));
+    timers.push(setTimeout(finish, 450));
   };
   const onSave = async (videoId) => {
     try {
@@ -463,6 +496,7 @@ async function routeInner(opts = {}) {
       signedIn: state.signedIn,
       onSave,
       isCurrent,
+      restoreScroll: restoreTop !== null,
       forceRefresh: !!opts.forceRefresh,
       onHeroSlide: (video, thumb) => applyVideoAccent({ title: video.title, thumbnail: thumb }),
     });
@@ -936,7 +970,7 @@ window.addEventListener("hashchange", () => {
 view.addEventListener(
   "scroll",
   () => {
-    if (!routing) scrollStore.save(lastHash, view.scrollTop);
+    if (!routing && !restoringScroll) scrollStore.save(lastHash, view.scrollTop);
   },
   { passive: true }
 );

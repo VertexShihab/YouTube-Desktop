@@ -65,38 +65,40 @@ jobs:
         with:
           name: YouTube ${{ github.ref_name }}
           body: |
-            ## What's new in 1.3.0
-            - Quality changes no longer restart the video. Like
-              YouTube, playback keeps going and the upcoming
-              segments arrive at the new quality; position and
-              audio are untouched. When segment data is missing
-              the player falls back to the old source swap.
-            - Shorts cards are 7 across at 1920 wide, and the
-              home feed runs 3-4 rows of videos, one row of
-              Shorts, then repeats with no empty gaps.
-            - Continue watching is a single row with See more.
-            - New Shorts player: sidebar Shorts and any Shorts
-              card open the portrait player with like, comments,
-              save and share on the right rail; scroll for the
-              next Short, unlimited.
-            - Subscriptions shows a channel row on top with
-              See all for every channel; each channel has a
-              menu for notification level and unsubscribe.
-              The subscription video feed stays below.
-            - Library is dedicated boxes (History, Watch later,
-              Playlists, Liked, Your videos); opening one loads
-              its videos as you scroll. Playlists are boxes too.
-            - Profile and History pages are rebuilt: profile
-              hero with stats, history grouped by date with
-              search and infinite scroll.
+            ## What's new in 1.3.1
+            - The home feed no longer ends while scrolling.
+              A cold start paints the saved feed first; the
+              fresh page and its continuation are now adopted
+              even if you scroll before it arrives, and the
+              feed keeps loading instead of stopping silently.
+            - Shorts rows never appear back to back: 3-4 rows
+              of normal videos always sit between Shorts rows,
+              and the same video no longer repeats across
+              home pages and sections.
+            - Opening Shorts pauses the mini player, so two
+              videos never play audio at the same time.
+            - The Shorts player shows its poster and a spinner
+              right away instead of a black screen, and the
+              channel avatar falls back cleanly.
+            - Watch loading shows one message instead of two,
+              and going back restores your exact home scroll
+              position.
+            - View counts use one short format everywhere
+              (342K, 1.6M), Shorts cards show views, and
+              description junk lines are cleaned up.
+            - Subscriptions channel row: the 3-dot menu is
+              visible and channel names stay on one line.
+            - Autoplay toggle uses one colour, and the
+              subtitle delay row in player settings has
+              proper spacing.
 
             ## Honest notes
             - Sign-in uses YouTube's unofficial web API. It may
               break when YouTube changes it, and Google may ask
               you to sign in again.
-            - Seamless quality switching, the Shorts feed,
-              bell/unsubscribe and library continuations still
-              need testing on a real PC and network.
+            - Unlimited home scroll, Shorts playback and the
+              mini-player pause still need testing on a real
+              PC and network.
             - The installers are unsigned, so Windows SmartScreen
               may warn on first run. Choose "More info" then
               "Run anyway" if you trust this build.

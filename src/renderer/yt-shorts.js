@@ -16,11 +16,19 @@
 // state, search chip, comments token) merges in from
 // `yt_shorts_item` when YouTube serves it; nothing is invented when
 // it does not — counts stay blank, Subscribe stays an action.
+//
+// Audio is single-source app-wide (yt-chrome's claimAudio): opening
+// Shorts pauses the watch/mini/PiP session, a Short starting pauses
+// it again, and the mini resuming pauses the Short. Hover previews
+// are muted and never claim. Every slide paints its poster above
+// the (black until first frame) video with a spinner until the
+// `playing` event, so open/scroll is never a black stage.
 
 import { escapeHtml, bestThumbnail, formatViews } from "./yt-state.js";
 import { icon } from "./icons.js";
 import { toast, confirmModal, emptyState, errorState, wireStateActions, initialDisc } from "./yt-shell.js";
 import { mountComments } from "./yt-comments.js";
+import { claimAudio, pauseSessionAudio, AUDIO_OWNER_EVENT } from "./yt-chrome.js";
 
 /* ------------------------------ pure ------------------------------ */
 
@@ -85,7 +93,9 @@ export function formatCountLabel(value) {
   if (typeof value === "string" && !/^\d+$/.test(value.trim())) return value.trim();
   const n = Number(value);
   if (!Number.isFinite(n)) return "";
-  if (n < 10000) return formatViews(n);
+  // Rail counts stay grouped under 10K (youtube.com), independent
+  // of formatViews' compact card format.
+  if (n < 10000) return Math.floor(n).toLocaleString("en-US");
   const units = [[1e9, "B"], [1e6, "M"], [1e3, "K"]];
   for (const [base, suffix] of units) {
     if (n >= base) {
@@ -165,10 +175,22 @@ function posterUrl(item) {
   return item.id ? `https://i.ytimg.com/vi/${item.id}/oardefault.jpg` : "";
 }
 
-function avatarHtml(item, cls = "yt-short-ava") {
+/** oardefault (portrait original) 404s for some ids; hqdefault is
+ *  the always-there fallback, then hide rather than show a broken
+ *  image over the stage. */
+function wirePosterFallback(img, id) {
+  if (!img || !id) return;
+  img.addEventListener("error", () => {
+    if (img.src.includes("oardefault")) img.src = `https://i.ytimg.com/vi/${id}/hqdefault.jpg`;
+    else img.style.visibility = "hidden";
+  });
+}
+
+export function avatarHtml(item, cls = "yt-short-ava") {
   const url = bestThumbnail(item.channelThumbnails, 88);
   if (url) return `<img class="${cls}" src="${escapeHtml(url)}" alt="" loading="lazy" referrerpolicy="no-referrer" />`;
-  return initialDisc(item.channelName || item.channelHandle || "?", `${cls} yt-initial`);
+  const name = String(item.channelName || item.channelHandle || "").replace(/^@/, "").trim();
+  return initialDisc(name || "YouTube", `${cls} yt-initial`);
 }
 
 function railButton(action, iconName, label, count = "") {
@@ -181,15 +203,18 @@ function railButton(action, iconName, label, count = "") {
 
 /** One snap slide. Metadata nodes carry data hooks so the mount can
  *  fill title/channel/counts in place without touching the video. */
-export function renderShortSlide(item, { active = false } = {}) {
+export function renderShortSlide(item, { active = false, eager = active } = {}) {
   const it = normalizeShort(item);
   const chip = searchChipFor(it);
   const handle = it.channelHandle || it.channelName || "";
   return (
-    `<section class="yt-short-slide${active ? " active" : ""}" data-short-id="${escapeHtml(it.id)}" aria-label="${escapeHtml(it.title || "Short")}">` +
+    `<section class="yt-short-slide loading${active ? " active" : ""}" data-short-id="${escapeHtml(it.id)}" aria-label="${escapeHtml(it.title || "Short")}">` +
     `<div class="yt-short-stage">` +
-    (posterUrl(it) ? `<img class="yt-short-poster" src="${escapeHtml(posterUrl(it))}" alt="" referrerpolicy="no-referrer" />` : "") +
+    (posterUrl(it)
+      ? `<img class="yt-short-poster" src="${escapeHtml(posterUrl(it))}" alt="" referrerpolicy="no-referrer" decoding="async" loading="${eager ? "eager" : "lazy"}"${eager ? ' fetchpriority="high"' : ""} />`
+      : "") +
     `<video class="yt-short-video" playsinline loop preload="none" ${posterUrl(it) ? `poster="${escapeHtml(posterUrl(it))}"` : ""}></video>` +
+    `<div class="yt-short-spinner" role="status" aria-label="Loading Short"></div>` +
     `<audio class="yt-short-audio" loop preload="none"></audio>` +
     `<button type="button" class="yt-short-mute" data-short-action="mute" aria-label="Mute or unmute" title="Mute (M)">${icon("volume", 20)}</button>` +
     `<div class="yt-short-flash" aria-hidden="true"></div>` +
@@ -226,7 +251,7 @@ export function renderShortsPlayer(items) {
     `<div class="yt-shorts-player">` +
     `<div class="yt-shorts-main">` +
     `<div class="yt-shorts-feed" tabindex="0" aria-label="Shorts feed">` +
-    list.map((item, i) => renderShortSlide(item, { active: i === 0 })).join("") +
+    list.map((item, i) => renderShortSlide(item, { active: i === 0, eager: i <= 1 })).join("") +
     `<div class="yt-shorts-end" hidden></div>` +
     `</div>` +
     `<div class="yt-shorts-nav">` +
@@ -265,8 +290,19 @@ export async function mountShortsPlayer(root, deps = {}) {
   const detailPromises = new Map();
   const attached = new Set();
 
+  // Single audio source: the mini/watch/PiP session pauses the
+  // moment Shorts opens, before the feed even resolves.
+  pauseSessionAudio();
+  claimAudio("shorts");
+
+  const seedPoster = seedId ? posterUrl(normalizeShort({ id: seedId })) : "";
   root.innerHTML =
-    `<div class="yt-shorts-player yt-shorts-loading"><div class="yt-short-stage sk"><div class="sk-thumb"></div></div></div>`;
+    `<div class="yt-shorts-player yt-shorts-loading"><div class="yt-short-stage">` +
+    (seedPoster
+      ? `<img class="yt-short-poster" src="${escapeHtml(seedPoster)}" alt="" referrerpolicy="no-referrer" fetchpriority="high" />`
+      : "") +
+    `<div class="yt-short-spinner" role="status" aria-label="Loading Shorts"></div></div></div>`;
+  wirePosterFallback(root.querySelector(".yt-short-poster"), seedId);
 
   async function homeShorts() {
     // Fallback only (reel sequence unavailable): Shorts shelves from
@@ -383,7 +419,7 @@ export async function mountShortsPlayer(root, deps = {}) {
     }
     const poster = slide.querySelector(".yt-short-poster");
     const url = posterUrl(item);
-    if (poster && url && poster.getAttribute("src") !== url) poster.src = url;
+    if (poster && url && poster.getAttribute("src") !== url) { poster.style.visibility = ""; poster.src = url; }
   }
 
   function ensureWatch(item) {
@@ -438,19 +474,24 @@ export async function mountShortsPlayer(root, deps = {}) {
       video.dataset.directSrc = stream.url;
       video.src = videoUrl;
       video.muted = muted;
-      video.preload = preloadOnly ? "metadata" : "auto";
+      video.preload = "auto";
       if (audioUrl && stream.kind === "dash_pair") {
         audio.dataset.directSrc = stream.audioUrl || "";
         audio.src = audioUrl;
         audio.muted = muted;
-        audio.preload = preloadOnly ? "metadata" : "auto";
+        audio.preload = "auto";
       } else {
         audio.removeAttribute("src");
       }
       if (status) status.hidden = true;
-      if (i === activeIndex && !preloadOnly) playSlide(i);
+      // Became active while the payload resolved (fast scroll onto
+      // a preloading slide): play now — the preloadOnly flag from
+      // the first call must not leave it paused on its poster.
+      if (i === activeIndex) playSlide(i);
+      else { video.pause(); audio.pause(); }
     } catch (e) {
       attached.delete(item.id);
+      slide.classList.remove("loading");
       if (destroyed || i !== activeIndex) return;
       if (status) {
         status.hidden = false;
@@ -471,6 +512,8 @@ export async function mountShortsPlayer(root, deps = {}) {
     const video = slide?.querySelector(".yt-short-video");
     const audio = slide?.querySelector(".yt-short-audio");
     if (!video || !video.getAttribute("src")) return;
+    claimAudio("shorts");
+    if (video.readyState < 3) slide.classList.add("loading");
     video.muted = muted;
     if (audio?.getAttribute("src")) {
       audio.muted = muted;
@@ -487,8 +530,14 @@ export async function mountShortsPlayer(root, deps = {}) {
       if (!muted) {
         muted = true;
         paintMute();
-        video.play().catch(() => {});
-        audio?.play().catch(() => {});
+        try {
+          await video.play();
+          audio?.play().catch(() => {});
+        } catch {
+          slide.classList.remove("loading");
+        }
+      } else {
+        slide.classList.remove("loading");
       }
     }
   }
@@ -518,7 +567,7 @@ export async function mountShortsPlayer(root, deps = {}) {
       if (added.length) {
         const firstNew = items.length;
         items = [...items, ...added];
-        endEl.insertAdjacentHTML("beforebegin", added.map((item) => renderShortSlide(item)).join(""));
+        endEl.insertAdjacentHTML("beforebegin", added.map((item, k) => renderShortSlide(item, { eager: firstNew + k <= activeIndex + 1 })).join(""));
         paintMute();
         for (let i = firstNew; i < items.length; i++) paintSlideMeta(i);
       } else if (!continuation) {
@@ -527,7 +576,7 @@ export async function mountShortsPlayer(root, deps = {}) {
           const more = dedupeAppend(items, await homeShorts());
           if (more.length) {
             items = [...items, ...more];
-            endEl.insertAdjacentHTML("beforebegin", more.map((item) => renderShortSlide(item)).join(""));
+            endEl.insertAdjacentHTML("beforebegin", more.map((item) => renderShortSlide(item, { eager: true })).join(""));
             paintMute();
           }
         }
@@ -559,10 +608,21 @@ export async function mountShortsPlayer(root, deps = {}) {
       history.replaceState(null, "", `#/shorts/${items[next].id}`);
     } catch { /* harness without history */ }
     paintNav();
+    const incoming = slideAt(next)?.querySelector(".yt-short-video");
+    slideAt(next)?.classList.toggle(
+      "loading",
+      !(incoming?.getAttribute("src") && incoming.readyState >= 3)
+    );
     attach(next);
     playSlide(next);
-    // Preload the next Short (payload + muted metadata attach).
-    if (items[next + 1]) attach(next + 1, { preloadOnly: true });
+    // Preload the next Short: payload + stream buffered (preload=
+    // auto in attach) + poster eager, so scroll-to-next paints a
+    // poster/spinner instantly and usually plays from buffer.
+    if (items[next + 1]) {
+      const nextPoster = slideAt(next + 1)?.querySelector(".yt-short-poster");
+      if (nextPoster) { nextPoster.loading = "eager"; nextPoster.fetchPriority = "high"; }
+      attach(next + 1, { preloadOnly: true });
+    }
     if (next >= items.length - 3) loadMore();
     if (commentsOpen && changed) openComments();
   }
@@ -638,6 +698,7 @@ export async function mountShortsPlayer(root, deps = {}) {
       return;
     }
     if (action === "retry") {
+      slide.classList.add("loading");
       api.invalidateWatch?.(item.id);
       watchPromises.delete(item.id);
       attach(i);
@@ -752,6 +813,27 @@ export async function mountShortsPlayer(root, deps = {}) {
     }
   });
 
+  // Poster/spinner state: poster covers the black video element
+  // until the first `playing`, spinner shows while loading or
+  // stalled (waiting), never over a deliberate pause.
+  const onMediaState = (e) => {
+    const video = e.target;
+    if (!video.classList?.contains("yt-short-video")) return;
+    const slide = video.closest(".yt-short-slide");
+    if (!slide) return;
+    if (e.type === "playing") {
+      slide.classList.add("has-frame");
+      slide.classList.remove("loading");
+    } else if (e.type === "waiting" || e.type === "stalled") {
+      if (slide.classList.contains("active") && !video.paused) slide.classList.add("loading");
+    } else if (e.type === "pause") {
+      slide.classList.remove("loading");
+    }
+  };
+  for (const type of ["playing", "waiting", "stalled", "pause"]) {
+    feedEl.addEventListener(type, onMediaState, true);
+  }
+
   // Progress + audio drift + direct-URL fallback, delegated.
   feedEl.addEventListener(
     "timeupdate",
@@ -778,6 +860,25 @@ export async function mountShortsPlayer(root, deps = {}) {
     "error",
     (e) => {
       const el = e.target;
+      if (el.classList?.contains("yt-short-poster")) {
+        const slide = el.closest(".yt-short-slide");
+        const id = slide?.dataset.shortId || "";
+        if (id && el.src.includes("oardefault")) {
+          el.src = `https://i.ytimg.com/vi/${id}/hqdefault.jpg`;
+          const video = slide.querySelector(".yt-short-video");
+          if (video) video.poster = el.src;
+        } else {
+          el.style.visibility = "hidden";
+        }
+        return;
+      }
+      if (el.classList?.contains("yt-short-ava")) {
+        // Broken channel avatar: initial disc, never a broken img.
+        const slide = el.closest(".yt-short-slide");
+        const item = items[slides().indexOf(slide)];
+        if (item) el.outerHTML = avatarHtml({ ...item, channelThumbnails: [] });
+        return;
+      }
       if (!el.classList?.contains("yt-short-video") && !el.classList?.contains("yt-short-audio")) return;
       const direct = el.dataset.directSrc;
       if (direct && el.getAttribute("src") !== direct) {
@@ -857,6 +958,12 @@ export async function mountShortsPlayer(root, deps = {}) {
   };
   window.addEventListener("keydown", onKey);
 
+  const onAudioOwner = (e) => {
+    if (destroyed || !e.detail?.owner || e.detail.owner === "shorts") return;
+    slides().forEach(pauseSlide);
+  };
+  window.addEventListener(AUDIO_OWNER_EVENT, onAudioOwner);
+
   paintMute();
   items.forEach((_, i) => paintSlideMeta(i));
   setActive(0);
@@ -865,6 +972,7 @@ export async function mountShortsPlayer(root, deps = {}) {
   return () => {
     destroyed = true;
     window.removeEventListener("keydown", onKey);
+    window.removeEventListener(AUDIO_OWNER_EVENT, onAudioOwner);
     observer?.disconnect();
     mutation?.disconnect();
     clearTimeout(scrollTimer);

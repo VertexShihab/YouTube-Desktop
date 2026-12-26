@@ -108,15 +108,40 @@ fn process_items(items: &[serde_json::Value], page: &mut HomePage, shelves: &mut
     }
     let mut loose: Vec<Video> = Vec::new();
     for item in items {
-        let token = item
-            .pointer("/continuationItemRenderer/continuationEndpoint/continuationCommand/token")
-            .or_else(|| item.pointer("/continuationItemRenderer/button/buttonRenderer/command/continuationCommand/token"))
-            .and_then(serde_json::Value::as_str);
+        // The feed token item, bare or wrapped one level deep
+        // (richItemRenderer / richSectionRenderer content, or inside
+        // an itemSectionRenderer) — all shapes seen from WEB.
+        let token = [
+            "/continuationItemRenderer/continuationEndpoint/continuationCommand/token",
+            "/continuationItemRenderer/button/buttonRenderer/command/continuationCommand/token",
+            "/richItemRenderer/content/continuationItemRenderer/continuationEndpoint/continuationCommand/token",
+            "/richSectionRenderer/content/continuationItemRenderer/continuationEndpoint/continuationCommand/token",
+        ]
+        .iter()
+        .find_map(|ptr| item.pointer(ptr))
+        .or_else(|| {
+            item.pointer("/itemSectionRenderer/contents")
+                .and_then(serde_json::Value::as_array)
+                .and_then(|contents| {
+                    contents.iter().find_map(|c| {
+                        c.pointer("/continuationItemRenderer/continuationEndpoint/continuationCommand/token")
+                    })
+                })
+        })
+        .and_then(serde_json::Value::as_str);
         if let Some(cont) = token {
             if !cont.is_empty() {
                 page.continuation = Some(cont.to_owned());
             }
-            continue;
+            // An itemSection can carry videos beside its token;
+            // only a token-only item is skipped whole.
+            let section_has_more = item
+                .pointer("/itemSectionRenderer/contents")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|c| c.iter().any(|x| x.get("continuationItemRenderer").is_none()));
+            if !section_has_more {
+                continue;
+            }
         }
         if let Some(r) = item.get("richSectionRenderer") {
             flush(&mut loose, shelves);
@@ -567,5 +592,22 @@ mod tests {
         let page = parse_home_continuation(&endpoints);
         assert_eq!(page.shelves[0].videos[0].id, "e1");
         assert_eq!(page.continuation.as_deref(), Some("E_2"));
+    }
+    #[test]
+    fn continuation_token_wrapped_one_level_deep() {
+        // WEB sometimes wraps the token item; missing it ends the
+        // feed after one page even though YouTube offered more.
+        for wrapped in [
+            json!({"richItemRenderer": {"content": {"continuationItemRenderer": {"continuationEndpoint": {"continuationCommand": {"token": "W1"}}}}}}),
+            json!({"richSectionRenderer": {"content": {"continuationItemRenderer": {"continuationEndpoint": {"continuationCommand": {"token": "W2"}}}}}}),
+            json!({"itemSectionRenderer": {"contents": [{"continuationItemRenderer": {"continuationEndpoint": {"continuationCommand": {"token": "W3"}}}}]}}),
+        ] {
+            let resp = json!({"onResponseReceivedActions": [{"appendContinuationItemsAction": {"continuationItems": [
+                rich_video("n1"), wrapped
+            ]}}]});
+            let page = parse_home_continuation(&resp);
+            assert_eq!(page.shelves[0].videos[0].id, "n1");
+            assert!(page.continuation.is_some(), "wrapped token lost: {resp}");
+        }
     }
 }

@@ -827,3 +827,20 @@ body.reduce-motion .wp-rec-thumb img { transition: none; }
 }
 body.reduce-motion .yt-watch-spinner { animation-duration: 2.4s; }
 body.reduce-motion .yt-upnext-sk-thumb { animation: none; }
+
+/* Autoplay switch: one accent. The base .yt-switch.on (yt.css) reads
+   var(--accent), which the poster tint re-derives per video — the
+   toggle turned orange over an orange poster while the rest of the
+   watch page stayed brand red. Pin it to the brand red (the styles.css
+   --accent base values, deepened on light). */
+.yt-autoplay .yt-switch.on { background: #ff3048; border-color: transparent; }
+[data-theme="light"] .yt-autoplay .yt-switch.on { background: #d92b31; }
+
+/* Subtitle delay row (player settings, yt-player.js pm-field-delay):
+   label on its own line, the -100 / value / +100 / Reset track full
+   width below it, so the four chips stop sharing the row with the
+   90px label column. Overrides styles-r22-player.css, loaded earlier. */
+.pm-field-delay { flex-wrap: wrap; row-gap: 6px; }
+.pm-field-delay .pm-field-label { flex: 1 1 100%; }
+.pm-field-delay .pm-chips { flex: 1 1 100%; gap: 4px; }
+.pm-field-delay .pm-chip { padding-left: 8px; padding-right: 8px; white-space: nowrap; }
