@@ -289,7 +289,19 @@ pub async fn resolve_stream(client: &InnertubeClient, http: &reqwest::Client, so
     let mut last_refusal: Option<YtError>;
 
     // 1. VISIONOS: direct URLs for video + audio, plus HLS.
-    match player_raw(client, &VISIONOS, video_id, None).await {
+    // The player is asked with a visitor minted by VISIONOS itself (see
+    // `InnertubeClient::visitor_for`): googlevideo range-limits VISIONOS URLs
+    // minted with a WEB/account visitor, so the open-ended `Range: bytes=0-`
+    // a <video> element sends first gets 403. The first call has no VISIONOS
+    // visitor yet and is refused with LOGIN_REQUIRED, carrying the visitorData
+    // in `responseContext`; the retry with that visitor answers OK.
+    let mut vos_call = player_raw(client, &VISIONOS, video_id, None).await;
+    if let Ok(resp) = &vos_call {
+        if playability_status(resp) != "OK" && !client.visionos_visitor_data().is_empty() {
+            vos_call = player_raw(client, &VISIONOS, video_id, None).await;
+        }
+    }
+    match vos_call {
         Ok(resp) => {
             let status = playability_status(&resp);
             if status == "OK" {

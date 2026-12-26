@@ -65,22 +65,11 @@ jobs:
         with:
           name: YouTube ${{ github.ref_name }}
           body: |
-            ## What's new in 1.0.1
-            - Playback now tries the direct stream URL first and
-              only falls back to the local media proxy if that
-              fails. HLS streams still go through the proxy.
-            - Long videos and downloads are no longer cut off by a
-              fixed total timeout; only connect and read gaps are
-              bounded.
-            - Fixed the local proxy being blocked by WebView2
-              private-network checks.
-            - Quality changes after a stream refresh now use the
-              fresh stream list.
-            - Video errors show a clearer reason.
-            - Build fixes: removed the failing artifact uploads
-              (installers are published here as release assets),
-              updated the checkout action, and cleared the Rust
-              compiler warning.
+            ## What's new in 1.0.2
+            - Playback fix: streams are now resolved with a
+              VISIONOS visitor of their own instead of the
+              signed-in WEB visitor, so googlevideo no longer
+              rejects the first Range request with 403.
 
             ## Honest notes
             - Sign-in uses YouTube's unofficial web API. It may

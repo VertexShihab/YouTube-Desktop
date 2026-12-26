@@ -1,6 +1,6 @@
 [package]
 name = "youtube-core"
-version = "1.0.1"
+version = "1.0.2"
 edition = "2021"
 description = "YouTube Desktop Rust backend: InnerTube client, sign-in session, player/stream resolver, loopback media proxy, offline downloads, SponsorBlock."
 license = "GPL-3.0-only"

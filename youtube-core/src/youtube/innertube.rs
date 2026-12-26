@@ -25,6 +25,10 @@ const ERROR_BODY_LIMIT: usize = 300;
 pub struct InnertubeClient {
     http: reqwest::Client,
     visitor: Mutex<Option<String>>,
+    /// Visitor data minted for the VISIONOS client, kept apart from `visitor`:
+    /// googlevideo range-limits VISIONOS stream URLs minted with a WEB/account
+    /// visitor (the first open-ended `Range: bytes=0-` request gets 403).
+    visionos_visitor: Mutex<Option<String>>,
     locale: Mutex<(String, String)>,
     /// Origin the API is asked at; `ORIGIN` in the app, a local test server in tests.
     origin: String,
@@ -34,12 +38,12 @@ impl InnertubeClient {
     /// A client with English (US) locale and no visitor data yet.
     /// `http` should be a reqwest client with rustls and a normal timeout.
     pub fn new(http: reqwest::Client) -> Self {
-        Self { http, visitor: Mutex::new(None), locale: Mutex::new(("en".to_owned(), "US".to_owned())), origin: ORIGIN.to_owned() }
+        Self { http, visitor: Mutex::new(None), visionos_visitor: Mutex::new(None), locale: Mutex::new(("en".to_owned(), "US".to_owned())), origin: ORIGIN.to_owned() }
     }
 
     /// A client whose API origin is `origin` (e.g. `http://127.0.0.1:1234`), for tests.
     pub fn with_origin(http: reqwest::Client, origin: &str) -> Self {
-        Self { http, visitor: Mutex::new(None), locale: Mutex::new(("en".to_owned(), "US".to_owned())), origin: origin.to_owned() }
+        Self { http, visitor: Mutex::new(None), visionos_visitor: Mutex::new(None), locale: Mutex::new(("en".to_owned(), "US".to_owned())), origin: origin.to_owned() }
     }
 
     /// The HTTP client used for API calls (and media downloads).
@@ -79,6 +83,33 @@ impl InnertubeClient {
         }
     }
 
+    /// The cached visitor data for the VISIONOS client, or an empty string when
+    /// no VISIONOS response has been seen yet.
+    pub fn visionos_visitor_data(&self) -> String {
+        self.visionos_visitor.lock().ok().and_then(|v| v.clone()).unwrap_or_default()
+    }
+
+    /// Store the visitor data minted by a VISIONOS response.
+    pub fn set_visionos_visitor(&self, visitor: &str) {
+        if visitor.is_empty() {
+            return;
+        }
+        if let Ok(mut v) = self.visionos_visitor.lock() {
+            *v = Some(visitor.to_owned());
+        }
+    }
+
+    /// The visitor sent to `client`: VISIONOS uses its own visitor only, never
+    /// the shared WEB/ANDROID one (googlevideo serves a range-limited stream for
+    /// VISIONOS URLs minted with a WEB visitor, e.g. the signed-in home feed's).
+    fn visitor_for(&self, client: &Client) -> String {
+        if client.name == "VISIONOS" {
+            self.visionos_visitor_data()
+        } else {
+            self.visitor_data()
+        }
+    }
+
     /// Call `endpoint` as `client`. `body` is merged with the client context
     /// (`context.client` plus `hl`, `gl`, `visitorData`).
     ///
@@ -88,7 +119,7 @@ impl InnertubeClient {
     /// session for rotation via [`Session::take_replaced`].
     pub async fn call(&self, client: &Client, endpoint: &str, mut body: Value, session: Option<&Session>) -> Result<Value, YtError> {
         let (hl, gl) = self.locale();
-        let visitor = self.visitor_data();
+        let visitor = self.visitor_for(client);
         let mut ctx_client = client.context();
         ctx_client["hl"] = json!(hl);
         ctx_client["gl"] = json!(gl);
@@ -135,7 +166,11 @@ impl InnertubeClient {
         }
         let value: Value = serde_json::from_str(&text).map_err(|e| YtError::Parse(format!("{endpoint}: {e}")))?;
         if let Some(v) = value.pointer("/responseContext/visitorData").and_then(Value::as_str) {
-            self.set_visitor(v);
+            if client.name == "VISIONOS" {
+                self.set_visionos_visitor(v);
+            } else {
+                self.set_visitor(v);
+            }
         }
         Ok(value)
     }
@@ -227,6 +262,23 @@ mod tests {
         assert!(raw.contains("\"query\":\"hello\""));
         // The visitor from the response is cached for the next call.
         assert_eq!(client.visitor_data(), "VISITOR123");
+    }
+
+    #[tokio::test]
+    async fn visionos_call_uses_its_own_visitor() {
+        use crate::youtube::clients::VISIONOS;
+        let (origin, handle) = serve_once(|_| json_response("200 OK", r#"{"responseContext":{"visitorData":"VOS_VISITOR"},"ok":true}"#, "")).await;
+        let http = reqwest::Client::builder().timeout(std::time::Duration::from_secs(5)).build().unwrap();
+        let client = InnertubeClient::with_origin(http, &origin);
+        // A WEB/account visitor must never be sent to the VISIONOS client...
+        client.set_visitor("WEB_VISITOR");
+        client.call(&VISIONOS, "player", json!({}), None).await.unwrap();
+        let raw = handle.await.unwrap();
+        assert!(!raw.contains("WEB_VISITOR"), "VISIONOS call leaked the shared visitor: {raw}");
+        assert!(!raw.to_ascii_lowercase().contains("x-goog-visitor-id"));
+        // ...and the VISIONOS visitor stays in its own slot.
+        assert_eq!(client.visionos_visitor_data(), "VOS_VISITOR");
+        assert_eq!(client.visitor_data(), "WEB_VISITOR");
     }
 
     #[tokio::test]
