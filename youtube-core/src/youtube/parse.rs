@@ -90,6 +90,77 @@ pub fn sources_thumbnails(node: &Value) -> Vec<Thumbnail> {
         .unwrap_or_default()
 }
 
+/// First non-empty thumbnail list found at any of `paths` (JSON pointers
+/// to a `sources` or `thumbnails` array) inside `node`.
+fn thumbnails_at(node: &Value, paths: &[&str]) -> Vec<Thumbnail> {
+    for path in paths {
+        if let Some(list) = node.pointer(path) {
+            let thumbs = sources_thumbnails(list);
+            if !thumbs.is_empty() {
+                return thumbs;
+            }
+        }
+    }
+    Vec::new()
+}
+
+/// A classic renderer's thumbnails, whichever shape it carries:
+/// `thumbnail.thumbnails` (classic), `thumbnail.sources` (newer
+/// view-model-ish), or `thumbnail.thumbnailViewModel.image.sources`.
+pub fn renderer_thumbnails(node: &Value) -> Vec<Thumbnail> {
+    let classic = thumbnails_of(node);
+    if !classic.is_empty() {
+        return classic;
+    }
+    thumbnails_at(node, &["/thumbnail/sources", "/thumbnail/thumbnailViewModel/image/sources", "/thumbnailViewModel/image/sources"])
+}
+
+/// The bare video id inside a `shortsLockupViewModel.entityId`. Real
+/// payloads glue a prefix on (`shortsshelfitem<id>`,
+/// `shorts-shelf-item-<id>`); the id itself is the tail. Anything that
+/// does not look like a video id after stripping is returned as-is so
+/// the caller can still decide.
+pub fn shorts_entity_video_id(entity_id: &str) -> String {
+    for prefix in ["shorts-shelf-item-", "shortsshelfitem"] {
+        if let Some(rest) = entity_id.strip_prefix(prefix) {
+            if !rest.is_empty() {
+                return rest.to_owned();
+            }
+        }
+    }
+    entity_id.to_owned()
+}
+
+/// True when `id` is shaped like a YouTube video id (the charset and a
+/// plausible length), so a derived ytimg URL is worth building.
+pub fn is_video_id(id: &str) -> bool {
+    (6..=20).contains(&id.len()) && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// Derived ytimg thumbnail for a video whose renderer carried none:
+/// the portrait cover for a Short (`sardefault`, the renderer falls
+/// back through `oardefault`/`hq720`/`hqdefault` if it 404s), the
+/// landscape `hqdefault` otherwise. Empty for a non-video id.
+pub fn derived_thumbnails(id: &str, is_short: bool) -> Vec<Thumbnail> {
+    if !is_video_id(id) {
+        return Vec::new();
+    }
+    if is_short {
+        vec![Thumbnail { url: format!("https://i.ytimg.com/vi/{id}/sardefault.jpg"), width: 405, height: 720 }]
+    } else {
+        vec![Thumbnail { url: format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg"), width: 480, height: 360 }]
+    }
+}
+
+/// `thumbs` when the renderer gave some, else the derived ytimg thumb.
+fn or_derived(thumbs: Vec<Thumbnail>, id: &str, is_short: bool) -> Vec<Thumbnail> {
+    if thumbs.is_empty() {
+        derived_thumbnails(id, is_short)
+    } else {
+        thumbs
+    }
+}
+
 /// First numeric value found under `key` anywhere inside `node` (depth-first).
 fn first_number(node: &Value, key: &str) -> Option<f64> {
     match node {
@@ -337,11 +408,11 @@ pub fn parse_video_renderer(r: &Value) -> Option<Video> {
         .or_else(|| r.get("descriptionSnippet").map(runs_text))
         .unwrap_or_default();
     Some(Video {
+        thumbnails: or_derived(renderer_thumbnails(r), &id, false),
         id,
         title: runs_text(&r["title"]),
         channel_id,
         channel_name,
-        thumbnails: thumbnails_of(r),
         duration_secs: duration_secs(&length_text(r)),
         view_count: parse_count(&view_text),
         published_time: runs_text(&r["publishedTimeText"]),
@@ -370,11 +441,11 @@ pub fn parse_compact_video_renderer(r: &Value) -> Option<Video> {
     let view_text = runs_text(&r["viewCountText"]);
     let is_live = view_text.to_lowercase().contains("watching") || r["badges"].to_string().contains("LIVE");
     Some(Video {
+        thumbnails: or_derived(renderer_thumbnails(r), &id, false),
         id,
         title: runs_text(&r["title"]),
         channel_id,
         channel_name,
-        thumbnails: thumbnails_of(r),
         duration_secs: duration_secs(&length_text(r)),
         view_count: parse_count(&view_text),
         published_time: runs_text(&r["publishedTimeText"]),
@@ -399,11 +470,30 @@ pub fn parse_lockup_view_model(l: &Value) -> Option<Video> {
     if title.is_empty() && content_id.is_empty() {
         return None;
     }
-    // Thumbnails: contentImage.thumbnailViewModel.image.sources
-    let thumbnails: Vec<Thumbnail> = l.pointer("/contentImage/thumbnailViewModel/image/sources").map(sources_thumbnails).unwrap_or_default();
+    // Thumbnails: contentImage.thumbnailViewModel.image.sources, or the
+    // collection shape the home feed now uses
+    // (contentImage.collectionThumbnailViewModel.primaryThumbnail.…).
+    // Reading only the first shape left home cards thumbnail-less.
+    let thumbnails: Vec<Thumbnail> = or_derived(
+        thumbnails_at(
+            l,
+            &[
+                "/contentImage/thumbnailViewModel/image/sources",
+                "/contentImage/collectionThumbnailViewModel/primaryThumbnail/thumbnailViewModel/image/sources",
+                "/contentImage/primaryThumbnail/thumbnailViewModel/image/sources",
+                "/contentImage/collectionThumbnailViewModel/thumbnailViewModel/image/sources",
+            ],
+        ),
+        content_id,
+        false,
+    );
     // Duration: a thumbnailBadgeViewModel text that looks like a duration.
     let mut duration = 0u64;
-    if let Some(overlays) = l.pointer("/contentImage/thumbnailViewModel/overlays").and_then(Value::as_array) {
+    let overlays_node = l
+        .pointer("/contentImage/thumbnailViewModel/overlays")
+        .or_else(|| l.pointer("/contentImage/collectionThumbnailViewModel/primaryThumbnail/thumbnailViewModel/overlays"))
+        .or_else(|| l.pointer("/contentImage/primaryThumbnail/thumbnailViewModel/overlays"));
+    if let Some(overlays) = overlays_node.and_then(Value::as_array) {
         for o in overlays {
             for b in o.pointer("/thumbnailBottomOverlayViewModel/badges").and_then(Value::as_array).into_iter().flatten() {
                 if let Some(t) = b.pointer("/thumbnailBadgeViewModel/text").and_then(Value::as_str) {
@@ -457,9 +547,9 @@ pub fn parse_shorts_item(r: &Value) -> Option<Video> {
     if let Some(reel) = r.get("reelItemRenderer") {
         let id = reel.get("videoId").and_then(Value::as_str)?.to_owned();
         return Some(Video {
+            thumbnails: or_derived(renderer_thumbnails(reel), &id, true),
             id,
             title: runs_text(&reel["headline"]),
-            thumbnails: thumbnails_of(reel),
             duration_secs: duration_secs(&runs_text(&reel["lengthText"])),
             view_count: parse_count(&runs_text(&reel["viewCountText"])),
             is_short: true,
@@ -468,11 +558,33 @@ pub fn parse_shorts_item(r: &Value) -> Option<Video> {
         });
     }
     if let Some(lockup) = r.get("shortsLockupViewModel") {
-        let id = lockup.pointer("/onTap/innertubeCommand/reelWatchEndpoint/videoId").and_then(Value::as_str)
-            .or_else(|| lockup.get("entityId").and_then(Value::as_str))?
-            .to_owned();
+        // entityId is NOT the video id ("shortsshelfitem<id>"); only the
+        // stripped tail is. Prefer the tap endpoint's real videoId.
+        let id = lockup
+            .pointer("/onTap/innertubeCommand/reelWatchEndpoint/videoId")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .or_else(|| lockup.get("entityId").and_then(Value::as_str).map(shorts_entity_video_id))?;
         let title = lockup.pointer("/overlayMetadata/primaryText/content").and_then(Value::as_str).unwrap_or_default().to_owned();
-        let thumbnails = lockup.pointer("/thumbnail/thumbnailViewModel/image/sources").map(sources_thumbnails).unwrap_or_default();
+        // Real payloads put the cover at
+        // thumbnailViewModel.thumbnailViewModel.image.sources (home /
+        // search shelves) or thumbnail.sources (channel Shorts tab);
+        // thumbnail.thumbnailViewModel.… was the only shape read before,
+        // which parsed every Short thumbnail-less (black cards).
+        let thumbnails = or_derived(
+            thumbnails_at(
+                lockup,
+                &[
+                    "/thumbnailViewModel/thumbnailViewModel/image/sources",
+                    "/thumbnail/thumbnailViewModel/image/sources",
+                    "/thumbnail/sources",
+                    "/thumbnailViewModel/image/sources",
+                    "/onTap/innertubeCommand/reelWatchEndpoint/thumbnail/thumbnails",
+                ],
+            ),
+            &id,
+            true,
+        );
         // Views: overlayMetadata.secondaryText ("1.2M views").
         let view_count = parse_count(&text_of(&lockup["overlayMetadata"]["secondaryText"]));
         return Some(Video { id, title, thumbnails, view_count, is_short: true, resume_progress: resume_progress(lockup), ..Default::default() });
@@ -486,7 +598,7 @@ pub fn parse_channel_renderer(r: &Value) -> Option<Channel> {
     Some(Channel {
         id,
         title: runs_text(&r["title"]),
-        thumbnails: thumbnails_of(r),
+        thumbnails: renderer_thumbnails(r),
         subscribers: runs_text(&r["subscriberCountText"]),
         handle: runs_text(&r["channelHandleText"]),
         description: runs_text(&r["descriptionSnippet"]),
@@ -500,7 +612,7 @@ pub fn parse_playlist_renderer(r: &Value) -> Option<Playlist> {
     Some(Playlist {
         id,
         title: runs_text(&r["title"]),
-        thumbnails: thumbnails_of(r),
+        thumbnails: renderer_thumbnails(r),
         video_count: count_text.chars().filter(|c| c.is_ascii_digit()).collect::<String>().parse().unwrap_or(0),
         author: runs_text(&r["shortBylineText"]),
     })
@@ -509,7 +621,7 @@ pub fn parse_playlist_renderer(r: &Value) -> Option<Playlist> {
 /// Parses a `gridPlaylistRenderer` into [`Playlist`].
 pub fn parse_grid_playlist_renderer(r: &Value) -> Option<Playlist> {
     let id = r.get("playlistId").and_then(Value::as_str)?.to_owned();
-    Some(Playlist { id, title: runs_text(&r["title"]), thumbnails: thumbnails_of(r), video_count: 0, author: String::new() })
+    Some(Playlist { id, title: runs_text(&r["title"]), thumbnails: renderer_thumbnails(r), video_count: 0, author: String::new() })
 }
 
 /// Wraps `child` under the dynamic key `key` as `{ "<key>": child }`.
@@ -781,6 +893,66 @@ mod tests {
         assert_eq!(v.view_count, Some(1_200_000));
         // Also reachable through the generic dispatch (rich shelves).
         assert_eq!(parse_video_item(&lockup).unwrap().id, "sh2");
+    }
+
+    #[test]
+    fn shorts_lockup_real_thumbnail_shapes_and_entity_id() {
+        // Home/search shelf shape: top-level thumbnailViewModel nested
+        // twice, entityId prefixed, tap endpoint carries the real id.
+        let shelf = json!({"shortsLockupViewModel": {
+            "entityId": "shortsshelfitemRN3o6JFqKP0",
+            "overlayMetadata": {"primaryText": {"content": "S"}, "secondaryText": {"content": "3M views"}},
+            "onTap": {"innertubeCommand": {"reelWatchEndpoint": {"videoId": "RN3o6JFqKP0",
+                "thumbnail": {"thumbnails": [{"url": "https://i.ytimg.com/vi/RN3o6JFqKP0/frame0.jpg?usqp=CCk", "width": 1080, "height": 1920}]}}}},
+            "thumbnailViewModel": {"thumbnailViewModel": {"image": {"sources": [
+                {"url": "https://i.ytimg.com/vi/RN3o6JFqKP0/oar2.jpg?sqp=x&rs=y", "width": 405, "height": 720},
+                {"url": "https://i.ytimg.com/vi/RN3o6JFqKP0/oar2.jpg?sqp=z&rs=w", "width": 405, "height": 608}
+            ]}}}
+        }});
+        let v = parse_shorts_item(&shelf).unwrap();
+        assert_eq!(v.id, "RN3o6JFqKP0");
+        assert_eq!(v.thumbnails.len(), 2);
+        assert!(v.thumbnails[0].url.contains("oar2.jpg"));
+        // Channel Shorts tab shape: thumbnail.sources, no tap endpoint —
+        // the id comes from stripping the entityId prefix.
+        let channel = json!({"shortsLockupViewModel": {
+            "entityId": "shorts-shelf-item-abc123XYZ_-",
+            "overlayMetadata": {"primaryText": {"content": "C"}, "secondaryText": {"content": "1K views"}},
+            "thumbnail": {"sources": [{"url": "https://i.ytimg.com/vi/abc123XYZ_-/oardefault.jpg", "width": 405, "height": 720}]}
+        }});
+        let v = parse_shorts_item(&channel).unwrap();
+        assert_eq!(v.id, "abc123XYZ_-");
+        assert_eq!(v.thumbnails[0].width, 405);
+        // No thumbnail anywhere: derived portrait cover, never empty.
+        let bare = json!({"shortsLockupViewModel": {
+            "entityId": "shortsshelfitemabc123XYZ_-",
+            "overlayMetadata": {"primaryText": {"content": "B"}}
+        }});
+        let v = parse_shorts_item(&bare).unwrap();
+        assert_eq!(v.thumbnails[0].url, "https://i.ytimg.com/vi/abc123XYZ_-/sardefault.jpg");
+        assert_eq!(shorts_entity_video_id("plainId1234"), "plainId1234");
+    }
+
+    #[test]
+    fn lockup_collection_thumbnail_and_derived_fallback() {
+        let l = json!({
+            "contentId": "EHnVhvGk9Mc",
+            "contentType": "LOCKUP_CONTENT_TYPE_VIDEO",
+            "contentImage": {"collectionThumbnailViewModel": {"primaryThumbnail": {"thumbnailViewModel": {
+                "image": {"sources": [{"url": "https://i.ytimg.com/vi/EHnVhvGk9Mc/hq720.jpg", "width": 360, "height": 202}]},
+                "overlays": [{"thumbnailBottomOverlayViewModel": {"badges": [{"thumbnailBadgeViewModel": {"text": "8:00"}}]}}]
+            }}}},
+            "metadata": {"lockupMetadataViewModel": {"title": {"content": "T"}}}
+        });
+        let v = parse_lockup_view_model(&l).unwrap();
+        assert_eq!(v.thumbnails[0].url, "https://i.ytimg.com/vi/EHnVhvGk9Mc/hq720.jpg");
+        assert_eq!(v.duration_secs, 480);
+        // Renderer with no thumbnails at all: derived hqdefault.
+        let bare = json!({"videoId": "EHnVhvGk9Mc", "title": {"simpleText": "T"}, "thumbnail": {"thumbnails": []}});
+        let v = parse_video_renderer(&bare).unwrap();
+        assert_eq!(v.thumbnails[0].url, "https://i.ytimg.com/vi/EHnVhvGk9Mc/hqdefault.jpg");
+        // A non-video id derives nothing.
+        assert!(derived_thumbnails("not a video!", false).is_empty());
     }
 
     #[test]

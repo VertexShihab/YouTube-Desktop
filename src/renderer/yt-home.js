@@ -2,7 +2,7 @@
 // over a YouTube-style feed — compact filter chips, Continue
 // watching from the signed-in account history merged with local
 // resume positions, a 4-across video grid with Shorts shelves
-// (5 across, portrait) inserted where YouTube puts them, and
+// (7 across at desktop width, portrait) inserted where YouTube
 // unlimited scroll through the feed continuation (each chip keeps
 // its own continuation). Hovering a card plays a muted inline
 // preview inside the thumbnail, like youtube.com; there is no
@@ -42,7 +42,7 @@ export { heroSlides };
 /** Channel avatar image when the backend has one, else initial disc. */
 export function channelAvatar(video, cls = "") {
   const url = bestThumbnail(video?.channelThumbnails, 88);
-  if (url) return `<img class="yt-chan-ava ${cls}" src="${escapeHtml(url)}" alt="" loading="lazy" decoding="async" />`;
+  if (url) return `<img class="yt-chan-ava ${cls}" src="${escapeHtml(url)}" alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer" />`;
   return initialDisc(video?.channelName, cls ? `yt-initial ${cls}` : undefined);
 }
 
@@ -55,41 +55,144 @@ export function channelAvatar(video, cls = "") {
    keeps its verified maxres chain (heroThumbCandidates). */
 export const CARD_THUMB_SIZES =
   "(max-width: 820px) 92vw, (max-width: 1180px) 44vw, (max-width: 1540px) 30vw, 340px";
+/* Shorts slot by viewport (container breakpoints in yt.css: 7 across
+   at >=1600px container, 6 at 1280-1600, then 5/4/3/2 stepping down;
+   the sidebar+gutter offset is folded into these viewport widths). */
 export const SHORT_THUMB_SIZES =
-  "(max-width: 820px) 44vw, (max-width: 1180px) 30vw, (max-width: 1540px) 22vw, 240px";
+  "(max-width: 760px) 44vw, (max-width: 1100px) 26vw, (max-width: 1550px) 16vw, (max-width: 1870px) 14vw, 230px";
+
+/** Bare video id: strips the shortsLockup entityId prefixes older
+ *  cached feeds may still carry (`shortsshelfitem<id>`). */
+export function normalizeVideoId(id) {
+  const raw = String(id || "");
+  for (const prefix of ["shorts-shelf-item-", "shortsshelfitem"]) {
+    if (raw.startsWith(prefix) && raw.length > prefix.length) return raw.slice(prefix.length);
+  }
+  return raw;
+}
+
+/**
+ * Derived ytimg thumbnails for a video, best first, used when the
+ * backend thumb is missing or fails. Portrait (Shorts): the vertical
+ * cover is `sardefault` on recent Shorts and `oardefault` on older
+ * ones — each 404s when the other exists (verified live) — then the
+ * landscape `hq720`/`hqdefault` every video has. Landscape:
+ * `hqdefault`, then `mqdefault`. Empty for a non-video id.
+ */
+export function thumbFallbackUrls(video, { portrait = false } = {}) {
+  const id = normalizeVideoId(video?.id);
+  if (!/^[\w-]{6,20}$/.test(id)) return [];
+  const names = portrait
+    ? ["sardefault", "oardefault", "hq720", "hqdefault"]
+    : ["hqdefault", "mqdefault"];
+  return names.map((name) => `https://i.ytimg.com/vi/${id}/${name}.jpg`);
+}
 
 export function thumbnailSrcset(video, { portrait = false } = {}) {
   const v = video || {};
-  const byWidth = new Map();
+  const byWidth = new Map(); // width -> {url, height}
   let hasYtimg = false;
   for (const t of Array.isArray(v.thumbnails) ? v.thumbnails : []) {
     const url = t?.url || "";
     const width = Number(t?.width) || 0;
+    const height = Number(t?.height) || 0;
     if (/i\.ytimg\.com\//.test(url)) hasYtimg = true;
-    if (!url || width < 120 || /[\s,]/.test(url) || byWidth.has(width)) continue;
-    byWidth.set(width, url);
+    if (!url || width < 120 || /[\s,]/.test(url)) continue;
+    // Duplicate widths are real (Shorts sources: 405x720 and 405x608);
+    // keep the tallest variant per width, drop the rest.
+    const prev = byWidth.get(width);
+    if (!prev || height > prev.height) byWidth.set(width, { url, height });
   }
-  if (!portrait && hasYtimg && /^[\w-]{6,}$/.test(v.id || "") && !byWidth.has(320)) {
-    byWidth.set(320, `https://i.ytimg.com/vi/${v.id}/mqdefault.jpg`);
+  const id = normalizeVideoId(v.id);
+  if (!portrait && hasYtimg && /^[\w-]{6,20}$/.test(id) && !byWidth.has(320)) {
+    byWidth.set(320, { url: `https://i.ytimg.com/vi/${id}/mqdefault.jpg`, height: 180 });
   }
   if (byWidth.size < 2) return "";
   return [...byWidth.entries()]
     .sort((a, b) => a[0] - b[0])
-    .map(([width, url]) => `${escapeHtml(url)} ${width}w`)
+    .map(([width, t]) => `${escapeHtml(t.url)} ${width}w`)
     .join(", ");
 }
 
-function thumbImg(video, thumb, { portrait = false, eager = false } = {}) {
-  const srcset = thumbnailSrcset(video, { portrait });
+/**
+ * Card thumbnail <img>: backend thumb first, derived ytimg chain in
+ * data-thumb-fallback for the delegated error handler below (CSP
+ * blocks inline onerror). No backend thumb still renders the first
+ * derived URL instead of an empty black box.
+ */
+export function thumbImg(video, thumb, { portrait = false, eager = false } = {}) {
+  // Drop the derived variant the backend already gave us (same file
+  // name, signed or not) so a broken backend thumb does not retry it.
+  const backendFile = (String(thumb || "").match(/\/([\w-]+)\.jpg(?:\?|$)/) || [])[1] || "";
+  const fallbacks = thumbFallbackUrls(video, { portrait }).filter(
+    (u) => u !== thumb && !u.endsWith(`/${backendFile}.jpg`)
+  );
+  const src = thumb || fallbacks.shift() || "";
+  if (!src) return "";
+  const srcset = thumb ? thumbnailSrcset(video, { portrait }) : "";
   const sizes = portrait ? SHORT_THUMB_SIZES : CARD_THUMB_SIZES;
   return (
-    `<img src="${escapeHtml(thumb)}"` +
+    `<img src="${escapeHtml(src)}"` +
     (srcset ? ` srcset="${srcset}" sizes="${sizes}"` : "") +
+    (fallbacks.length ? ` data-thumb-fallback="${escapeHtml(fallbacks.join("|"))}"` : "") +
     ` alt="" loading="${eager ? "eager" : "lazy"}"` +
     (eager ? ` fetchpriority="high"` : "") +
-    ` decoding="async" />`
+    ` decoding="async" referrerpolicy="no-referrer" />`
   );
 }
+
+/* Thumbnail fallback chain, delegated once for the whole app (cards
+   are rendered by home/search/library/channel). On error — or on a
+   120x90 load, which is ytimg's placeholder body for a missing
+   variant (it answers 404 with that image) — advance to the next
+   derived URL; the chain shrinks each step, so it cannot loop. */
+let thumbFallbackWired = false;
+export function wireThumbFallbacks(doc = typeof document !== "undefined" ? document : null) {
+  if (!doc || typeof doc.addEventListener !== "function" || thumbFallbackWired) return;
+  thumbFallbackWired = true;
+  const advance = (img) => {
+    const chain = (img.dataset.thumbFallback || "").split("|").filter(Boolean);
+    const next = chain.shift();
+    if (!next) {
+      delete img.dataset.thumbFallback;
+      return;
+    }
+    if (chain.length) img.dataset.thumbFallback = chain.join("|");
+    else delete img.dataset.thumbFallback;
+    img.removeAttribute("srcset");
+    img.removeAttribute("sizes");
+    img.src = next;
+  };
+  doc.addEventListener(
+    "error",
+    (e) => {
+      const img = e.target;
+      if (img?.tagName === "IMG" && img.dataset?.thumbFallback) advance(img);
+    },
+    true
+  );
+  doc.addEventListener(
+    "load",
+    (e) => {
+      const img = e.target;
+      // 120x90 is ytimg's missing-variant placeholder; with srcset
+      // the reported natural size is density-corrected (113x85 at a
+      // 340px slot), so accept the whole placeholder range. Real
+      // variants in the chain are >=320px wide.
+      if (
+        img?.tagName === "IMG" &&
+        img.dataset?.thumbFallback &&
+        img.naturalWidth > 0 &&
+        img.naturalWidth <= 160 &&
+        img.naturalHeight <= 120
+      ) {
+        advance(img);
+      }
+    },
+    true
+  );
+}
+wireThumbFallbacks();
 
 /* Card registry: the last rendered copy of each video, so the
    card menu / queue / DeArrow can act on full data without the
@@ -126,7 +229,7 @@ export function renderVideoCard(video, opts = {}) {
   return (
     `<a class="yt-card" href="${href}" data-video-id="${escapeHtml(v.id)}" data-hover-preview>` +
     `<div class="yt-card-thumb">` +
-    (thumb ? thumbImg(v, thumb, { eager: !!opts.eager }) : `<div class="yt-card-thumb-empty"></div>`) +
+    (thumbImg(v, thumb, { eager: !!opts.eager }) || `<div class="yt-card-thumb-empty"></div>`) +
     (dur ? `<span class="yt-card-dur${v.isLive ? " live" : ""}">${escapeHtml(dur)}</span>` : "") +
     bar +
     `</div>` +
@@ -149,7 +252,7 @@ export function renderShortCard(video, opts = {}) {
   return (
     `<a class="yt-short-card" href="#/watch/${escapeHtml(v.id)}" data-video-id="${escapeHtml(v.id)}" data-hover-preview>` +
     `<div class="yt-short-thumb">` +
-    (thumb ? thumbImg(v, thumb, { portrait: true, eager: !!opts.eager }) : `<div class="yt-card-thumb-empty"></div>`) +
+    (thumbImg(v, thumb, { portrait: true, eager: !!opts.eager }) || `<div class="yt-card-thumb-empty"></div>`) +
     `</div>` +
     `<div class="yt-short-title">${escapeHtml(v.title || "")}</div>` +
     (views ? `<div class="yt-card-meta">${escapeHtml(views)} views</div>` : "") +
@@ -177,8 +280,8 @@ export function renderShelf(shelf, index = 0, opts = {}) {
       `<section class="section yt-shelf yt-shorts-shelf">` +
       `<div class="yt-shelf-head"><span class="yt-shorts-mark">${icon("bolt", 16)}</span><h2>Shorts</h2></div>` +
       `<div class="yt-shorts-grid">${videos
-        .slice(0, 10)
-        .map((v, i) => renderShortCard(v, { eager: !!opts.eagerFirstRow && i < 5 }))
+        .slice(0, 14)
+        .map((v, i) => renderShortCard(v, { eager: !!opts.eagerFirstRow && i < 7 }))
         .join("")}</div>` +
       `</section>`
     );
@@ -563,6 +666,21 @@ export function wireHoverPreview(root, { api, onSave } = {}) {
   return stopPreview;
 }
 
+/**
+ * Removes paintPage's fade classes from stored model HTML. Captured
+ * after paintPage, the HTML carries `img-fade` without `loaded`;
+ * restored verbatim, paintPage skips those imgs and loaded thumbs
+ * stay at opacity 0 — black cards with titles. Pure.
+ */
+export function stripPaintClasses(html) {
+  return String(html || "")
+    .replace(/class="img-fade loaded"/g, 'class=""')
+    .replace(/class="img-fade"/g, 'class=""')
+    .replace(/ img-fade loaded"/g, '"')
+    .replace(/ img-fade"/g, '"')
+    .replace(/class="([^"]*?) loaded"/g, 'class="$1"');
+}
+
 /* ------------------------------- mount ------------------------------ */
 
 function skeletonFeedOnly() {
@@ -704,7 +822,7 @@ export async function mountHome(root, deps = {}) {
         if (!feed) return;
         const cached = states.get(index);
         if (cached) {
-          feed.innerHTML = cached.html;
+          feed.innerHTML = stripPaintClasses(cached.html);
           paintPage(root);
           paintContinue();
           virtual?.refresh(true);
@@ -780,7 +898,7 @@ export async function mountHome(root, deps = {}) {
       if (!feed) return "";
       const cont = feed.querySelector(".yt-continue");
       const html = cont ? feed.innerHTML.replace(cont.outerHTML, "") : feed.innerHTML;
-      return html;
+      return stripPaintClasses(html);
     })();
     states =
       restore?.states ||
@@ -795,7 +913,7 @@ export async function mountHome(root, deps = {}) {
         ],
       ]);
     activeChip = restore?.activeChip ?? defaultIndex;
-    if (restore?.feedHtml && feedEl()) feedEl().innerHTML = restore.feedHtml;
+    if (restore?.feedHtml && feedEl()) feedEl().innerHTML = stripPaintClasses(restore.feedHtml);
     if (activeChip !== defaultIndex) {
       root.querySelectorAll("[data-chip-index]").forEach((c) => {
         const on = Number(c.dataset.chipIndex) === activeChip;
@@ -1301,7 +1419,14 @@ export function applyDeArrow(root, { fetchFn } = {}) {
       if (branding.thumbnail) {
         const img = card.querySelector(".yt-card-thumb img, .yt-short-thumb img");
         if (img) {
+          // A broken DeArrow thumb falls back to the original card
+          // thumb, then the derived chain — never a black box.
+          const original = img.currentSrc || img.src;
+          const chain = [original, ...(img.dataset.thumbFallback || "").split("|")]
+            .filter((u) => u && u !== branding.thumbnail);
+          if (chain.length) img.dataset.thumbFallback = chain.join("|");
           img.removeAttribute("srcset");
+          img.removeAttribute("sizes");
           img.src = branding.thumbnail;
         }
       }

@@ -23,7 +23,7 @@ export function renderChannelHeader(channel) {
   const avatar = bestThumbnail(c.thumbnails, 176);
   return (
     `<div class="yt-channel-header">` +
-    `<div class="yt-avatar yt-avatar-lg">` + (avatar ? `<img src="${escapeHtml(avatar)}" alt="" loading="lazy" />` : initialDisc(c.title, "yt-initial yt-initial-xl")) + `</div>` +
+    `<div class="yt-avatar yt-avatar-lg">` + (avatar ? `<img src="${escapeHtml(avatar)}" alt="" loading="eager" fetchpriority="high" decoding="async" referrerpolicy="no-referrer" />` : initialDisc(c.title, "yt-initial yt-initial-xl")) + `</div>` +
     `<div class="yt-channel-info">` +
     `<h1 class="yt-page-title">${escapeHtml(c.title || "")}</h1>` +
     (c.handle ? `<div class="yt-channel-handle">${escapeHtml(c.handle)}</div>` : "") +
@@ -64,17 +64,17 @@ export function renderChannelPage(page, tab) {
   } else if (active === "shorts") {
     const shorts = Array.isArray(p.shorts) ? p.shorts : [];
     body = shorts.length
-      ? `<div class="yt-shorts-grid">${shorts.map(renderShortCard).join("")}</div>`
+      ? `<div class="yt-shorts-grid">${shorts.map((v, i) => renderShortCard(v, { eager: i < 7 })).join("")}</div>`
       : emptyState({ iconName: "bolt", title: "No shorts", sub: "This channel has not posted any shorts." });
   } else if (active === "playlists") {
     const lists = Array.isArray(p.playlists) ? p.playlists : [];
     body = lists.length
-      ? `<div class="yt-grid">${lists.map(renderPlaylistCard).join("")}</div>`
+      ? `<div class="yt-grid">${lists.map((pl) => renderPlaylistCard(pl)).join("")}</div>`
       : emptyState({ iconName: "listView", title: "No playlists", sub: "This channel has no public playlists." });
   } else {
     const videos = Array.isArray(p.videos) ? p.videos : [];
     body = videos.length
-      ? `<div class="yt-grid">${videos.map((v) => renderVideoCard(v)).join("")}</div>`
+      ? `<div class="yt-grid">${videos.map((v, i) => renderVideoCard(v, { eager: i < 4 })).join("")}</div>`
       : emptyState({ iconName: "film", title: "No videos", sub: "This channel has not posted any videos." });
   }
   return (
@@ -131,9 +131,9 @@ export async function mountChannel(root, channelId, tab, deps = {}) {
       if (grid) {
         const items =
           activeTab === "playlists"
-            ? (next.playlists || []).map(renderPlaylistCard).join("")
+            ? (next.playlists || []).map((pl) => renderPlaylistCard(pl)).join("")
             : activeTab === "shorts"
-              ? (next.shorts || []).map(renderShortCard).join("")
+              ? (next.shorts || []).map((v) => renderShortCard(v)).join("")
               : (next.videos || []).map((v) => renderVideoCard(v)).join("");
         grid.insertAdjacentHTML("beforeend", items);
         paintPage(root);

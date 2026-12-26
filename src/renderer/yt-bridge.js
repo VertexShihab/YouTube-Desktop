@@ -18,6 +18,12 @@
 // watch()/prefetchWatch() share one request through the consume-
 // once watch cache, so hover prefetch and the click never double-
 // fetch, while playback recovery still re-resolves fresh streams.
+// Both carry a deadline: a hung backend chain (serial client
+// fallbacks, comments chained off /next, SponsorBlock) rejects
+// with a timeout instead of holding the watch skeleton forever,
+// and the hung cache entry is dropped so Retry really refetches.
+// Every payload also feeds the video-meta registry in yt-cache.js,
+// so the watch shell can paint poster/title/channel on click.
 (function () {
   "use strict";
 
@@ -71,6 +77,7 @@
       suggest: fail,
       watch: fail,
       prefetchWatch: fail,
+      invalidateWatch: function () { return Promise.resolve(); },
       comments: fail,
       postComment: fail,
       likeComment: fail,
@@ -147,6 +154,30 @@
     cacheReady = Promise.resolve(null);
   }
 
+  // The cache module is a local asset and normally resolves in
+  // milliseconds; if its import ever stalls, calls must not stall
+  // with it. Race each use against a short deadline and fall back
+  // to a direct invoke for that call — a later call still gets the
+  // cache once the import lands.
+  function cacheOrNull() {
+    if (typeof setTimeout !== "function") return cacheReady;
+    return Promise.race([
+      cacheReady,
+      new Promise(function (resolve) { setTimeout(function () { resolve(null); }, 5000); })
+    ]);
+  }
+
+  // Feed display metadata (poster/title/channel) for every video
+  // in a payload into the shared registry the watch shell paints
+  // from. Best-effort: a registry miss only costs the shell its
+  // instant title, never the payload itself.
+  function rememberMeta(cache, payload) {
+    try {
+      if (cache && cache.videoMeta) cache.videoMeta.rememberPayload(payload);
+    } catch (e) { /* ignore */ }
+    return payload;
+  }
+
   function diskStore() {
     try {
       return typeof localStorage !== "undefined" ? localStorage : null;
@@ -191,19 +222,19 @@
 
   // SWR read through yt-cache; direct invoke if the module is absent.
   function cachedRead(key, fetcher, ttl, opts) {
-    return cacheReady.then(function (cache) {
+    return cacheOrNull().then(function (cache) {
       if (!cache) return fetcher();
       return cache.pageCache.get(key, fetcher, {
         freshMs: ttl.freshMs,
         maxStaleMs: ttl.maxStaleMs,
         force: !!(opts && opts.force),
         onRefresh: opts && opts.onRefresh
-      });
+      }).then(function (value) { return rememberMeta(cache, value); });
     });
   }
 
   function invalidatePrefixes(prefixes) {
-    return cacheReady.then(function (cache) {
+    return cacheOrNull().then(function (cache) {
       if (!cache) return;
       prefixes.forEach(function (prefix) { cache.pageCache.invalidate(prefix); });
     });
@@ -213,10 +244,11 @@
   // account may paint again — page cache, watch cache, disk home,
   // and the epoch yt-home stamps its session with.
   function invalidateEverything() {
-    return cacheReady.then(function (cache) {
+    return cacheOrNull().then(function (cache) {
       if (!cache) return;
       cache.pageCache.clear();
       cache.watchCache.clear();
+      if (cache.videoMeta) cache.videoMeta.clear();
       cache.bumpCacheEpoch();
       if (cache.clearAllDiskCaches) cache.clearAllDiskCaches(diskStore());
       else cache.clearDiskCache(diskStore());
@@ -235,6 +267,30 @@
     }).then(rememberSortTokens);
   }
 
+  // Deadline for one yt_watch round trip. The backend chains are
+  // parallel (streams / next+comments / SponsorBlock) but each leg
+  // can stack serial fallbacks with 30s client timeouts, so a bad
+  // network can hold the call for minutes. 50s is well past a slow
+  // but working resolve; past it the UI gets a timeout + Retry
+  // instead of a frozen skeleton. yt-watch paints its shell
+  // immediately and applies a slightly shorter stage deadline.
+  var WATCH_TIMEOUT_MS = 50000;
+
+  function watchWithDeadline(cache, videoId, promise) {
+    if (!cache || !cache.promiseWithTimeout) return promise;
+    return cache.promiseWithTimeout(promise, WATCH_TIMEOUT_MS, "Loading this video")
+      .catch(function (err) {
+        if (err && err.code === "timeout") {
+          // Drop the hung entry: the next watch()/prefetch must
+          // start a fresh request, not re-join this one. The
+          // backend call itself may still land in the stream
+          // cache, which makes the retry fast when it does.
+          cache.watchCache.invalidate("watch:" + videoId + "|");
+        }
+        throw err;
+      });
+  }
+
   window.youtube = {
     // Sign-in state: { signedIn: bool, channel: string|null }
     // Never cached: this is the auth truth other state hangs off.
@@ -244,7 +300,7 @@
     // Home feed: { shelves: [...], chips: [...], continuation }
     // opts: { force, onRefresh(freshPage) } for SWR repaint.
     home: function (opts) {
-      return cacheReady.then(function (cache) {
+      return cacheOrNull().then(function (cache) {
         var fetcher = function () {
           return invoke("yt_home", {}).then(function (page) {
             // Disk copy for the next cold start (display fields
@@ -263,7 +319,7 @@
           maxStaleMs: 600000,
           force: !!(opts && opts.force),
           onRefresh: opts && opts.onRefresh
-        });
+        }).then(function (page) { return rememberMeta(cache, page); });
       });
     },
     // Next home page (or a filter-chip token): a full HomePage,
@@ -294,7 +350,7 @@
       return invoke("yt_switch_channel", { pageId: pageId || null }).then(function (info) {
         return invalidateEverything().then(function () {
           // Seed the fresh profile so the notch paints without a refetch.
-          return cacheReady.then(function (cache) {
+          return cacheOrNull().then(function (cache) {
             if (cache && info) cache.pageCache.set("account", info);
             return info;
           });
@@ -359,30 +415,42 @@
     // Takes a fresh prefetched entry when there is one (consume-once);
     // otherwise fetches without retaining, so recovery re-resolves.
     watch: function (videoId, maxHeight, sponsorblock) {
-      return cacheReady.then(function (cache) {
+      return cacheOrNull().then(function (cache) {
         var fetcher = function () { return watchFetch(videoId, maxHeight, sponsorblock); };
         var result = cache
           ? cache.watchCache.get(watchKey(cache, videoId, maxHeight, sponsorblock), fetcher, { prefetch: false })
           : fetcher();
-        return result.then(function (data) {
+        return watchWithDeadline(cache, videoId, result).then(function (data) {
           // Opening a video moves it in history / Continue Watching.
           invalidatePrefixes(["history"]);
-          return data;
+          return rememberMeta(cache, data);
         });
       });
     },
     // Hover / next-video prefetch: same request watch() will make,
     // deduped with it, retained ~4 minutes or until consumed.
     // Callers pass the same maxHeight/sponsorblock watch() will use.
+    // The deadline also frees the hover-prefetch gate slot a hung
+    // prefetch would otherwise hold forever.
     prefetchWatch: function (videoId, maxHeight, sponsorblock) {
-      return cacheReady.then(function (cache) {
+      return cacheOrNull().then(function (cache) {
         var fetcher = function () { return watchFetch(videoId, maxHeight, sponsorblock); };
         if (!cache) return fetcher();
-        return cache.watchCache.get(
+        var result = cache.watchCache.get(
           watchKey(cache, videoId, maxHeight, sponsorblock),
           fetcher,
           { prefetch: true }
         );
+        return watchWithDeadline(cache, videoId, result)
+          .then(function (data) { return rememberMeta(cache, data); });
+      });
+    },
+    // Drops any prefetched/in-flight watch entry for a video, so
+    // the watch page's Retry starts a fresh request instead of
+    // re-joining a hung or failed one.
+    invalidateWatch: function (videoId) {
+      return cacheOrNull().then(function (cache) {
+        if (cache) cache.watchCache.invalidate("watch:" + videoId + "|");
       });
     },
     // Arity 2 on purpose: yt-comments checks comments.length >= 2
@@ -425,7 +493,7 @@
         function () {
           return invoke("yt_subscriptions", {}).then(function (videos) {
             // Disk copy for offline paint (display fields only).
-            cacheReady.then(function (cache) {
+            cacheOrNull().then(function (cache) {
               if (cache && !incognitoOn() && cache.trimSubscriptionsForDisk) {
                 try {
                   cache.writeDiskCache(diskStore(), cache.SUBSCRIPTIONS_DISK_KEY,
@@ -445,7 +513,7 @@
         "library",
         function () {
           return invoke("yt_library", {}).then(function (lib) {
-            cacheReady.then(function (cache) {
+            cacheOrNull().then(function (cache) {
               if (cache && !incognitoOn() && cache.trimLibraryForDisk) {
                 try {
                   cache.writeDiskCache(diskStore(), cache.LIBRARY_DISK_KEY,
@@ -556,7 +624,7 @@
         // playlists, channel state and feed personalisation.
         invalidatePrefixes(["library", "subscriptions", "history", "playlist:", "channel:", "home"]);
         if (action && action.videoId) {
-          cacheReady.then(function (cache) {
+          cacheOrNull().then(function (cache) {
             if (cache) cache.watchCache.invalidate("watch:" + action.videoId + "|");
           });
         }
@@ -661,7 +729,7 @@
     // calls this on explicit reload / back-online so those really
     // refetch; watch prefetch entries are left alone.
     invalidateCache: function (prefix) {
-      return cacheReady.then(function (cache) {
+      return cacheOrNull().then(function (cache) {
         if (cache) cache.pageCache.invalidate(prefix || undefined);
       });
     },

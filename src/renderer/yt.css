@@ -464,28 +464,38 @@ body.reduce-motion .yt-card:hover { transform: none; }
 /* ---------- home fix round: YouTube feed in AniFam glass ---------- */
 /* Container queries drive the grid density off the content width
    (sidebar expanded/collapsed both land right): normal videos
-   4 across, Shorts 5 across at desktop width, stepping down as
-   the window narrows. */
+   4 across; Shorts 7 across at >=1600px container (~223px cards in
+   a 1920 window), 6 across at 1280-1600, stepping down 5/4/3/2.
+   Same .yt-shorts-grid on the home shelf, Shorts page and channel
+   Shorts tab, so all three stay consistent. */
 .yt-home, .yt-page { container-type: inline-size; }
 .yt-feed-grid {
   display: grid; grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 28px 16px;
 }
 .yt-shorts-grid {
-  display: grid; grid-template-columns: repeat(5, minmax(0, 1fr));
+  display: grid; grid-template-columns: repeat(6, minmax(0, 1fr));
   gap: 20px 14px;
 }
 .yt-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 28px 16px; }
+@container (min-width: 1600px) {
+  .yt-shorts-grid { grid-template-columns: repeat(7, minmax(0, 1fr)); }
+}
 @container (max-width: 1280px) {
   .yt-feed-grid, .yt-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-  .yt-shorts-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  .yt-shorts-grid { grid-template-columns: repeat(5, minmax(0, 1fr)); }
 }
 @container (max-width: 920px) {
   .yt-feed-grid, .yt-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .yt-shorts-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+}
+@container (max-width: 640px) {
   .yt-shorts-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 }
 @container (max-width: 560px) {
   .yt-feed-grid, .yt-grid { grid-template-columns: minmax(0, 1fr); }
+}
+@container (max-width: 460px) {
   .yt-shorts-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 .yt-home .section { padding-top: 28px; }
@@ -636,7 +646,26 @@ body.reduce-motion .yt-preview-video { transition: none; }
   content-visibility: auto;
   contain-intrinsic-size: auto 320px;
 }
-.yt-short-card { contain-intrinsic-size: auto 420px; }
+.yt-short-card { contain-intrinsic-size: auto 450px; }
+
+/* Card thumbs must never stay invisible: paintPage's img-fade leaves
+   opacity 0 until load, and restored model HTML can carry img-fade
+   without loaded (loaded image, opacity 0, black card). The fade
+   runs as an animation that always ends at opacity 1 instead. */
+@keyframes yt-thumb-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+.yt-card-thumb img.img-fade,
+.yt-short-thumb img.img-fade,
+.yt-chan-ava.img-fade {
+  opacity: 1;
+  animation: yt-thumb-in 320ms var(--ease) both;
+}
+body.reduce-motion .yt-card-thumb img.img-fade,
+body.reduce-motion .yt-short-thumb img.img-fade,
+body.reduce-motion .yt-chan-ava.img-fade { animation: none; }
+.yt-short-thumb img { display: block; }
 .yt-card-spacer {
   min-width: 0;
   border-radius: 12px;

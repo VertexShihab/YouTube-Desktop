@@ -145,6 +145,15 @@ fn process_items(items: &[serde_json::Value], page: &mut HomePage, shelves: &mut
             }
             continue;
         }
+        if let Some(grid) = item.get("gridShelfViewModel") {
+            flush(&mut loose, shelves);
+            if let Some(s) = parse_grid_shelf(grid) {
+                if shelf_has_items(&s) {
+                    shelves.push(s);
+                }
+            }
+            continue;
+        }
         if item.get("itemSectionRenderer").is_some() {
             flush(&mut loose, shelves);
             if let Some(s) = parse_section(item) {
@@ -160,6 +169,15 @@ fn process_items(items: &[serde_json::Value], page: &mut HomePage, shelves: &mut
             if let Some(reel) = content.get("reelShelfRenderer") {
                 flush(&mut loose, shelves);
                 if let Some(s) = parse_reel_shelf(reel) {
+                    if shelf_has_items(&s) {
+                        shelves.push(s);
+                    }
+                }
+                continue;
+            }
+            if let Some(grid) = content.get("gridShelfViewModel") {
+                flush(&mut loose, shelves);
+                if let Some(s) = parse_grid_shelf(grid) {
                     if shelf_has_items(&s) {
                         shelves.push(s);
                     }
@@ -185,6 +203,26 @@ fn parse_reel_shelf(reel: &serde_json::Value) -> Option<Shelf> {
     Some(Shelf { title: parse::runs_text(&reel["title"]), videos, kind: "shorts".to_owned(), ..Default::default() })
 }
 
+/// A `gridShelfViewModel`: the newer Shorts shelf shape
+/// (`contents[]` of `shortsLockupViewModel`). Kind is decided by the
+/// items, so a non-Shorts grid shelf still renders as videos.
+fn parse_grid_shelf(grid: &serde_json::Value) -> Option<Shelf> {
+    let videos: Vec<Video> = grid
+        .get("contents")
+        .and_then(serde_json::Value::as_array)
+        .map(|a| a.iter().filter_map(parse::parse_video_item).collect())
+        .unwrap_or_default();
+    let title = {
+        let t = parse::runs_text(&grid["title"]);
+        if t.is_empty() {
+            parse::text_of(&grid["header"]["shelfHeaderViewModel"]["title"])
+        } else {
+            t
+        }
+    };
+    Some(finish_shelf(Shelf { title, videos, ..Default::default() }))
+}
+
 fn parse_rich_section(r: &serde_json::Value, page: &mut HomePage) -> Vec<Shelf> {
     let Some(content) = r.get("content") else { return Vec::new() };
     if let Some(shelf) = content.get("richShelfRenderer") {
@@ -195,6 +233,9 @@ fn parse_rich_section(r: &serde_json::Value, page: &mut HomePage) -> Vec<Shelf> 
     }
     if let Some(reel) = content.get("reelShelfRenderer") {
         return parse_reel_shelf(reel).into_iter().collect();
+    }
+    if let Some(grid) = content.get("gridShelfViewModel") {
+        return parse_grid_shelf(grid).into_iter().collect();
     }
     if let Some(grid) = content.get("richGridRenderer") {
         let mut shelves = Vec::new();
@@ -457,6 +498,29 @@ mod tests {
                 ("", "videos", vec!["v4"]),
             ]
         );
+    }
+
+    #[test]
+    fn grid_shelf_shorts_section_parses_with_thumbnails() {
+        // Newer home Shorts shelf: richSection -> gridShelfViewModel ->
+        // shortsLockupViewModel with prefixed entityId and the cover at
+        // thumbnailViewModel.thumbnailViewModel.image.sources.
+        let resp = json!({"contents": {"richGridRenderer": {"contents": [
+            rich_video("v1"),
+            {"richSectionRenderer": {"content": {"gridShelfViewModel": {"contents": [
+                {"shortsLockupViewModel": {
+                    "entityId": "shortsshelfitemRN3o6JFqKP0",
+                    "overlayMetadata": {"primaryText": {"content": "Nine"}, "secondaryText": {"content": "2M views"}},
+                    "thumbnailViewModel": {"thumbnailViewModel": {"image": {"sources": [
+                        {"url": "https://i.ytimg.com/vi/RN3o6JFqKP0/oar2.jpg", "width": 405, "height": 720}
+                    ]}}}
+                }}
+            ]}}}}
+        ]}}});
+        let page = parse_home(&resp);
+        let shorts = page.shelves.iter().find(|s| s.kind == "shorts").expect("shorts shelf");
+        assert_eq!(shorts.videos[0].id, "RN3o6JFqKP0");
+        assert_eq!(shorts.videos[0].thumbnails[0].url, "https://i.ytimg.com/vi/RN3o6JFqKP0/oar2.jpg");
     }
 
     #[test]

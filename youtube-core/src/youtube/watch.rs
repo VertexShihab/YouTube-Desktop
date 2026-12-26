@@ -168,32 +168,35 @@ pub async fn watch(client: &InnertubeClient, http: &reqwest::Client, solver: &So
 /// [`watch`] with an audio-track choice / cache refresh.
 pub async fn watch_with_options(client: &InnertubeClient, http: &reqwest::Client, solver: &Solver, video_id: &str, session: Option<&Session>, max_height: u32, sponsorblock: bool, options: &WatchOptions) -> Result<WatchPage, YtError> {
     let height = if max_height == 0 { DEFAULT_MAX_HEIGHT } else { max_height };
-    // Streams, the /next metadata (+ its comments first page, chained
-    // off the token only /next carries) and the SponsorBlock segments
-    // are independent chains: run them at once so the comments fetch
-    // overlaps the player instead of waiting behind it.
+    // Streams, the /next metadata and the SponsorBlock segments are
+    // independent chains: run them at once. The comments first page
+    // is NOT fetched here: nothing in the renderer reads
+    // `watch.comments` (the comments panel loads its first page from
+    // `commentsContinuation` itself, in parallel with playback, and
+    // learns the sort continuations from that page), so chaining it
+    // off /next only put a second sequential InnerTube round trip
+    // between the click and the first frame.
     // A sign-in-required or unplayable stream answer is still the error reported.
-    let next_and_comments = async {
-        let next = fetch_next(client, video_id, session).await?;
-        let comments = match parse_comments_token(&next) {
-            Some(token) => crate::youtube::comments::comments(client, &token, session).await.ok(),
-            None => None,
-        };
-        Ok::<_, YtError>((next, comments))
-    };
     let (streams_res, next_res, sponsor_segments) = tokio::join!(
         resolve_stream_with_audio(client, http, solver, video_id, session, height, options.audio_track_id.as_deref(), options.refresh_stream),
-        next_and_comments,
+        fetch_next(client, video_id, session),
         async {
             if sponsorblock {
-                sponsorblock::segments(http, video_id).await.unwrap_or_default()
+                // SponsorBlock is a third-party extra: never let a
+                // slow answer hold the first frame hostage.
+                tokio::time::timeout(std::time::Duration::from_millis(1500), sponsorblock::segments(http, video_id))
+                    .await
+                    .ok()
+                    .and_then(|r| r.ok())
+                    .unwrap_or_default()
             } else {
                 Vec::new()
             }
         }
     );
     let info = streams_res?;
-    let (next, comments) = next_res?;
+    let next = next_res?;
+    let comments: Option<crate::youtube::models::CommentsPage> = None;
 
     if is_login_required(&next) {
         return Err(YtError::SignInRequired(playability_reason(&next).unwrap_or_else(|| "Sign in required".into())));
@@ -230,8 +233,14 @@ pub async fn watch_with_options(client: &InnertubeClient, http: &reqwest::Client
 
     let mut related = parse_related_for(&next, video_id);
     if related.is_empty() {
-        // Never a blank Up next column: fall back to the home feed.
-        if let Ok(home) = crate::youtube::home::home(client, session).await {
+        // Never a blank Up next column: fall back to the home feed,
+        // but bounded — Up next must not delay the first frame.
+        let home_res = tokio::time::timeout(
+            std::time::Duration::from_millis(2500),
+            crate::youtube::home::home(client, session),
+        )
+        .await;
+        if let Ok(Ok(home)) = home_res {
             for shelf in home.shelves {
                 for v in shelf.videos {
                     if !v.is_short {
@@ -247,6 +256,8 @@ pub async fn watch_with_options(client: &InnertubeClient, http: &reqwest::Client
     }
     let comments_continuation = parse_comments_token(&next);
     let comments_title = "Comments".to_owned();
+    // Sort continuations stay None here: the comments panel learns
+    // them from its own first page (see the join above).
 
     let mut streams = info.streams;
     // Keep only streams we can hand to the proxy; sort dash_pair by height, HLS last.
@@ -424,5 +435,80 @@ mod tests {
         let solver = Solver::new(&std::env::temp_dir().join(format!("ytcore-watch-test-{}", std::process::id())));
         let err = watch(&client, &http, &solver, "abc", None, 1080, false).await.unwrap_err();
         assert!(matches!(err, YtError::SignInRequired(_)));
+    }
+
+    #[tokio::test]
+    async fn watch_does_not_fetch_comments_on_the_critical_path() {
+        // Mock InnerTube: /player answers OK with streams, /next
+        // answers the watch fixture (which carries a comments
+        // token). The watch payload must return after those two
+        // calls — no chained comments fetch behind /next.
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let player_body = json!({
+            "playabilityStatus": {"status": "OK"},
+            "videoDetails": {"videoId": "vidwatch1", "title": "T", "author": "C", "channelId": "UCx", "lengthSeconds": "100", "viewCount": "5"},
+            "streamingData": {"adaptiveFormats": [
+                {"itag": 136, "mimeType": "video/mp4; codecs=\"avc1.4D401F\"", "url": "https://x/v720", "height": 720, "bitrate": 2000000, "qualityLabel": "720p"},
+                {"itag": 140, "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"", "url": "https://x/a140", "bitrate": 128000}
+            ]}
+        })
+        .to_string();
+        let next_body = web_watch_fixture().to_string();
+        let player_calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let next_calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let (pc, nc) = (player_calls.clone(), next_calls.clone());
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { return };
+                let (pc, nc) = (pc.clone(), nc.clone());
+                let (player_body, next_body) = (player_body.clone(), next_body.clone());
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 8192];
+                    loop {
+                        let n = sock.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        let text = String::from_utf8_lossy(&buf).to_string();
+                        if let Some(head_end) = text.find("\r\n\r\n") {
+                            let cl = text[..head_end]
+                                .lines()
+                                .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0)))
+                                .unwrap_or(0);
+                            if buf.len() >= head_end + 4 + cl {
+                                break;
+                            }
+                        }
+                    }
+                    let req = String::from_utf8_lossy(&buf).to_string();
+                    let body = if req.contains("/youtubei/v1/player") {
+                        pc.fetch_add(1, Ordering::SeqCst);
+                        player_body
+                    } else {
+                        nc.fetch_add(1, Ordering::SeqCst);
+                        next_body
+                    };
+                    let reply = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+                    let _ = sock.write_all(reply.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+        let http = reqwest::Client::builder().timeout(std::time::Duration::from_secs(5)).build().unwrap();
+        let client = InnertubeClient::with_origin(http.clone(), &format!("http://{addr}"));
+        let solver = Solver::new(&std::env::temp_dir().join(format!("ytcore-watch-test2-{}", std::process::id())));
+        let started = std::time::Instant::now();
+        let page = watch(&client, &http, &solver, "vidwatch1", None, 1080, false).await.unwrap();
+        assert!(!page.streams.is_empty());
+        assert!(page.comments.is_none(), "comments page is loaded by the panel, not watch");
+        assert_eq!(page.comments_continuation.as_deref(), Some("TOKEN123"));
+        assert_eq!(player_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(next_calls.load(Ordering::SeqCst), 1, "exactly one /next: no chained comments call");
+        assert!(started.elapsed() < std::time::Duration::from_secs(4));
     }
 }

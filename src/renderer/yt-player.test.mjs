@@ -77,14 +77,14 @@ test("formatVideoError describes a MediaError", () => {
   assert.equal(player.formatVideoError(null), "no error details");
 });
 
-test("pickStartQuality starts at 480 and ramps to the cap", () => {
+test("pickStartQuality starts at 720 and ramps to the cap", () => {
   const plan = player.pickStartQuality(streams, 1080);
-  assert.equal(plan.start.height, 480);
+  assert.equal(plan.start.height, 720);
   assert.equal(plan.target.height, 1080);
   assert.equal(plan.ramp, true);
   // Cap above everything available: still start low, ramp to best.
   assert.equal(player.pickStartQuality(streams, 2160).target.height, 1080);
-  assert.equal(player.pickStartQuality(streams, 2160).start.height, 480);
+  assert.equal(player.pickStartQuality(streams, 2160).start.height, 720);
   // 0 = highest available is still Auto, so it ramps too.
   assert.equal(player.pickStartQuality(streams, 0).ramp, true);
 });
@@ -140,9 +140,11 @@ test("shouldRamp needs stable playback and respects explicit picks", () => {
   // Too early / buffer too thin on the fast path.
   assert.equal(player.shouldRamp({ ...stable, playedSecs: 1 }), false);
   assert.equal(player.shouldRamp({ ...stable, bufferedAhead: 3 }), false);
-  // Slow path: longer played, thinner buffer still ramps.
-  assert.equal(player.shouldRamp({ playedSecs: 12, bufferedAhead: 2.5, currentTime: 60, duration: 600 }), true);
-  assert.equal(player.shouldRamp({ playedSecs: 12, bufferedAhead: 1, currentTime: 60, duration: 600 }), false);
+  // Slow path: longer played, thinner buffer still ramps — but a
+  // thin buffer early never swaps into a likely stall.
+  assert.equal(player.shouldRamp({ playedSecs: 16, bufferedAhead: 4.5, currentTime: 60, duration: 600 }), true);
+  assert.equal(player.shouldRamp({ playedSecs: 12, bufferedAhead: 2.5, currentTime: 60, duration: 600 }), false);
+  assert.equal(player.shouldRamp({ playedSecs: 16, bufferedAhead: 2, currentTime: 60, duration: 600 }), false);
   // Near the end the switch is not worth it.
   assert.equal(player.shouldRamp({ ...stable, currentTime: 590 }), false);
   assert.equal(player.shouldRamp(), false);
@@ -290,15 +292,16 @@ test("bandwidth memory folds samples and sets the start cap", () => {
   mem = player.foldBandwidthSample(mem, 2000, 0);
   assert.equal(mem.kbps, Math.round(8000 * 0.65 + 2000 * 0.35));
   assert.equal(mem.samples, 2);
-  assert.deepEqual(player.startCapFromBandwidth(null), { cap: 720, preferHeight: 480 });
-  assert.deepEqual(player.startCapFromBandwidth({ kbps: 9000, samples: 3 }), { cap: 720, preferHeight: 720 });
-  assert.deepEqual(player.startCapFromBandwidth({ kbps: 3000, samples: 3 }), { cap: 720, preferHeight: 480 });
+  assert.deepEqual(player.startCapFromBandwidth(null), { cap: 720, preferHeight: 720 });
+  assert.deepEqual(player.startCapFromBandwidth({ kbps: 9000, samples: 3 }), { cap: 1080, preferHeight: 1080 });
+  assert.deepEqual(player.startCapFromBandwidth({ kbps: 3000, samples: 3 }), { cap: 720, preferHeight: 720 });
   assert.deepEqual(player.startCapFromBandwidth({ kbps: 1500, samples: 3 }), { cap: 480, preferHeight: 480 });
   assert.deepEqual(player.startCapFromBandwidth({ kbps: 700, samples: 3 }), { cap: 360, preferHeight: 360 });
-  // The cap feeds pickStartQuality: fast starts at 720, slow at 360.
+  // The cap feeds pickStartQuality: proven-fast starts straight at
+  // the 1080 cap (no ramp swap), slow starts at 360 and ramps.
   const fast = player.pickStartQuality(streams, 1080, player.startCapFromBandwidth({ kbps: 9000, samples: 3 }));
-  assert.equal(fast.start.height, 720);
-  assert.equal(fast.ramp, true);
+  assert.equal(fast.start.height, 1080);
+  assert.equal(fast.ramp, false);
   const slowStreams = [...streams, { kind: "dash_pair", url: "v360", audioUrl: "a", height: 360 }];
   const slow = player.pickStartQuality(slowStreams, 720, player.startCapFromBandwidth({ kbps: 700, samples: 3 }));
   assert.equal(slow.start.height, 360);
@@ -315,4 +318,47 @@ test("QoE session + ring", () => {
   for (let i = 0; i < 25; i++) ring = player.pushQoeRing(ring, { ...q, videoId: `v${i}` });
   assert.equal(ring.length, player.QOE_RING_MAX);
   assert.equal(ring[ring.length - 1].videoId, "v24");
+});
+
+test("pickDownshift steps one rendition down, same kind first", () => {
+  assert.equal(player.pickDownshift(streams, streams[0]).height, 720);
+  assert.equal(player.pickDownshift(streams, 720).height, 480);
+  assert.equal(player.pickDownshift(streams, 480), null);
+  assert.equal(player.pickDownshift([], 1080), null);
+  const mixed = [
+    { kind: "progressive", url: "p720", height: 720 },
+    { kind: "dash_pair", url: "v480", audioUrl: "a", height: 480 },
+    { kind: "progressive", url: "p360", height: 360 },
+  ];
+  assert.equal(player.pickDownshift(mixed, mixed[0]).url, "p360");
+});
+
+test("stallAction: proxy for throttled direct, downshift after, explicit never downshifts", () => {
+  const base = { mode: "direct", currentHeight: 1080, lowerHeight: 720, firstFrameSeen: true };
+  assert.equal(player.stallAction({ ...base, stallMs: 3000 }), null);
+  assert.equal(player.stallAction({ ...base, stallMs: 4500 }), "proxy");
+  assert.equal(player.stallAction({ ...base, mode: "proxy", stallMs: 4500 }), "downshift");
+  assert.equal(player.stallAction({ ...base, mode: "proxy", explicit: true, stallMs: 9000 }), null);
+  assert.equal(player.stallAction({ ...base, mode: "proxy", lowerHeight: 0, stallMs: 9000 }), null);
+  // Before first frame: data flowing slowly = connection limit,
+  // downshift; no data at all = direct path hanging, try proxy.
+  const pre = { ...base, firstFrameSeen: false, stallMs: 6000 };
+  assert.equal(player.stallAction({ ...pre, bufferedAhead: 2 }), "downshift");
+  assert.equal(player.stallAction({ ...pre, bufferedAhead: 0 }), "proxy");
+  assert.equal(player.stallAction({ ...pre, stallMs: 4000, bufferedAhead: 2 }), null);
+});
+
+test("bandwidthSampleKbps ignores buffer-capped samples", () => {
+  // Download outpacing playback at 720p: real capacity signal.
+  assert.equal(player.bandwidthSampleKbps(
+    { gainedSecs: 6, wallSecs: 2, bufferedAhead: 20, height: 720 }), 3 * 2800);
+  // Deep buffer growing at playback speed: Chromium stopped
+  // downloading ahead; the sample must not read as 720p bitrate.
+  assert.equal(player.bandwidthSampleKbps(
+    { gainedSecs: 2, wallSecs: 2, bufferedAhead: 30, height: 720 }), 0);
+  // Thin buffer growing at playback speed: download-bound, counts.
+  assert.equal(player.bandwidthSampleKbps(
+    { gainedSecs: 2, wallSecs: 2, bufferedAhead: 3, height: 720 }), 2800);
+  assert.equal(player.bandwidthSampleKbps({ gainedSecs: 0.1, wallSecs: 2, height: 720 }), 0);
+  assert.equal(player.bandwidthSampleKbps({}), 0);
 });

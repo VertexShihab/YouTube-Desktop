@@ -50,6 +50,15 @@ pub fn parse_search(resp: &Value) -> SearchPage {
                 }
                 continue;
             }
+            // Newer Shorts shelf shape: gridShelfViewModel contents.
+            if let Some(grid) = it.get("gridShelfViewModel") {
+                for ri in grid.get("contents").and_then(Value::as_array).into_iter().flatten() {
+                    if let Some(v) = parse::parse_video_item(ri) {
+                        page.videos.push(v);
+                    }
+                }
+                continue;
+            }
             if let Some(v) = parse::parse_video_item(it) {
                 page.videos.push(v);
                 continue;

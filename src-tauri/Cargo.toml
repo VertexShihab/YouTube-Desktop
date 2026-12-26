@@ -1,6 +1,6 @@
 [package]
 name = "youtube-tauri"
-version = "1.2.0"
+version = "1.2.1"
 edition = "2021"
 description = "YouTube Desktop for Windows — Tauri v2 app with the YouTube backend in youtube-core."
 license = "GPL-3.0-only"

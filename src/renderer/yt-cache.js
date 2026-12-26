@@ -222,8 +222,171 @@ export function createWatchCache({
     get size() {
       return entries.size;
     },
+    /**
+     * Settled value for `key` without consuming it (watch shell
+     * paint: a resolved prefetch's metadata can paint title/poster
+     * before watch() takes the entry). Undefined while in flight,
+     * missing, or past TTL.
+     */
+    peek(key) {
+      const entry = entries.get(key);
+      if (!entry || entry.promise) return undefined;
+      if (now() - entry.ts > ttlMs) return undefined;
+      return entry.value;
+    },
+    /**
+     * Settled value for any entry of `videoId`, whatever height /
+     * sponsorblock key it was prefetched under. Same no-consume
+     * rule as peek().
+     */
+    peekVideo(videoId) {
+      const prefix = `watch:${videoId}|`;
+      for (const [key, entry] of entries) {
+        if (!key.startsWith(prefix) || entry.promise) continue;
+        if (now() - entry.ts > ttlMs) continue;
+        return entry.value;
+      }
+      return undefined;
+    },
   };
 }
+
+/* ------------------------ promise timeout ------------------------- */
+// A hung backend call must never hold a page hostage: race the
+// promise against a deadline and reject with a stage-labelled
+// error the UI can show next to Retry. The underlying call is not
+// aborted (Tauri invoke has no abort); callers invalidate the
+// cache entry so a retry starts a fresh request instead of
+// re-joining the hung one.
+
+export function promiseWithTimeout(promise, ms, label = "Request") {
+  if (!ms || ms <= 0) return Promise.resolve(promise);
+  let timer = null;
+  const deadline = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      const err = new Error(`${label} timed out after ${Math.round(ms / 1000)}s. Check your connection and try again.`);
+      err.code = "timeout";
+      reject(err);
+    }, ms);
+  });
+  return Promise.race([Promise.resolve(promise), deadline]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
+}
+
+/* ----------------------- video meta registry ---------------------- */
+// Display metadata for videos the bridge has already seen (home /
+// search / library / subscriptions / channel / playlist payloads,
+// watch details + related). The watch page paints its shell from
+// this the moment a card is clicked — poster, title, channel —
+// instead of blank skeleton blocks while streams resolve. This is
+// the shared counterpart of yt-home's card registry: yt-watch is
+// lazy-loaded and must not pull the whole home module in just to
+// read a title, so the bridge (which sees every payload) feeds
+// this registry and yt-watch reads it. Display fields only, the
+// same allowlist spirit as the disk cache: no stream URLs, no
+// continuation tokens, no descriptions.
+
+const META_FIELDS = [
+  "title", "channelId", "channelName", "subscriberCount",
+  "durationSecs", "viewCount", "publishedTime", "isLive", "isShort",
+];
+
+export function createVideoMetaRegistry({ maxEntries = 600 } = {}) {
+  const entries = new Map(); // id -> meta (insertion order = LRU)
+
+  const rememberOne = (video) => {
+    if (!video || typeof video !== "object" || !video.id) return false;
+    const id = String(video.id);
+    const prev = entries.get(id) || { id };
+    const next = { ...prev };
+    let changed = false;
+    for (const field of META_FIELDS) {
+      const value = video[field];
+      // Never overwrite a known value with an empty one: a related
+      // row must not blank the title a home card already gave us.
+      if (value !== undefined && value !== null && value !== "" && value !== 0) {
+        if (next[field] !== value) { next[field] = value; changed = true; }
+      }
+    }
+    if (Array.isArray(video.thumbnails) && video.thumbnails.length) {
+      next.thumbnails = video.thumbnails.slice(0, 6);
+      changed = true;
+    }
+    if (Array.isArray(video.channelThumbnails) && video.channelThumbnails.length) {
+      next.channelThumbnails = video.channelThumbnails.slice(0, 4);
+      changed = true;
+    }
+    if (typeof video.thumb === "string" && video.thumb) {
+      next.thumb = video.thumb;
+      changed = true;
+    }
+    if (!changed && entries.has(id)) return false;
+    entries.delete(id);
+    entries.set(id, next);
+    while (entries.size > maxEntries) {
+      entries.delete(entries.keys().next().value);
+    }
+    return true;
+  };
+
+  return {
+    remember(video) {
+      return rememberOne(video);
+    },
+    /**
+     * Walks a bridge payload (bounded depth/node count) and
+     * remembers every video-shaped object in it: anything with an
+     * id plus a title and thumbnails/channel/thumb. Returns how
+     * many entries were added or updated.
+     */
+    rememberPayload(payload, { maxNodes = 4000, maxDepth = 6 } = {}) {
+      let count = 0;
+      let nodes = 0;
+      const seen = new Set();
+      const walk = (node, depth) => {
+        if (!node || typeof node !== "object" || depth > maxDepth) return;
+        if (seen.has(node) || nodes++ > maxNodes) return;
+        seen.add(node);
+        if (Array.isArray(node)) {
+          for (const item of node) walk(item, depth + 1);
+          return;
+        }
+        const looksLikeVideo =
+          typeof node.id === "string" && node.id &&
+          typeof node.title === "string" && node.title &&
+          (Array.isArray(node.thumbnails) || node.channelName || node.thumb);
+        if (looksLikeVideo && rememberOne(node)) count += 1;
+        for (const key of Object.keys(node)) {
+          // Stream/comment subtrees carry no card metadata and can
+          // be huge; never walk them.
+          if (key === "streams" || key === "comments" || key === "subtitles" ||
+              key === "sponsorSegments" || key === "storyboard") continue;
+          walk(node[key], depth + 1);
+        }
+      };
+      walk(payload, 0);
+      return count;
+    },
+    get(id) {
+      if (!id) return null;
+      const meta = entries.get(String(id));
+      if (!meta) return null;
+      entries.delete(meta.id);
+      entries.set(meta.id, meta); // LRU touch
+      return meta;
+    },
+    clear() {
+      entries.clear();
+    },
+    get size() {
+      return entries.size;
+    },
+  };
+}
+
+/** Singleton fed by yt-bridge, read by yt-watch's loading shell. */
+export const videoMeta = createVideoMetaRegistry();
 
 /* --------------------------- auth epoch --------------------------- */
 // Bumped by the bridge on sign-in / sign-out / channel switch.

@@ -324,3 +324,57 @@ test("library and subscriptions trim for disk, display fields only", async () =>
   cache.clearAllDiskCaches(store);
   assert.equal(cache.readDiskCache(store, cache.LIBRARY_DISK_KEY), null);
 });
+
+/* ---- watch loading: peek, timeout, video-meta registry ---- */
+
+test("watch cache peek/peekVideo read settled prefetch without consuming", async () => {
+  const { createWatchCache: mk, watchCacheKey: key } = await import("./yt-cache.js");
+  const cache = mk();
+  const k = key("vid1", 1080, true);
+  let release;
+  const pending = cache.get(k, () => new Promise((r) => { release = () => r({ details: { id: "vid1", title: "T" } }); }), { prefetch: true });
+  assert.equal(cache.peek(k), undefined); // in flight: nothing to paint yet
+  assert.equal(cache.peekVideo("vid1"), undefined);
+  release();
+  await pending;
+  assert.equal(cache.peek(k).details.title, "T");
+  assert.equal(cache.peekVideo("vid1").details.title, "T"); // any height/sb key
+  assert.equal(cache.peekVideo("nope"), undefined);
+  // Peek did not consume: watch() still takes the entry once.
+  assert.equal((await cache.get(k, async () => ({ details: { title: "fresh" } }))).details.title, "T");
+  assert.equal(cache.peek(k), undefined);
+});
+
+test("promiseWithTimeout rejects hung calls with a timeout code", async () => {
+  const { promiseWithTimeout } = await import("./yt-cache.js");
+  assert.equal(await promiseWithTimeout(Promise.resolve(7), 1000, "X"), 7);
+  await assert.rejects(
+    () => promiseWithTimeout(new Promise(() => {}), 20, "Loading this video"),
+    (e) => e.code === "timeout" && /Loading this video timed out/.test(e.message)
+  );
+  // No deadline = passthrough.
+  assert.equal(await promiseWithTimeout(Promise.resolve(1), 0), 1);
+});
+
+test("video-meta registry remembers payload videos, display fields only", async () => {
+  const { createVideoMetaRegistry } = await import("./yt-cache.js");
+  const reg = createVideoMetaRegistry({ maxEntries: 3 });
+  const n = reg.rememberPayload({
+    shelves: [{ title: "Home", videos: [
+      { id: "v1", title: "One", channelName: "Ch", thumbnails: [{ url: "https://i/1.jpg", width: 720, height: 404 }], streams: [{ url: "https://googlevideo/secret" }] },
+      { id: "v2", title: "Two", channelId: "UC2", thumb: "t2.jpg" },
+    ] }],
+    related: [{ id: "v3", title: "Three", channelName: "Ch3", thumbnails: [] }],
+    comments: [{ id: "c1", title: "not a video", thumbnails: [{}] }],
+  });
+  assert.equal(n, 3);
+  assert.equal(reg.get("v1").title, "One");
+  assert.equal(reg.get("v1").streams, undefined);
+  assert.equal(reg.get("c1"), null); // comments subtree never walked
+  // Thinner later copy must not blank known fields.
+  reg.remember({ id: "v1", title: "", channelName: "" });
+  assert.equal(reg.get("v1").title, "One");
+  // Cap evicts oldest.
+  reg.remember({ id: "v4", title: "Four", thumb: "t4.jpg" });
+  assert.equal(reg.size, 3);
+});

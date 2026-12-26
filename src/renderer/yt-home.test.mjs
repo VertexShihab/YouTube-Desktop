@@ -147,15 +147,15 @@ test("chips: All is selected by default, Custom feed gets a plus", () => {
   assert.ok(html.includes('id="yt-chips-next"'));
 });
 
-test("shorts shelf renders portrait cards with views, capped at 10", () => {
-  const shorts = Array.from({ length: 14 }, (_, i) => ({
+test("shorts shelf renders portrait cards with views, capped at 14", () => {
+  const shorts = Array.from({ length: 18 }, (_, i) => ({
     id: `s${i}`, title: `Short ${i}`, isShort: true, viewCount: 2500000,
     thumbnails: [{ url: "https://i/s.jpg", width: 360, height: 640 }],
   }));
   const html = home.renderShelf({ title: "Shorts", kind: "shorts", videos: shorts });
   assert.ok(html.includes("yt-shorts-grid"));
   assert.ok(html.includes("yt-shorts-mark"));
-  assert.equal((html.match(/yt-short-card/g) || []).length, 10);
+  assert.equal((html.match(/yt-short-card/g) || []).length, 14);
   assert.ok(html.includes("2,500,000 views"));
 });
 
@@ -351,4 +351,116 @@ test("search filters UI renders groups and applies client-side", () => {
   assert.deepEqual(search.normalizeSearchFilters({ date: "bogus", sort: "views" }), {
     date: "", duration: "", type: "", sort: "views",
   });
+});
+
+// --- thumbnail fix round ---
+test("thumbFallbackUrls: portrait sar->oar->hq720->hqdefault, landscape hq->mq", () => {
+  assert.deepEqual(home.thumbFallbackUrls({ id: "abc123XYZ_-" }, { portrait: true }), [
+    "https://i.ytimg.com/vi/abc123XYZ_-/sardefault.jpg",
+    "https://i.ytimg.com/vi/abc123XYZ_-/oardefault.jpg",
+    "https://i.ytimg.com/vi/abc123XYZ_-/hq720.jpg",
+    "https://i.ytimg.com/vi/abc123XYZ_-/hqdefault.jpg",
+  ]);
+  assert.deepEqual(home.thumbFallbackUrls({ id: "abc123XYZ_-" }), [
+    "https://i.ytimg.com/vi/abc123XYZ_-/hqdefault.jpg",
+    "https://i.ytimg.com/vi/abc123XYZ_-/mqdefault.jpg",
+  ]);
+  // Prefixed entityId from older cached feeds still derives.
+  assert.equal(home.normalizeVideoId("shortsshelfitemabc123XYZ_-"), "abc123XYZ_-");
+  assert.equal(home.normalizeVideoId("shorts-shelf-item-abc123XYZ_-"), "abc123XYZ_-");
+  assert.ok(home.thumbFallbackUrls({ id: "shortsshelfitemabc123XYZ_-" })[0].includes("/abc123XYZ_-/"));
+  assert.deepEqual(home.thumbFallbackUrls({ id: "not a video!" }), []);
+  assert.deepEqual(home.thumbFallbackUrls({}), []);
+});
+
+test("cards without backend thumbs render derived thumb + fallback chain", () => {
+  const short = home.renderShortCard({ id: "abc123XYZ_-", title: "S", isShort: true, thumbnails: [] });
+  assert.ok(short.includes('src="https://i.ytimg.com/vi/abc123XYZ_-/sardefault.jpg"'));
+  assert.ok(short.includes("oardefault.jpg|https://i.ytimg.com/vi/abc123XYZ_-/hq720.jpg"));
+  assert.ok(short.includes('referrerpolicy="no-referrer"'));
+  assert.ok(!short.includes("yt-card-thumb-empty"));
+
+  const broken = home.renderVideoCard({
+    id: "abc123XYZ_-", title: "V",
+    thumbnails: [{ url: "https://i.ytimg.com/vi/abc123XYZ_-/sardefault.jpg", width: 360, height: 202 }],
+  });
+  assert.ok(broken.includes('data-thumb-fallback="https://i.ytimg.com/vi/abc123XYZ_-/hqdefault.jpg|https://i.ytimg.com/vi/abc123XYZ_-/mqdefault.jpg"'));
+
+  const bare = home.renderVideoCard({ id: "abc123XYZ_-", title: "V", thumbnails: [] });
+  assert.ok(bare.includes('src="https://i.ytimg.com/vi/abc123XYZ_-/hqdefault.jpg"'));
+  assert.ok(bare.includes('data-thumb-fallback="https://i.ytimg.com/vi/abc123XYZ_-/mqdefault.jpg"'));
+});
+
+test("thumbnailSrcset: duplicate widths keep tallest, dup-only means no srcset", () => {
+  const dup = {
+    id: "abc123XYZ_-",
+    thumbnails: [
+      { url: "https://i.ytimg.com/vi/abc123XYZ_-/oardefault.jpg?sqp=a", width: 405, height: 608 },
+      { url: "https://i.ytimg.com/vi/abc123XYZ_-/oardefault.jpg?sqp=b", width: 405, height: 720 },
+    ],
+  };
+  assert.equal(home.thumbnailSrcset(dup, { portrait: true }), "");
+  const mixed = {
+    id: "abc123XYZ_-",
+    thumbnails: [
+      ...dup.thumbnails,
+      { url: "https://i.ytimg.com/vi/abc123XYZ_-/oardefault.jpg?sqp=c", width: 270, height: 480 },
+    ],
+  };
+  const srcset = home.thumbnailSrcset(mixed, { portrait: true });
+  assert.ok(srcset.includes("sqp=b 405w"), srcset); // tallest 405 kept
+  assert.ok(!srcset.includes("sqp=a"));
+  assert.ok(srcset.includes("270w"));
+});
+
+test("shorts shelf first row eager is 7; SHORT_THUMB_SIZES matches smaller cards", () => {
+  const shorts = Array.from({ length: 14 }, (_, i) => ({
+    id: `s${i}abc12345`, title: `S${i}`, isShort: true,
+    thumbnails: [{ url: "https://i/s.jpg", width: 405, height: 720 }],
+  }));
+  const html = home.renderShelf({ title: "Shorts", kind: "shorts", videos: shorts }, 0, { eagerFirstRow: true });
+  assert.equal((html.match(/loading="eager"/g) || []).length, 7);
+  assert.ok(home.SHORT_THUMB_SIZES.includes("230px"));
+});
+
+test("stripPaintClasses removes img-fade so restored thumbs are visible", () => {
+  const stored = `<div class="yt-short-thumb"><img class="img-fade" src="x.jpg"></div><img class="yt-chan-ava img-fade loaded" src="a.jpg">`;
+  const out = home.stripPaintClasses(stored);
+  assert.ok(!out.includes("img-fade"), out);
+  assert.ok(out.includes("yt-chan-ava"), out);
+});
+
+test("wireThumbFallbacks advances chain on error and 120x90 placeholder, then stops", () => {
+  const handlers = {};
+  const fakeDoc = { addEventListener: (type, fn) => { handlers[type] = fn; } };
+  home.wireThumbFallbacks(fakeDoc);
+  const img = {
+    tagName: "IMG",
+    dataset: { thumbFallback: "https://i.ytimg.com/vi/x/oardefault.jpg|https://i.ytimg.com/vi/x/hq720.jpg" },
+    src: "https://i.ytimg.com/vi/x/sardefault.jpg",
+    naturalWidth: 113, naturalHeight: 85, // density-corrected 120x90 placeholder
+    removeAttribute() {},
+  };
+  // 404 placeholder body loads as 120x90 -> advance.
+  handlers.load({ target: img });
+  assert.equal(img.src, "https://i.ytimg.com/vi/x/oardefault.jpg");
+  // Real error -> advance to last, chain cleared.
+  handlers.error({ target: img });
+  assert.equal(img.src, "https://i.ytimg.com/vi/x/hq720.jpg");
+  assert.equal(img.dataset.thumbFallback, undefined);
+  // Exhausted: further errors do nothing (no loop).
+  handlers.error({ target: img });
+  assert.equal(img.src, "https://i.ytimg.com/vi/x/hq720.jpg");
+});
+
+test("CSP: meta and tauri.conf identical, img-src covers thumbnail hosts", async () => {
+  const { readFileSync } = await import("node:fs");
+  const html = readFileSync(new URL("./index.html", import.meta.url), "utf8");
+  const meta = html.match(/http-equiv="Content-Security-Policy"\s+content="([^"]+)"/)[1];
+  const conf = JSON.parse(readFileSync(new URL("../../src-tauri/tauri.conf.json", import.meta.url), "utf8"));
+  assert.equal(conf.app.security.csp, meta);
+  const imgSrc = meta.split(";").map((d) => d.trim()).find((d) => d.startsWith("img-src"));
+  for (const host of ["https://*.ytimg.com", "https://img.youtube.com", "https://*.ggpht.com", "https://*.googleusercontent.com", "https://dearrow-thumb.ajay.app"]) {
+    assert.ok(imgSrc.includes(host), host);
+  }
 });

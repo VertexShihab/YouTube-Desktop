@@ -178,3 +178,11 @@ test("comments is arity-2 and sort resolves to the remembered token", async () =
   const fresh = loadWithTauri();
   await assert.rejects(() => fresh.youtube.comments("TOP", "newest"), /not available/);
 });
+
+test("invalidateWatch exists with and without Tauri and never invokes", async () => {
+  const { youtube, calls } = loadWithTauri();
+  await youtube.invalidateWatch("vid1");
+  assert.deepEqual(calls, []);
+  const bare = loadWithoutTauri();
+  await bare.invalidateWatch("vid1"); // resolves, does not reject
+});

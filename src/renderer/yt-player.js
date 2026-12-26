@@ -2,17 +2,25 @@
 // dash_pair streams), syncs the two, applies SponsorBlock skip, handles
 // quality switching and stream-expiry re-resolve.
 //
-// For `dash_pair` / `progressive` streams the direct googlevideo URL is tried
-// first: the <video>/<audio> elements load it themselves (Chromium sends the
-// Range requests). If that fails, the stream goes through the loopback media
-// proxy (`yt_stream_proxy` → /media), which adds the client's User-Agent /
-// Referer. `hls` streams always go through the proxy, because hls.js fetches
-// the playlists.
+// `dash_pair` / `progressive` streams go through the loopback media
+// proxy (`yt_stream_proxy` → /media) first: the signed URLs were
+// minted for the VISIONOS client, and the proxy sends that client's
+// User-Agent / Referer and caps upstream ranges at a bounded span
+// (googlevideo throttles the open-ended Range a media element sends
+// direct, without ever erroring). The direct googlevideo URL is the
+// fallback when the proxy path errors. `hls` streams always go
+// through the proxy, because hls.js fetches the playlists.
 //
 // Fast first frame (research item 16): in Auto (no explicit popup
-// pick) playback starts at <=720p, preferring 480p, then ramps once
-// to the user's quality cap after playback is stable. An explicit
-// setQuality() pick cancels the ramp and is never overridden.
+// pick) playback starts at 720p (lower when bandwidth memory says
+// the connection is slow, straight at the cap when it proves fast),
+// then ramps once to the user's quality cap only when the buffer
+// proves the connection can carry it. A <video> src swap discards
+// the whole buffer, so a ramp/downshift swap is a rebuffer: swaps
+// are kept rare and evidence-based. A stall watchdog switches a
+// throttled direct stream to the media proxy and downshifts Auto
+// quality instead of buffering forever at the cap. An explicit
+// setQuality() pick cancels the ramp/downshift, never overridden.
 //
 // Pure helpers (pickQuality, pickStartQuality, shouldRamp,
 // coveringSegment, formatTime, ...) are unit tested with Node.
@@ -57,19 +65,19 @@ export const START_MAX_HEIGHT = 720;
 /**
  * The start/ramp plan for Auto playback under cap `maxHeight`
  * (0 = highest available). `target` is what pickQuality would have
- * started before; when the target is above 720p and a lower
- * rendition exists, `start` is that lower rendition (480p when
- * available, else the highest at or under 720p; dash_pair preferred
- * on a tie so the audio track carries over the ramp) and `ramp`
- * says to switch up to `target` once playback is stable. A single
- * quality, an HLS-only list, or a cap at/under 720p never ramps.
+ * started before. The start cap comes from bandwidth memory
+ * (startCapFromBandwidth): a proven-fast connection may start
+ * straight at the target (no ramp swap, no swap rebuffer), the
+ * default starts at 720p, a proven-slow one at 480p/360p. When the
+ * start sits under the target, `ramp` says to switch up once the
+ * buffer proves the connection (shouldRamp). A single quality or
+ * an HLS-only list never ramps.
  */
 export function pickStartQuality(streams, maxHeight, startOpts = {}) {
   const target = pickQuality(streams, maxHeight);
-  const cap = Math.min(START_MAX_HEIGHT, Number(startOpts.cap) || START_MAX_HEIGHT);
-  const prefer = Number(startOpts.preferHeight) || 480;
-  if (!target || target.kind === "hls" || !(target.height > cap) ||
-      (cap >= START_MAX_HEIGHT && !(target.height > START_MAX_HEIGHT))) {
+  const cap = Number(startOpts.cap) || START_MAX_HEIGHT;
+  const prefer = Number(startOpts.preferHeight) || START_MAX_HEIGHT;
+  if (!target || target.kind === "hls" || !(target.height > cap)) {
     return { start: target, target, ramp: false };
   }
   const candidates = (Array.isArray(streams) ? streams : []).filter(
@@ -97,6 +105,42 @@ export function pickStartQuality(streams, maxHeight, startOpts = {}) {
   return { start, target, ramp: start !== target };
 }
 
+/** The next-lower rendition under `current` (stream or height), or
+ *  null. Same kind preferred so a downshift keeps the audio track. */
+export function pickDownshift(streams, current) {
+  const height = Number(current?.height ?? current) || 0;
+  if (!height) return null;
+  const list = (Array.isArray(streams) ? streams : []).filter(
+    (s) => s && s.url && s.kind !== "hls" && s.height > 0 && s.height < height
+  );
+  if (!list.length) return null;
+  const sameKind = current?.kind ? list.filter((s) => s.kind === current.kind) : [];
+  const pool = sameKind.length ? sameKind : list;
+  return pool.reduce((best, s) => (s.height > best.height ? s : best), pool[0]);
+}
+
+/**
+ * What the stall watchdog should do about a stall of `stallMs`:
+ * "proxy" (same stream through the loopback proxy — a direct
+ * googlevideo URL can be range-throttled without ever erroring, so
+ * waiting for an error event never recovers), "downshift" (Auto
+ * quality one step down), or null (keep waiting). Before the first
+ * frame, data already flowing slowly means the connection is the
+ * limit, so downshift beats restarting the same quality through
+ * the proxy; no data at all means the direct path is hanging.
+ * An explicit quality pick is never downshifted.
+ */
+export function stallAction({ mode = "direct", explicit = false, currentHeight = 0,
+  lowerHeight = 0, stallMs = 0, firstFrameSeen = false, bufferedAhead = 0 } = {}) {
+  const threshold = firstFrameSeen ? 4000 : 5000;
+  if (!(stallMs >= threshold)) return null;
+  const canDownshift = !explicit && lowerHeight > 0 && lowerHeight < currentHeight;
+  if (!firstFrameSeen && bufferedAhead > 0.5 && canDownshift) return "downshift";
+  if (mode === "direct") return "proxy";
+  if (canDownshift) return "downshift";
+  return null;
+}
+
 /** Seconds buffered ahead of `t`. `ranges` is a TimeRanges or an
  *  array of [start, end] pairs (tests). */
 export function bufferedAheadAt(ranges, t) {
@@ -117,10 +161,11 @@ export function bufferedAheadAt(ranges, t) {
 }
 
 /**
- * Whether the pending quality ramp may fire now: playback actually
- * running, a few seconds played, and enough buffered ahead that the
- * connection is clearly keeping up (fast path), or a longer played
- * stretch with a thinner buffer (slow path). Never after an
+ * Whether the pending quality ramp may fire now. The swap throws
+ * away the buffered video and rebuffers at the higher bitrate, so
+ * it only fires when the buffer proves headroom (8s+ ahead early,
+ * or 4s+ after a longer stretch); otherwise playback stays at the
+ * start quality instead of swapping into a stall. Never after an
  * explicit user pick, never twice, and not near the end where the
  * switch would cost more than it gains.
  */
@@ -128,8 +173,8 @@ export function shouldRamp({ explicit = false, ramped = false, paused = false, e
   playedSecs = 0, bufferedAhead = 0, currentTime = 0, duration = 0 } = {}) {
   if (explicit || ramped || paused || ended) return false;
   if (duration > 0 && duration - currentTime < 20) return false;
-  if (playedSecs >= 2.5 && bufferedAhead >= 6) return true;
-  if (playedSecs >= 10 && bufferedAhead >= 2) return true;
+  if (playedSecs >= 2 && bufferedAhead >= 8) return true;
+  if (playedSecs >= 15 && bufferedAhead >= 4) return true;
   return false;
 }
 
@@ -140,6 +185,10 @@ export const HLS_BUFFER_CONFIG = {
   enableWorker: true,
   maxBufferLength: 60,
   maxMaxBufferLength: 120,
+  // The 60MB default size cap cuts the 60s length target short at
+  // high bitrates; 96MB lets the length target actually be reached.
+  maxBufferSize: 96 * 1000 * 1000,
+  backBufferLength: 60,
   startFragPrefetch: true,
   capLevelToPlayerSize: true,
 };
@@ -592,17 +641,39 @@ export function foldBandwidthSample(memory, sampleKbps, startHeight) {
 
 /**
  * The fast-first-frame start cap the remembered bandwidth earns:
- * a proven fast connection may start at 720p instead of 480p; a
- * slow one starts at 360p/480p so the first frame is not a stall.
- * No memory keeps the classic 720 cap (480 preferred inside it).
+ * a proven fast connection starts straight at 1080p (no ramp
+ * swap), a slow one at 360p/480p so the first frame is not a
+ * stall. No memory starts at 720p.
  */
 export function startCapFromBandwidth(memory) {
   const kbps = Number(memory?.kbps) || 0;
-  if (!kbps || !(memory?.samples > 0)) return { cap: START_MAX_HEIGHT, preferHeight: 480 };
-  if (kbps >= 6000) return { cap: START_MAX_HEIGHT, preferHeight: 720 };
-  if (kbps >= 2500) return { cap: START_MAX_HEIGHT, preferHeight: 480 };
+  // No memory: 720p start. The old 480p start guaranteed a ramp
+  // swap (a full rebuffer) a few seconds into every video.
+  if (!kbps || !(memory?.samples > 0)) return { cap: START_MAX_HEIGHT, preferHeight: 720 };
+  // Proven fast enough for 1080p with headroom: start at the cap
+  // directly, no ramp swap at all.
+  if (kbps >= 6000) return { cap: 1080, preferHeight: 1080 };
+  if (kbps >= 2500) return { cap: START_MAX_HEIGHT, preferHeight: 720 };
   if (kbps >= 1200) return { cap: 480, preferHeight: 480 };
   return { cap: 360, preferHeight: 360 };
+}
+
+/**
+ * Throughput (kbps) one buffer-growth sample proves, or 0 when the
+ * sample says nothing about capacity: when the buffer is deep and
+ * only grows at playback speed, Chromium has stopped downloading
+ * ahead (its buffer cap), so the sample would read as the current
+ * rendition's bitrate and drag the memory down to it — the start
+ * cap could then never be earned. A sample counts when download
+ * outpaces playback, or when the buffer is thin (download-bound).
+ */
+export function bandwidthSampleKbps({ gainedSecs = 0, wallSecs = 0, bufferedAhead = 0,
+  height = 0, stream = null } = {}) {
+  if (!(wallSecs > 0) || !(gainedSecs > 0.2)) return 0;
+  const ratio = gainedSecs / wallSecs;
+  if (ratio < 1.15 && bufferedAhead > 10) return 0;
+  const kbps = Math.round(ratio * approxBitrateKbps(height, stream));
+  return kbps >= 150 && kbps <= 80000 ? kbps : 0;
 }
 
 export function readBandwidthMemory(store) {
@@ -752,6 +823,10 @@ export async function attachPlayer(videoEl, audioEl, streams, opts) {
   attemptIdRef.id = attemptId;
   // How the current stream is being loaded: "direct" | "proxy" | "hls".
   let mode = "direct";
+  let loadStartedAt = Date.now();
+  let waitingSince = null;
+  let triedDirectFallback = false;
+  let lastStallActionAt = 0;
   // Guards re-entry of the error handler while it switches sources.
   let busy = false;
   // A newer load() supersedes one still awaiting proxy / lazy hls.js.
@@ -773,19 +848,32 @@ export async function attachPlayer(videoEl, audioEl, streams, opts) {
     }
   };
 
+  // Corrective audio seeks are rate-limited and never chase a
+  // still-loading audio element: seeking it on every timeupdate
+  // (its currentTime sits at 0 while the video advances) restarts
+  // its range request each time, so the audio never buffers.
+  let lastAudioSeekAt = 0;
+  const seekAudioToVideo = (force = false) => {
+    if (!currentAudioEl || !currentAudioEl.getAttribute("src")) return;
+    const drift = Math.abs((currentAudioEl.currentTime || 0) - (videoEl.currentTime || 0));
+    if (!force && drift <= 0.35) return;
+    if (!force && (currentAudioEl.readyState || 0) < 2) return;
+    const now = Date.now();
+    if (!force && now - lastAudioSeekAt < 2000) return;
+    lastAudioSeekAt = now;
+    try { currentAudioEl.currentTime = videoEl.currentTime || 0; } catch { /* ignore */ }
+  };
   const syncAudio = () => {
     if (!currentAudioEl) return;
-    if (Math.abs((currentAudioEl.currentTime || 0) - (videoEl.currentTime || 0)) > 0.25) {
-      currentAudioEl.currentTime = videoEl.currentTime || 0;
-    }
+    seekAudioToVideo();
     if (videoEl.paused && !currentAudioEl.paused) currentAudioEl.pause();
     if (!videoEl.paused && currentAudioEl.paused) currentAudioEl.play().catch(() => {});
   };
 
-  const onPlay = () => { if (currentAudioEl) { currentAudioEl.currentTime = videoEl.currentTime; currentAudioEl.play().catch(() => {}); } };
+  const onPlay = () => { if (currentAudioEl) { seekAudioToVideo(); currentAudioEl.play().catch(() => {}); } };
   const onPause = () => { if (currentAudioEl) currentAudioEl.pause(); };
   const onEnded = () => { if (currentAudioEl) currentAudioEl.pause(); opts.onEnded && opts.onEnded(); };
-  const onSeeked = () => { if (currentAudioEl) { currentAudioEl.currentTime = videoEl.currentTime; if (!videoEl.paused) currentAudioEl.play().catch(() => {}); } };
+  const onSeeked = () => { if (currentAudioEl) { seekAudioToVideo(true); if (!videoEl.paused) currentAudioEl.play().catch(() => {}); } };
   const onRate = () => { if (currentAudioEl) currentAudioEl.playbackRate = videoEl.playbackRate; };
   // The <audio> element has its own volume and mute state: follow the <video>
   // controls' volume slider and mute button.
@@ -810,11 +898,19 @@ export async function attachPlayer(videoEl, audioEl, streams, opts) {
     } catch { /* ignore */ }
   };
 
-  /** Moves the video (and the audio track, when present) to `t` seconds. */
-  const seekBoth = (t) => {
+  /** Moves the video (and the audio track, when present) to `t`
+   *  seconds. The audio element is only seeked when it is actually
+   *  somewhere else (or `forceAudio`): on a quality switch the audio
+   *  track is unchanged and already at `t`, and seeking it anyway
+   *  flushes its buffer and adds a second rebuffer to the swap. */
+  const seekBoth = (t, forceAudio = false) => {
     try { videoEl.currentTime = t; } catch { /* ignore */ }
     if (currentAudioEl && currentAudioEl.getAttribute("src")) {
-      try { currentAudioEl.currentTime = t; } catch { /* ignore */ }
+      const drift = Math.abs((currentAudioEl.currentTime || 0) - t);
+      if (forceAudio || drift > 0.5) {
+        lastAudioSeekAt = Date.now();
+        try { currentAudioEl.currentTime = t; } catch { /* ignore */ }
+      }
     }
   };
 
@@ -835,8 +931,8 @@ export async function attachPlayer(videoEl, audioEl, streams, opts) {
       // only (re)load it when its URL changes, so switching quality keeps the
       // buffered audio playing instead of restarting it.
       if (currentAudioEl.getAttribute("src") !== audioSrc) {
-        currentAudioEl.src = audioSrc;
         currentAudioEl.preload = "auto";
+        currentAudioEl.src = audioSrc;
         currentAudioEl.load();
       }
       currentAudioEl.playbackRate = videoEl.playbackRate || 1;
@@ -852,6 +948,62 @@ export async function attachPlayer(videoEl, audioEl, streams, opts) {
     videoEl.load();
   };
 
+  /**
+   * Re-points the current stream through the loopback proxy (right
+   * User-Agent/Referer, bounded upstream ranges), keeping position
+   * and play state. Returns true when the switch happened.
+   */
+  const switchToProxy = async (stream) => {
+    if (!stream || !stream.url || typeof api.streamProxy !== "function") return false;
+    const at = videoEl.currentTime || 0;
+    const wasPlaying = !videoEl.paused && !videoEl.ended;
+    let pr;
+    try { pr = await api.streamProxy(stream); } catch { return false; }
+    if (stopped) return false;
+    const vUrl = streamVideoUrl(pr, stream);
+    const aUrl = audioOverrideUrl() ? null : streamAudioUrl(pr, stream);
+    if (!vUrl || vUrl === (videoEl.currentSrc || videoEl.src)) return false;
+    mode = "proxy";
+    loadStartedAt = Date.now();
+    waitingSince = null;
+    if (aUrl && currentAudioEl && currentAudioEl.getAttribute("src") !== aUrl) {
+      currentAudioEl.preload = "auto";
+      currentAudioEl.src = aUrl;
+      currentAudioEl.load();
+    }
+    videoEl.addEventListener("loadedmetadata", () => {
+      seekBoth(at, true);
+      if (wasPlaying || !firstFrameSeen) tryPlay();
+    }, { once: true });
+    videoEl.preload = "auto";
+    videoEl.src = vUrl;
+    videoEl.load();
+    setStatus("");
+    return true;
+  };
+
+  /**
+   * Falls back to the direct googlevideo URLs (proxy path errored),
+   * keeping position and play state.
+   */
+  const switchToDirect = (stream) => {
+    if (!stream || !stream.url) return false;
+    const at = videoEl.currentTime || 0;
+    const wasPlaying = !videoEl.paused && !videoEl.ended;
+    mode = "direct";
+    loadStartedAt = Date.now();
+    waitingSince = null;
+    const override = audioOverrideUrl();
+    const aUrl = override || (stream.kind === "dash_pair" && stream.audioUrl ? stream.audioUrl : null);
+    videoEl.addEventListener("loadedmetadata", () => {
+      seekBoth(at, true);
+      if (wasPlaying || !firstFrameSeen) tryPlay();
+    }, { once: true });
+    applySources(stream.url, aUrl, !!override && stream.kind !== "dash_pair");
+    setStatus("");
+    return true;
+  };
+
   const onVideoError = async () => {
     if (stopped || busy) return;
     // An error with no source is the element being torn down or
@@ -860,34 +1012,26 @@ export async function attachPlayer(videoEl, audioEl, streams, opts) {
     busy = true;
     try {
       const stream = currentStream;
-      // 1. Direct googlevideo URL failed: try the loopback proxy, which sends
-      //    the client's User-Agent and Referer with the request.
-      if (mode === "direct" && stream && stream.url) {
-        mode = "proxy";
-        setStatus("Trying the media proxy…");
-        try {
-          const pr = await api.streamProxy(stream);
-          const vUrl = streamVideoUrl(pr, stream);
-          const aUrl = audioOverrideUrl() ? null : streamAudioUrl(pr, stream);
-          const hadSrc = videoEl.currentSrc || videoEl.src;
-          if (vUrl && vUrl !== hadSrc) {
-            if (aUrl && currentAudioEl) {
-              currentAudioEl.src = aUrl;
-              currentAudioEl.load();
-            }
-            videoEl.src = vUrl;
-            videoEl.load();
-            setStatus("");
-            return;
-          }
-        } catch { /* fall through to re-resolve below */ }
+      // 1. One path failed: try the other (proxy first, direct
+      //    fallback; a direct stall may already have switched back).
+      if (mode === "proxy" && stream && stream.url && !triedDirectFallback) {
+        triedDirectFallback = true;
+        setStatus("Trying the direct stream…");
+        if (switchToDirect(stream)) return;
       }
-      // 2. The proxy path failed too. The signed URL itself is being
+      if (mode === "direct" && stream && stream.url) {
+        setStatus("Trying the media proxy…");
+        if (await switchToProxy(stream)) return;
+      }
+      // 2. Both paths failed. The signed URL itself is being
       //    refused (expired, or range-limited for this visitor: an
       //    open-ended Range gets 403 while a 1-byte probe succeeds,
       //    so probing cannot tell). The only recovery is minting
       //    fresh streams — hand back to the page to re-resolve.
       //    The caller caps auto-retries and offers a manual retry.
+      //    The proxy saw the upstream 403/410 and invalidated the
+      //    cached resolution, so the re-resolve mints fresh URLs
+      //    instead of being handed the same dead ones.
       if (opts.onExpired) {
         setStatus("Stream refused, reloading…");
         opts.onExpired();
@@ -1004,6 +1148,9 @@ export async function attachPlayer(videoEl, audioEl, streams, opts) {
     const resumePlay = opts.resumePlay !== false;
     const seq = ++loadSeq;
     currentStream = stream;
+    loadStartedAt = Date.now();
+    waitingSince = null;
+    triedDirectFallback = false;
     destroyHls();
     busy = false;
     videoEl.addEventListener("loadedmetadata", () => {
@@ -1036,7 +1183,12 @@ export async function attachPlayer(videoEl, audioEl, streams, opts) {
         if (stopped || seq !== loadSeq) return;
       }
       if (HlsCtor && HlsCtor.isSupported && HlsCtor.isSupported()) {
-        hls = new HlsCtor({ ...HLS_BUFFER_CONFIG });
+        hls = new HlsCtor({
+          ...HLS_BUFFER_CONFIG,
+          // Start level from remembered bandwidth instead of the
+          // 500kbps default guess (which starts HLS at the bottom).
+          abrEwmaDefaultEstimate: Math.max(500000, (bandwidthMemory?.kbps || 0) * 1000),
+        });
         hls.loadSource(vUrl);
         hls.attachMedia(videoEl);
         hls.on(HlsCtor.Events.ERROR, (_evt, data) => {
@@ -1060,10 +1212,25 @@ export async function attachPlayer(videoEl, audioEl, streams, opts) {
       setStatus("");
       return;
     }
-    // dash_pair / progressive: the direct googlevideo URLs first.
-    mode = "direct";
+    // dash_pair / progressive: loopback proxy first (module header),
+    // direct googlevideo URLs only if the proxy is unavailable.
     const override = audioOverrideUrl();
     const aUrl = override || (stream.kind === "dash_pair" && stream.audioUrl ? stream.audioUrl : null);
+    if (typeof api.streamProxy === "function") {
+      try {
+        const pr = await api.streamProxy(stream);
+        if (stopped || seq !== loadSeq) return;
+        const vUrl = streamVideoUrl(pr, stream);
+        const pUrl = override || streamAudioUrl(pr, stream);
+        if (vUrl) {
+          mode = "proxy";
+          applySources(vUrl, pUrl, !!override && stream.kind !== "dash_pair");
+          setStatus("");
+          return;
+        }
+      } catch { /* proxy unavailable: direct below */ }
+    }
+    mode = "direct";
     applySources(stream.url, aUrl, !!override && stream.kind !== "dash_pair");
     setStatus("");
   }
@@ -1310,12 +1477,17 @@ export async function attachPlayer(videoEl, audioEl, streams, opts) {
     if (wallSecs < 2) return;
     const gainedSecs = end - bwSample.end;
     bwSample = { at: now, end };
-    if (gainedSecs <= 0.2) return;
     // Buffered seconds gained per wall second, at this rendition's
-    // bitrate, is the throughput the connection just proved.
-    const kbps = Math.round((gainedSecs / wallSecs) *
-      approxBitrateKbps(currentStream?.height, currentStream));
-    if (kbps < 150 || kbps > 80000) return;
+    // bitrate, is the throughput the connection just proved —
+    // unless the buffer is deep and Chromium stopped downloading
+    // ahead, in which case the sample proves nothing (see
+    // bandwidthSampleKbps) and must not drag the memory down.
+    const kbps = bandwidthSampleKbps({
+      gainedSecs, wallSecs,
+      bufferedAhead: Math.max(0, end - (videoEl.currentTime || 0)),
+      height: currentStream?.height, stream: currentStream,
+    });
+    if (!kbps) return;
     bwMemory = foldBandwidthSample(bwMemory, kbps, qoe.rebufferCount === 0 ? qoe.startHeight : 0);
     if (now - bwWrittenAt > 5000) {
       bwWrittenAt = now;
@@ -1594,6 +1766,62 @@ export async function attachPlayer(videoEl, audioEl, streams, opts) {
     }
   };
 
+  /* ---- stall watchdog ----
+   * A throttled direct URL and an over-cap quality both present as
+   * endless buffering with no error event. Once a second: if the
+   * element has been waiting (or has no first frame) past the
+   * threshold, switch direct -> proxy, else downshift Auto quality
+   * one step. Actions are spaced so each gets time to prove itself. */
+  const checkStall = async () => {
+    if (stopped || busy || !currentStream || mode === "hls") return;
+    if (videoEl.paused || videoEl.ended || videoEl.seeking) {
+      waitingSince = null;
+      loadStartedAt = Date.now(); // a pause is not a stall
+      return;
+    }
+    if (!videoEl.getAttribute("src") && !videoEl.currentSrc) return;
+    const now = Date.now();
+    const ready = (videoEl.readyState || 0) >= 3;
+    if (ready) { waitingSince = null; return; }
+    if (waitingSince == null) waitingSince = firstFrameSeen ? now : loadStartedAt;
+    const stallStart = Math.max(waitingSince, lastStallActionAt);
+    const pool = (selectedAudio && streamsForTrack(selectedAudio.id)) || streams;
+    const lower = pickDownshift(pool, currentStream);
+    const action = stallAction({
+      mode,
+      explicit: explicitQuality,
+      currentHeight: currentStream.height || 0,
+      lowerHeight: lower ? lower.height || 0 : 0,
+      stallMs: now - stallStart,
+      firstFrameSeen,
+      bufferedAhead: bufferedAheadAt(videoEl.buffered, videoEl.currentTime || 0),
+    });
+    if (!action) return;
+    lastStallActionAt = now;
+    waitingSince = now;
+    if (action === "proxy") {
+      busy = true;
+      try {
+        noteQoe("stall-proxy", { atSecs: Math.round(videoEl.currentTime || 0) });
+        await switchToProxy(currentStream);
+      } finally { busy = false; }
+      return;
+    }
+    if (lower) {
+      rampTarget = null;
+      qoe.qualitySwitches.push({
+        from: currentStream.height || 0, to: lower.height || 0,
+        atSecs: Math.round(videoEl.currentTime || 0), manual: false,
+      });
+      noteQoe("stall-downshift", { toHeight: lower.height || 0 });
+      playerToast(`Quality ${lower.height}p (connection)`, 2200);
+      load(lower, { resumeAt: videoEl.currentTime || 0, resumePlay: true });
+    }
+  };
+  const stallTimer = typeof setInterval === "function"
+    ? setInterval(() => { checkStall().catch(() => {}); }, 1000)
+    : null;
+
   await load(currentStream);
   mountExtras();
 
@@ -1622,6 +1850,7 @@ export async function attachPlayer(videoEl, audioEl, streams, opts) {
     },
     stop() {
       stopped = true;
+      if (stallTimer != null) clearInterval(stallTimer);
       cleanupExtras();
       destroyHls();
       videoEl.removeEventListener("play", onPlay);
@@ -1642,7 +1871,7 @@ export async function attachPlayer(videoEl, audioEl, streams, opts) {
       if (status.parentElement) status.remove();
     },
     getTime() { return videoEl.currentTime || 0; },
-    seekTo(t) { seekBoth(Math.max(0, Number(t) || 0)); },
+    seekTo(t) { seekBoth(Math.max(0, Number(t) || 0), true); },
     setSpeed(rate) {
       videoEl.playbackRate = Number(rate) || 1;
       if (currentAudioEl) currentAudioEl.playbackRate = videoEl.playbackRate;

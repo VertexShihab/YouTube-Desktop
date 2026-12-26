@@ -627,6 +627,27 @@ impl StreamCache {
         }
     }
 
+    /// Drops every entry whose streams contain `url` (video, audio
+    /// or HLS). The media proxy calls this on an upstream 403/410:
+    /// the renderer then re-resolves and must mint fresh URLs, not
+    /// be handed the same dead ones back from this cache (the
+    /// recovery path does not pass `refresh`). Returns entries dropped.
+    pub fn invalidate_url(&self, url: &str) -> usize {
+        if url.is_empty() {
+            return 0;
+        }
+        match self.entries.lock() {
+            Ok(mut entries) => {
+                let before = entries.len();
+                entries.retain(|_, e| {
+                    !e.info.streams.iter().any(|s| s.url == url || s.audio_url.as_deref() == Some(url))
+                });
+                before - entries.len()
+            }
+            Err(_) => 0,
+        }
+    }
+
     /// Drops every entry for a video (any quality/track/session).
     pub fn invalidate_video(&self, video_id: &str) {
         if let Ok(mut entries) = self.entries.lock() {
@@ -773,7 +794,7 @@ async fn resolve_stream_uncached(client: &InnertubeClient, http: &reqwest::Clien
             // Ask for the web script only if some format needs it.
             let needs_solver = needs_solve(&resp);
             let web_player: Option<Player> = if needs_solver { solver.player(http, Script::Web).await.ok() } else { None };
-            if let Some(streams) = solved_streams(&resp, web_player.as_ref(), solver, audio_track_id).await {
+            if let Some(streams) = solved_streams(&resp, web_player.as_ref(), solver, audio_track_id, max_height).await {
                 if !streams.is_empty() {
                     info.playability_status = "OK".to_owned();
                     info.streams = streams;
@@ -787,7 +808,7 @@ async fn resolve_stream_uncached(client: &InnertubeClient, http: &reqwest::Clien
                     if let Ok(mut second) = client.call(&WEB, "player", body, session).await {
                         strip_ads(&mut second);
                         note_player_response(&mut info, &second);
-                        if let Some(streams) = solved_streams(&second, Some(&p), solver, audio_track_id).await {
+                        if let Some(streams) = solved_streams(&second, Some(&p), solver, audio_track_id, max_height).await {
                             if !streams.is_empty() {
                                 info.playability_status = "OK".to_owned();
                                 info.streams = streams;
@@ -817,7 +838,7 @@ async fn resolve_stream_uncached(client: &InnertubeClient, http: &reqwest::Clien
                     info.details = Some(player_details(&resp, video_id));
                 }
                 note_player_response(&mut info, &resp);
-                if let Some(streams) = solved_streams(&resp, Some(&tv_player), solver, audio_track_id).await {
+                if let Some(streams) = solved_streams(&resp, Some(&tv_player), solver, audio_track_id, max_height).await {
                     if !streams.is_empty() {
                         info.playability_status = "OK".to_owned();
                         info.streams = streams;
@@ -888,7 +909,15 @@ pub fn needs_solve(resp: &Value) -> bool {
 }
 
 /// Turns a WEB/TV player response into stream choices, solving ciphers with `player`.
-async fn solved_streams(resp: &Value, player: Option<&Player>, solver: &Solver, audio_track_id: Option<&str>) -> Option<Vec<StreamChoice>> {
+///
+/// Every H.264 height at/under `max_height` becomes a `dash_pair`
+/// (best bitrate per height, one shared solved audio URL), like
+/// [`pick_streams_with_audio`]: the renderer needs the ladder for
+/// its start/ramp/downshift choices. This path used to return only
+/// the single highest format — ignoring the quality cap — so a
+/// WEB/TV-resolved video started at the top with no way down when
+/// it buffered.
+async fn solved_streams(resp: &Value, player: Option<&Player>, solver: &Solver, audio_track_id: Option<&str>, max_height: u32) -> Option<Vec<StreamChoice>> {
     let sd = &resp["streamingData"];
     let formats = sd["adaptiveFormats"].as_array().cloned().unwrap_or_default();
     let progressive = sd["formats"].as_array().cloned().unwrap_or_default();
@@ -896,8 +925,18 @@ async fn solved_streams(resp: &Value, player: Option<&Player>, solver: &Solver, 
     let mut out: Vec<StreamChoice> = Vec::new();
 
     // Adaptive H.264 + AAC, both with a url or a signatureCipher.
-    let mut videos: Vec<&Value> = formats.iter().filter(|f| is_h264(f) && (f.get("url").is_some() || f.get("signatureCipher").is_some())).collect();
-    videos.sort_by(|a, b| b["height"].as_u64().unwrap_or(0).cmp(&a["height"].as_u64().unwrap_or(0)));
+    let mut videos: Vec<&Value> = formats
+        .iter()
+        .filter(|f| is_h264(f) && (f.get("url").is_some() || f.get("signatureCipher").is_some()))
+        .filter(|f| {
+            let h = f["height"].as_u64().unwrap_or(0) as u32;
+            max_height == 0 || h <= max_height
+        })
+        .collect();
+    videos.sort_by(|a, b| {
+        b["height"].as_u64().unwrap_or(0).cmp(&a["height"].as_u64().unwrap_or(0))
+            .then_with(|| b["bitrate"].as_u64().unwrap_or(0).cmp(&a["bitrate"].as_u64().unwrap_or(0)))
+    });
     let tracks = extract_audio_tracks(resp);
     let wanted = audio_track_id
         .and_then(|id| tracks.iter().find(|t| t.id == id))
@@ -907,24 +946,39 @@ async fn solved_streams(resp: &Value, player: Option<&Player>, solver: &Solver, 
         Some(t) if t.id != "default" => (Some(t.id.clone()), Some(t.language_code.clone()).filter(|l| !l.is_empty())),
         _ => (None, None),
     };
-    if let (Some(v), Some(a)) = (videos.first(), audio) {
-        if let (Some(vu), Some(au)) = (solve_format_url(v, player, solver).await, solve_format_url(a, player, solver).await) {
-            let h = v["height"].as_u64().unwrap_or(0) as u32;
-            out.push(StreamChoice {
-                kind: "dash_pair".to_owned(),
-                url: vu,
-                audio_url: Some(au),
-                label: v["qualityLabel"].as_str().map(str::to_owned).unwrap_or_else(|| format!("{h}p")),
-                height: h,
-                mime: v["mimeType"].as_str().unwrap_or("video/mp4").to_owned(),
-                expires_at,
-                audio_track_id: track_out,
-                audio_language: language_out,
-            });
+    if let Some(a) = audio {
+        if let Some(au) = solve_format_url(a, player, solver).await {
+            let mut seen_heights: Vec<u32> = Vec::new();
+            for v in videos {
+                let h = v["height"].as_u64().unwrap_or(0) as u32;
+                if seen_heights.contains(&h) {
+                    continue;
+                }
+                seen_heights.push(h);
+                if let Some(vu) = solve_format_url(v, player, solver).await {
+                    out.push(StreamChoice {
+                        kind: "dash_pair".to_owned(),
+                        url: vu,
+                        audio_url: Some(au.clone()),
+                        label: v["qualityLabel"].as_str().map(str::to_owned).unwrap_or_else(|| format!("{h}p")),
+                        height: h,
+                        mime: v["mimeType"].as_str().unwrap_or("video/mp4").to_owned(),
+                        expires_at,
+                        audio_track_id: track_out.clone(),
+                        audio_language: language_out.clone(),
+                    });
+                }
+            }
         }
     }
     if out.is_empty() {
-        if let Some(f) = progressive.iter().find(|f| is_progressive_mp4(f) && (f.get("url").is_some() || f.get("signatureCipher").is_some())) {
+        let mut prog: Vec<&Value> = progressive
+            .iter()
+            .filter(|f| is_progressive_mp4(f) && (f.get("url").is_some() || f.get("signatureCipher").is_some()))
+            .filter(|f| max_height == 0 || (f["height"].as_u64().unwrap_or(0) as u32) <= max_height)
+            .collect();
+        prog.sort_by(|a, b| b["height"].as_u64().unwrap_or(0).cmp(&a["height"].as_u64().unwrap_or(0)));
+        if let Some(f) = prog.first() {
             if let Some(u) = solve_format_url(f, player, solver).await {
                 let h = f["height"].as_u64().unwrap_or(0) as u32;
                 out.push(StreamChoice {
@@ -1273,6 +1327,36 @@ mod tests {
         let dub_key = StreamCacheKey::new("https://www.youtube.com", "vid1", 1080, Some("hi.5"), false);
         cache.put(key.clone(), info(Some(999_999)), 1000);
         assert!(cache.get(&dub_key, 1001).is_none());
+        // Invalidation by dead URL (proxy saw the upstream 403): the
+        // entry holding that URL goes, unrelated entries stay.
+        let other_key = StreamCacheKey::new("https://www.youtube.com", "vid2", 1080, None, false);
+        cache.put(other_key.clone(), PlayerInfo {
+            video_id: "vid2".into(),
+            streams: vec![StreamChoice { kind: "dash_pair".into(), url: "https://x/other".into(), audio_url: Some("https://x/a".into()), ..Default::default() }],
+            ..Default::default()
+        }, 1000);
+        assert_eq!(cache.invalidate_url("https://x/v"), 1);
+        assert!(cache.get(&key, 1001).is_none());
+        assert!(cache.get(&other_key, 1001).is_some());
+        assert_eq!(cache.invalidate_url("https://x/a"), 1, "audio URL match");
+        assert_eq!(cache.invalidate_url(""), 0);
+    }
+
+    #[tokio::test]
+    async fn solved_streams_returns_the_height_ladder_under_the_cap() {
+        // Plain URLs (nothing to solve): every height at/under the
+        // cap becomes a dash_pair sharing the one audio URL.
+        let resp = json!({"streamingData": {"adaptiveFormats": [
+            {"itag": 137, "mimeType": "video/mp4; codecs=\"avc1.640028\"", "url": "https://x/v1080", "height": 1080, "bitrate": 4000000, "qualityLabel": "1080p"},
+            {"itag": 136, "mimeType": "video/mp4; codecs=\"avc1.4D401F\"", "url": "https://x/v720", "height": 720, "bitrate": 2000000, "qualityLabel": "720p"},
+            {"itag": 135, "mimeType": "video/mp4; codecs=\"avc1.4D401E\"", "url": "https://x/v480", "height": 480, "bitrate": 1000000, "qualityLabel": "480p"},
+            {"itag": 140, "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"", "url": "https://x/a140", "bitrate": 128000}
+        ]}});
+        let solver = Solver::new(&std::env::temp_dir().join(format!("ytcore-solved-test-{}", std::process::id())));
+        let streams = solved_streams(&resp, None, &solver, None, 720).await.unwrap();
+        let heights: Vec<u32> = streams.iter().filter(|s| s.kind == "dash_pair").map(|s| s.height).collect();
+        assert_eq!(heights, vec![720, 480]);
+        assert!(streams.iter().all(|s| s.audio_url.as_deref() == Some("https://x/a140")));
     }
 
     #[tokio::test]

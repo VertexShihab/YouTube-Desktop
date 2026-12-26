@@ -4,7 +4,7 @@
 // narrow what is already loaded instead of pretending to re-query.
 
 import { escapeHtml, formatDuration, formatViews, bestThumbnail } from "./yt-state.js";
-import { registerCardVideo, wireCardMenus, applyDeArrow } from "./yt-home.js";
+import { registerCardVideo, wireCardMenus, applyDeArrow, thumbImg } from "./yt-home.js";
 import { icon } from "./icons.js";
 import {
   initialDisc,
@@ -22,7 +22,7 @@ export function renderChannelCard(channel) {
   const thumb = bestThumbnail(c.thumbnails, 200);
   return (
     `<a class="yt-channel-card" href="#/channel/${escapeHtml(c.id)}" data-channel-id="${escapeHtml(c.id)}" data-result-kind="channels">` +
-    `<div class="yt-avatar">` + (thumb ? `<img src="${escapeHtml(thumb)}" alt="" loading="lazy" />` : initialDisc(c.title, "yt-initial yt-initial-lg")) + `</div>` +
+    `<div class="yt-avatar">` + (thumb ? `<img src="${escapeHtml(thumb)}" alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer" />` : initialDisc(c.title, "yt-initial yt-initial-lg")) + `</div>` +
     `<div class="yt-channel-info">` +
     `<div class="yt-card-title">${escapeHtml(c.title || "")}</div>` +
     `<div class="yt-card-meta">${escapeHtml(c.handle || "")}${c.subscribers ? ` · ${escapeHtml(c.subscribers)}` : ""}</div>` +
@@ -38,7 +38,7 @@ export function renderPlaylistCard(playlist) {
   return (
     `<a class="yt-playlist-card" href="#/playlist/${escapeHtml(p.id)}" data-playlist-id="${escapeHtml(p.id)}" data-result-kind="playlists">` +
     `<div class="yt-card-thumb">` +
-    (thumb ? `<img src="${escapeHtml(thumb)}" alt="" loading="lazy" />` : `<div class="yt-card-thumb-empty"></div>`) +
+    (thumb ? `<img src="${escapeHtml(thumb)}" alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer" />` : `<div class="yt-card-thumb-empty"></div>`) +
     `<span class="yt-card-dur">${escapeHtml(String(p.videoCount || 0))} videos</span>` +
     `</div>` +
     `<div class="yt-card-body">${initialDisc(p.author)}<div class="yt-card-text">` +
@@ -49,17 +49,17 @@ export function renderPlaylistCard(playlist) {
 }
 
 /** A compact video row (used for search results). */
-export function renderVideoRow(video) {
+export function renderVideoRow(video, opts = {}) {
   registerCardVideo(video);
   const v = video || {};
-  const thumb = bestThumbnail(v.thumbnails, 480);
+  const thumb = bestThumbnail(v.thumbnails, 480) || v.thumb || "";
   const dur = v.isLive ? "LIVE" : v.durationSecs ? formatDuration(v.durationSecs) : "";
   const views = formatViews(v.viewCount);
   const meta = [views ? `${views} views` : "", v.publishedTime || ""].filter(Boolean).join(" · ");
   return (
     `<a class="yt-row-item" href="#/watch/${escapeHtml(v.id)}" data-video-id="${escapeHtml(v.id)}" data-result-kind="videos">` +
     `<div class="yt-card-thumb">` +
-    (thumb ? `<img src="${escapeHtml(thumb)}" alt="" loading="lazy" />` : `<div class="yt-card-thumb-empty"></div>`) +
+    (thumbImg(v, thumb, { portrait: !!v.isShort, eager: !!opts.eager }) || `<div class="yt-card-thumb-empty"></div>`) +
     (dur ? `<span class="yt-card-dur${v.isLive ? " live" : ""}">${escapeHtml(dur)}</span>` : "") +
     `</div>` +
     `<div class="yt-row-info">` +
@@ -242,8 +242,8 @@ export function renderSearchPage(page, query, filters = {}) {
     : "";
   const results = []
     .concat(channels.map(renderChannelCard))
-    .concat(videos.map(renderVideoRow))
-    .concat(playlists.map(renderPlaylistCard))
+    .concat(videos.map((v, i) => renderVideoRow(v, { eager: i < 3 })))
+    .concat(playlists.map((pl) => renderPlaylistCard(pl)))
     .join("");
   const counts = { all: videos.length + channels.length + playlists.length, videos: videos.length, channels: channels.length, playlists: playlists.length };
   const quick = `<div class="yt-chips" role="tablist">${SEARCH_FILTERS.filter((x) => x.key === "all" || counts[x.key] > 0)
@@ -365,8 +365,8 @@ export async function mountSearch(root, query, deps = {}) {
         list?.insertAdjacentHTML(
           "beforeend",
           (next.channels || []).map(renderChannelCard).join("") +
-            (next.videos || []).map(renderVideoRow).join("") +
-            (next.playlists || []).map(renderPlaylistCard).join("")
+            (next.videos || []).map((v) => renderVideoRow(v)).join("") +
+            (next.playlists || []).map((pl) => renderPlaylistCard(pl)).join("")
         );
         paintPage(root);
         applyDeArrow(root);

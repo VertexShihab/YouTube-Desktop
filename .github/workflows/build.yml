@@ -65,51 +65,32 @@ jobs:
         with:
           name: YouTube ${{ github.ref_name }}
           body: |
-            ## What's new in 1.2.0
-            - Home rebuilt YouTube-style inside the AniFam shell:
-              featured hero with high-resolution thumbnails, topic
-              chips as single-line pills with All selected, a
-              4-across video grid with 5-across Shorts shelves,
-              and unlimited scroll loading as you go.
-            - Hovering a video plays a muted preview inside the
-              thumbnail. Continue Watching now comes from your
-              Google account YouTube history, merged with local
-              positions. Your profile photo, name and channel
-              switcher sit beside the window buttons.
-            - Playback recovers on its own: a failed stream is
-              re-resolved fresh at the same position, with a
-              manual Retry if that still fails. Up next is filled
-              again.
-            - Audio box in the player settings, AniFam style:
-              Original voice is always the default and first in
-              the list; AI-dubbed voice tracks are listed under
-              it with readable language names.
-            - Queue with Play next, reorder, repeat and shuffle;
-              save-to-playlist picker with playlist creation;
-              comments can be posted, sorted Top/Newest, and
-              comment Like works; real search filters for date,
-              duration, type and sort; subtitle delay with G/H.
-            - Chapters with a segmented seekbar and panel,
-              most-replayed heatmap, and storyboard seek previews.
-            - Faster everywhere: page cache with instant back and
-              scroll restore, hover prefetch, parallel requests
-              with dedup and retry, disk cache-first home, light
-              startup, fast first frame, virtual feed, and window
-              size/position restore.
-            - Incognito mode, offline cache mode, crash recovery,
-              subscriptions/history import and export, proxy
-              setting, DeArrow opt-in, and the AniFam in-app
-              update system pointed at this public repository.
-            - Sign-in token is stored DPAPI-encrypted on Windows,
-              and the app now ships a strict content security
-              policy.
+            ## What's new in 1.2.1
+            - Shorts thumbnails load again: the backend now
+              parses every Shorts thumbnail shape YouTube sends,
+              falls back to the video's ytimg thumbnail when one
+              is missing, and retries the next size if an image
+              fails. The first row loads eagerly.
+            - Shorts cards are smaller and denser, YouTube-style:
+              7 across at 1920 wide (was 5), on the home shelf,
+              the Shorts page and channel Shorts tabs alike.
+            - Opening a video paints instantly: poster, spinner,
+              title and channel show on click instead of a stuck
+              skeleton, and if the watch data does not arrive in
+              45 seconds you get an error with Retry.
+            - Playback starts faster with less buffering: streams
+              go through the local proxy first, playback starts
+              at 720p (straight to 1080p on a fast connection,
+              no mid-play quality swap), quality steps down on
+              its own if the connection stalls, and audio sync
+              no longer flushes the buffer with repeated seeks.
 
             ## Honest notes
             - Sign-in uses YouTube's unofficial web API. It may
               break when YouTube changes it, and Google may ask
               you to sign in again.
-            - Real sign-in, playback, AI voice tracks, comment
-              posting and the updater still need testing on a
+            - Thumbnail loading, Shorts card size, watch loading
+              and real-network buffering still need testing on a
               real PC.
             - The installers are unsigned, so Windows SmartScreen
               may warn on first run. Choose "More info" then

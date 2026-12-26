@@ -52,12 +52,12 @@ export function renderLibraryTab(library, tab) {
   if (active === "playlists") {
     const lists = Array.isArray(lib.playlists) ? lib.playlists : [];
     return lists.length
-      ? `<div class="yt-grid">${lists.map(renderPlaylistCard).join("")}</div>`
+      ? `<div class="yt-grid">${lists.map((pl) => renderPlaylistCard(pl)).join("")}</div>`
       : emptyState({ iconName: "listView", title: TAB_EMPTY.playlists[0], sub: TAB_EMPTY.playlists[1] });
   }
   const videos = Array.isArray(lib[active]) ? lib[active] : [];
   return videos.length
-    ? `<div class="yt-grid">${videos.map((v) => renderVideoCard(v)).join("")}</div>`
+    ? `<div class="yt-grid">${videos.map((v, i) => renderVideoCard(v, { eager: i < 4 })).join("")}</div>`
     : emptyState({ iconName: "clock", title: TAB_EMPTY[active][0], sub: TAB_EMPTY[active][1] });
 }
 
@@ -79,7 +79,7 @@ export function renderLibraryPage(library, tab = "history") {
 export function renderVideoSection(title, videos, emptyText = "Nothing here yet.") {
   const list = Array.isArray(videos) ? videos : [];
   const body = list.length
-    ? `<div class="yt-grid">${list.map((v) => renderVideoCard(v)).join("")}</div>`
+    ? `<div class="yt-grid">${list.map((v, i) => renderVideoCard(v, { eager: i < 4 })).join("")}</div>`
     : `<div class="yt-empty-small">${escapeHtml(emptyText)}</div>`;
   return `<section class="yt-library-section"><h2 class="yt-shelf-title">${escapeHtml(title)}</h2>${body}</section>`;
 }
@@ -104,7 +104,7 @@ export function renderPlaylistPage(page) {
       ? `<div class="yt-search-results">${videos
           .map(
             (v, i) =>
-              `<div class="yt-playlist-row"><span class="yt-playlist-num">${i + 1}</span>${renderVideoRow(v)}</div>`
+              `<div class="yt-playlist-row"><span class="yt-playlist-num">${i + 1}</span>${renderVideoRow(v, { eager: i < 3 })}</div>`
           )
           .join("")}</div>`
       : emptyState({ iconName: "listView", title: "This playlist is empty", sub: "Videos added to this playlist will show up here." })) +
@@ -120,20 +120,20 @@ export function renderSubscriptionsPage(videos) {
     `<div class="yt-page yt-subscriptions">` +
     `<h1 class="yt-page-title">Subscriptions</h1>` +
     (list.length
-      ? `<div class="yt-grid">${list.map((v) => renderVideoCard(v)).join("")}</div>`
+      ? `<div class="yt-grid">${list.map((v, i) => renderVideoCard(v, { eager: i < 4 })).join("")}</div>`
       : emptyState({ iconName: "users", title: "No subscriptions yet", sub: "Latest videos from channels you subscribe to will show up here." })) +
     `</div>`
   );
 }
 
-/** Shorts portrait grid (5 across); a short opens in the watch player. */
+/** Shorts portrait grid (7 across at desktop width, first two rows eager); a short opens in the watch player. */
 export function renderShortsPage(shorts) {
   const list = Array.isArray(shorts) ? shorts : [];
   return (
     `<div class="yt-page yt-shorts">` +
     `<h1 class="yt-page-title">Shorts</h1>` +
     (list.length
-      ? `<div class="yt-shorts-grid">${list.map(renderShortCard).join("")}</div>`
+      ? `<div class="yt-shorts-grid">${list.map((v, i) => renderShortCard(v, { eager: i < 14 })).join("")}</div>`
       : emptyState({ iconName: "bolt", title: "No shorts right now", sub: "Shorts from your feed will show up here." })) +
     `</div>`
   );
@@ -231,7 +231,7 @@ export async function mountHistory(root, deps = {}) {
     root.innerHTML =
       `<div class="yt-page yt-history"><h1 class="yt-page-title">History</h1>` +
       (videos.length
-        ? `<div class="yt-grid">${videos.map((v) => renderVideoCard(v)).join("")}</div>`
+        ? `<div class="yt-grid">${videos.map((v, i) => renderVideoCard(v, { eager: i < 4 })).join("")}</div>`
         : emptyState({ iconName: "clock", title: "No watch history yet", sub: "Videos you watch while signed in will show up here." })) +
       `</div>`;
     paintPage(root);

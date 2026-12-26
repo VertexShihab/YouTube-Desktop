@@ -5,16 +5,30 @@
 // AniFam's look, Up next with autoplay toggle. Playback itself is the
 // AniFam chrome in yt-chrome.js over the YouTube engine.
 //
-// `renderWatchHeader`, `renderWatchDescription`, `renderRelatedVideo`
-// and `linkifyDescription` are pure and unit tested with Node.
+// Loading paints the real shell immediately — poster + spinner in
+// the player slot, title/channel from whatever metadata is already
+// known (caller, resolved prefetch, bridge video-meta registry,
+// queue, disk home cache), skeleton rows only inside the Up next
+// column — then streams/comments/related fill in when the single
+// yt_watch call lands. That call chains serial backend fallbacks,
+// so it carries a stage deadline: on timeout or failure the slot
+// shows an error card with Retry, never a stuck skeleton.
+//
+// `renderWatchHeader`, `renderWatchDescription`, `renderRelatedVideo`,
+// `linkifyDescription` and the loading-shell renders are pure and
+// unit tested with Node.
 
 import { escapeHtml, formatDuration, formatViews, bestThumbnail, state, youtubeQueue, isIncognito } from "./yt-state.js";
 import { icon } from "./icons.js";
 import { qualityOptions, normalizeChapters, chapterAt } from "./yt-player.js";
 import { mountComments } from "./yt-comments.js";
-import { skeletonWatch, errorState, wireStateActions, isOfflineError, savePosition, toast as shellToast, initialDisc } from "./yt-shell.js";
+import { savePosition, toast as shellToast, initialDisc } from "./yt-shell.js";
 import { openSession, closeSession, enterMini, hasSession, currentVideoId, bindMediaSession, playerVideo, queueStep } from "./yt-chrome.js";
 import { openDownloadModal } from "./yt-downloads.js";
+import {
+  watchCache, videoMeta, promiseWithTimeout, createVideoMetaRegistry,
+  readDiskCache, HOME_DISK_KEY, LIBRARY_DISK_KEY, SUBSCRIPTIONS_DISK_KEY,
+} from "./yt-cache.js";
 
 export { qualityOptions };
 export { youtubeQueue };
@@ -322,35 +336,320 @@ export function renderChapterList(chapters, activeStart) {
   );
 }
 
+/* ---------------- loading shell (instant paint) ---------------- */
+
+/** Stage deadline for the yt_watch round trip. The bridge applies
+ *  its own 50s deadline; the page gives up slightly sooner so the
+ *  error card + Retry is what the user sees, not a frozen shell. */
+export const WATCH_LOAD_TIMEOUT_MS = 45000;
+/** Deadline for attaching the player once streams are in. */
+export const WATCH_OPEN_TIMEOUT_MS = 25000;
+
+/** Stage label for the loading overlay, by elapsed load time. */
+export function watchLoadStage(elapsedMs) {
+  if (elapsedMs >= 18000) return "Taking longer than usual — still trying…";
+  if (elapsedMs >= 6000) return "Still loading — resolving streams…";
+  return "Loading video…";
+}
+
+const META_MERGE_FIELDS = [
+  "title", "channelId", "channelName", "subscriberCount",
+  "durationSecs", "viewCount", "publishedTime", "isLive", "isShort",
+  "thumbnails", "channelThumbnails", "thumb",
+];
+
+/**
+ * Merges metadata candidates for `videoId` in priority order:
+ * the first non-empty value of each field wins, so a caller/card
+ * title is never blanked by a thinner queue entry. Candidates for
+ * a different video are ignored.
+ */
+export function pickWatchMeta(videoId, candidates) {
+  const meta = { id: videoId };
+  for (const raw of candidates || []) {
+    if (!raw || typeof raw !== "object") continue;
+    if (raw.id && String(raw.id) !== String(videoId)) continue;
+    for (const field of META_MERGE_FIELDS) {
+      const value = raw[field];
+      if (meta[field] !== undefined && meta[field] !== "" && meta[field] !== 0 &&
+          !(Array.isArray(meta[field]) && !meta[field].length)) continue;
+      if (value === undefined || value === null || value === "" || value === 0) continue;
+      if (Array.isArray(value) && !value.length) continue;
+      meta[field] = value;
+    }
+  }
+  return meta;
+}
+
+/**
+ * Poster for the loading slot: known thumbnail first, else the
+ * standard ytimg poster for the id (hqdefault exists for every
+ * video; CSP img-src already allows *.ytimg.com).
+ */
+export function posterForMeta(meta, videoId) {
+  const known = bestThumbnail(meta?.thumbnails, 1280) || meta?.thumb || "";
+  if (known) return known;
+  return /^[\w-]{4,}$/.test(String(videoId || ""))
+    ? `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`
+    : "";
+}
+
+/** Poster + spinner + stage label filling the player slot. */
+export function renderWatchLoadOverlay(meta, videoId, stage = "Loading video…") {
+  const poster = posterForMeta(meta, videoId);
+  return (
+    `<div class="yt-watch-load" id="yt-watch-loading" role="status" aria-live="polite">` +
+    (poster ? `<img class="yt-watch-load-poster" src="${escapeHtml(poster)}" alt="" fetchpriority="high" decoding="async" />` : "") +
+    `<div class="yt-watch-load-shade"></div>` +
+    `<div class="yt-watch-load-center">` +
+    `<span class="yt-watch-spinner" aria-hidden="true"></span>` +
+    `<span class="yt-watch-stage" id="yt-watch-stage">${escapeHtml(stage)}</span>` +
+    `</div></div>`
+  );
+}
+
+/** Title/channel block for the shell, from known metadata only.
+ *  No action pills: dead buttons during load are worse than none;
+ *  the full header replaces this when details land. */
+export function renderWatchLoadingHeader(meta) {
+  const m = meta || {};
+  if (!m.title && !m.channelName) {
+    return `<div class="yt-watch-loading-head" aria-hidden="true">` +
+      `<div class="sk-line wide"></div><div class="sk-line short"></div></div>`;
+  }
+  const avatar = bestThumbnail(m.channelThumbnails, 110);
+  const views = formatViews(m.viewCount);
+  const metaLine = [views ? `${views} views` : "", m.publishedTime || ""]
+    .filter(Boolean).join(" · ");
+  const channelInner =
+    (avatar
+      ? `<span class="yt-avatar yt-avatar-sm"><img src="${escapeHtml(avatar)}" alt="" loading="lazy" /></span>`
+      : initialDisc(m.channelName || "?", "yt-initial")) +
+    `<span class="yt-channel-text"><span class="yt-channel-name">${escapeHtml(m.channelName || "")}</span>` +
+    (m.subscriberCount ? `<span class="yt-channel-subs">${escapeHtml(m.subscriberCount)}</span>` : "") +
+    `</span>`;
+  return (
+    (m.title ? `<h1 class="wp-title">${escapeHtml(m.title)}</h1>` : "") +
+    (metaLine ? `<div class="wp-meta">${escapeHtml(metaLine)}</div>` : "") +
+    (m.channelName
+      ? `<div class="yt-watch-channel-row">` +
+        (m.channelId
+          ? `<a class="yt-channel-link" href="#/channel/${escapeHtml(m.channelId)}">${channelInner}</a>`
+          : `<span class="yt-channel-link">${channelInner}</span>`) +
+        `</div>`
+      : "")
+  );
+}
+
+/** Skeleton rows for the Up next column only — the one place a
+ *  skeleton still belongs while related videos load. */
+export function renderUpNextSkeleton(rows = 5) {
+  const row =
+    `<div class="yt-upnext-sk-row"><div class="yt-upnext-sk-thumb"></div>` +
+    `<div class="yt-upnext-sk-lines"><div class="sk-line"></div><div class="sk-line short"></div></div></div>`;
+  return `<div class="yt-upnext-skeleton" aria-hidden="true">${row.repeat(rows)}</div>`;
+}
+
+/**
+ * The instant watch shell: real layout, poster + spinner in the
+ * slot, known title/channel, queue panel when there is one, and
+ * skeleton rows only in the Up next column.
+ */
+export function renderWatchLoadingShell({ videoId, meta, autoplay = true, queueState = null } = {}) {
+  return (
+    `<div class="wp yt-watch yt-watch-loading" aria-busy="true">` +
+    `<div class="wp-main">` +
+    `<div class="wp-slot" id="yt-player-slot">${renderWatchLoadOverlay(meta, videoId)}</div>` +
+    renderWatchLoadingHeader(meta) +
+    `</div>` +
+    `<aside class="wp-side">` +
+    `<div id="yt-queue-host">${queueState ? renderQueuePanel(queueState) : ""}</div>` +
+    renderUpNextHead(autoplay) +
+    renderUpNextSkeleton() +
+    `</aside></div>`
+  );
+}
+
+/**
+ * Load-failure shell: same layout and known metadata, an error
+ * card with Retry in the player slot, quiet Up next note. A failed
+ * or timed-out load never leaves skeleton blocks behind.
+ */
+export function renderWatchErrorShell({ videoId, meta, message, retryLabel = "Retry", autoplay = true, queueState = null } = {}) {
+  const poster = posterForMeta(meta, videoId);
+  return (
+    `<div class="wp yt-watch yt-watch-load-error">` +
+    `<div class="wp-main">` +
+    `<div class="wp-slot" id="yt-player-slot">` +
+    `<div class="yt-watch-load yt-watch-load-failed" role="alert">` +
+    (poster ? `<img class="yt-watch-load-poster" src="${escapeHtml(poster)}" alt="" decoding="async" />` : "") +
+    `<div class="yt-watch-load-shade"></div>` +
+    `<div class="yt-watch-error-card">` +
+    `<strong>Couldn't load this video</strong>` +
+    `<span>${escapeHtml(message || "This page couldn't load. Check your connection and try again.")}</span>` +
+    `<button type="button" class="wp-pill on" id="yt-watch-retry">${escapeHtml(retryLabel)}</button>` +
+    `</div></div></div>` +
+    renderWatchLoadingHeader(meta) +
+    `</div>` +
+    `<aside class="wp-side">` +
+    `<div id="yt-queue-host">${queueState ? renderQueuePanel(queueState) : ""}</div>` +
+    renderUpNextHead(autoplay) +
+    `<div class="yt-upnext-empty">Up next loads with the video. Retry to try again.</div>` +
+    `</aside></div>`
+  );
+}
+
+/**
+ * Known metadata for the shell, in priority order: caller-supplied
+ * card data, a resolved prefetch's details, the bridge-fed
+ * video-meta registry (home/search/library cards), the queue, the
+ * previous watch payload, then the disk paint caches. All sync —
+ * the shell paints before any await.
+ */
+export function collectWatchMeta(videoId, deps = {}) {
+  const candidates = [
+    deps.meta, deps.video, deps.cardVideo, deps.preview,
+  ];
+  try {
+    const prefetched = watchCache.peekVideo(videoId);
+    if (prefetched?.details) candidates.push(prefetched.details);
+  } catch { /* cache is best-effort */ }
+  try { candidates.push(videoMeta.get(videoId)); } catch { /* ignore */ }
+  try {
+    candidates.push(youtubeQueue.list().find((v) => v && v.id === videoId) || null);
+  } catch { /* ignore */ }
+  if (state.watch?.details?.id === videoId) candidates.push(state.watch.details);
+  if (!incognitoNow()) {
+    try {
+      const store = typeof localStorage !== "undefined" ? localStorage : null;
+      if (store) {
+        const tmp = createVideoMetaRegistry();
+        for (const key of [HOME_DISK_KEY, LIBRARY_DISK_KEY, SUBSCRIPTIONS_DISK_KEY]) {
+          const data = readDiskCache(store, key);
+          if (data) tmp.rememberPayload(data);
+          const hit = tmp.get(videoId);
+          if (hit?.title) { candidates.push(hit); break; }
+        }
+      }
+    } catch { /* disk paint cache is best-effort */ }
+  }
+  return pickWatchMeta(videoId, candidates);
+}
+
+/** Drops any hung/failed watch entry so Retry refetches for real. */
+export function invalidateWatchEntry(api, videoId) {
+  try { watchCache.invalidate(`watch:${videoId}|`); } catch { /* ignore */ }
+  try {
+    const p = api?.invalidateWatch?.(videoId);
+    if (p && typeof p.catch === "function") p.catch(() => {});
+  } catch { /* ignore */ }
+}
+
+/** Autoplay toggle on the loading/error shell: persists the pref
+ *  the full page re-reads when it paints. */
+function wireShellAutoplay(root) {
+  const btn = root.querySelector("#yt-autoplay");
+  btn?.addEventListener("click", () => {
+    const on = !btn.classList.contains("on");
+    btn.classList.toggle("on", on);
+    btn.setAttribute("aria-checked", String(on));
+    try { localStorage.setItem("yt.autoplay-next", on ? "on" : "off"); } catch { /* ignore */ }
+  });
+}
+
+// Monotonic mount generation: a slow mount that finishes after a
+// newer navigation must not paint over it or close its session.
+let watchMountGeneration = 0;
+
 /**
  * Mounts the watch page for `videoId` into `root`.
- * deps: { youtube, startAt, listId, onTitle(details), onBackdrop(v) }
+ * deps: { youtube, startAt, listId, onTitle(details), onBackdrop(v),
+ *         meta/video/cardVideo (known card metadata for the shell),
+ *         watchTimeoutMs, openTimeoutMs }
  * Returns { stop({mini}) } — with mini:true the session drops into
  * the mini card instead of stopping (navigate-away rule).
  */
 export async function mountWatch(root, videoId, deps = {}) {
   const api = deps.youtube || window.youtube;
+  const generation = ++watchMountGeneration;
+  const isCurrent = () => generation === watchMountGeneration;
   const sameSession = hasSession() && currentVideoId() === videoId;
   state.videoId = videoId;
-  if (!sameSession) root.innerHTML = skeletonWatch();
+
+  // Paint the shell NOW, before any await: poster + spinner in the
+  // slot, known title/channel, skeleton only in the Up next column.
+  // The yt_watch call below is the slow part (streams, /next +
+  // comments, SponsorBlock, serial client fallbacks); it must fill
+  // this shell in, never gate it.
+  const meta = collectWatchMeta(videoId, deps);
+  if (!sameSession) {
+    root.innerHTML = renderWatchLoadingShell({
+      videoId,
+      meta,
+      autoplay: autoplayPref(),
+      queueState: youtubeQueue.getState(),
+    });
+    if (meta.title) deps.onTitle && deps.onTitle(meta);
+    const poster = posterForMeta(meta, videoId);
+    if (poster) deps.onBackdrop && deps.onBackdrop({ title: meta.title || "", thumbnail: poster });
+    wireShellAutoplay(root);
+  }
+  // Stage label keeps moving so a slow resolve never looks frozen.
+  const stageTimers = [6000, 18000].map((ms) => setTimeout(() => {
+    if (!isCurrent()) return;
+    const el = root.querySelector("#yt-watch-stage");
+    if (el) el.textContent = watchLoadStage(ms);
+  }, ms));
+
+  // Playlist order loads in parallel with the watch page, never in
+  // series before paint; if it lands after paint it still becomes
+  // the session queue (see below).
+  let playlistVideos = null;
+  const playlistPromise = deps.listId && typeof api.playlist === "function"
+    ? promiseWithTimeout(
+        Promise.resolve().then(() => api.playlist(deps.listId)),
+        15000, "Loading playlist")
+        .then((pl) => {
+          const videos = pl?.videos || pl?.items || [];
+          if (videos.some((v) => v && v.id === videoId)) playlistVideos = videos;
+          return playlistVideos;
+        })
+        .catch(() => null)
+    : null;
+
   let watch;
   try {
-    watch = await api.watch(videoId, state.maxHeight, state.sponsorBlock);
+    watch = await promiseWithTimeout(
+      Promise.resolve().then(() => api.watch(videoId, state.maxHeight, state.sponsorBlock)),
+      deps.watchTimeoutMs ?? WATCH_LOAD_TIMEOUT_MS,
+      "Loading this video"
+    );
   } catch (e) {
-    const msg = e && e.message ? e.message : String(e);
-    const signIn = msg.startsWith("sign_in_required:");
-    root.innerHTML =
-      `<div class="yt-page">` +
-      errorState({ message: msg, offline: isOfflineError(e), retryLabel: signIn ? "Sign in with Google" : "Retry" }) +
-      `</div>`;
-    wireStateActions(root, {
-      onRetry: async () => {
-        if (signIn) { try { await api.loginStart(); } catch { /* retry below */ } }
-        return mountWatch(root, videoId, deps);
-      },
+    stageTimers.forEach(clearTimeout);
+    if (!isCurrent()) return { stop() {} };
+    // A timed-out/hung entry must not be re-joined by Retry.
+    invalidateWatchEntry(api, videoId);
+    const rawMsg = e && e.message ? e.message : String(e);
+    const signIn = rawMsg.startsWith("sign_in_required:");
+    const msg = signIn ? rawMsg.slice("sign_in_required:".length).trim() : rawMsg;
+    root.innerHTML = renderWatchErrorShell({
+      videoId,
+      meta,
+      message: msg,
+      retryLabel: signIn ? "Sign in with Google" : "Retry",
+      autoplay: autoplayPref(),
+      queueState: youtubeQueue.getState(),
+    });
+    wireShellAutoplay(root);
+    root.querySelector("#yt-watch-retry")?.addEventListener("click", async (ev) => {
+      ev.currentTarget.disabled = true;
+      if (signIn) { try { await api.loginStart(); } catch { /* retry below */ } }
+      mountWatch(root, videoId, deps);
     });
     return { stop() {} };
   }
+  stageTimers.forEach(clearTimeout);
+  if (!isCurrent()) return { stop() {} };
   state.watch = watch;
   // Incognito: no session history entry for this video.
   if (!incognitoNow() && state.watchHistory[state.watchHistory.length - 1] !== videoId) {
@@ -366,18 +665,19 @@ export async function mountWatch(root, videoId, deps = {}) {
   const related = (Array.isArray(watch.related) ? watch.related : []).filter(
     (v, i, a) => v?.id && v.id !== videoId && a.findIndex((x) => x.id === v.id) === i
   );
+  // Next click's shell paints from this (bridge also remembers;
+  // direct/mock api paths land here).
+  try {
+    videoMeta.remember(details);
+    for (const v of related) videoMeta.remember(v);
+  } catch { /* ignore */ }
 
-  // Queue: playlist order when playing from a playlist, else
+  // Queue: playlist order when playing from a playlist (already
+  // loading in parallel; used now only if it beat the watch page,
+  // otherwise folded into the session when it lands), else
   // [previous history..., current, ...related] so prev/next and
   // auto-next walk the Up next list.
-  let queue = null;
-  if (deps.listId) {
-    try {
-      const pl = await api.playlist(deps.listId);
-      const videos = pl.videos || pl.items || [];
-      if (videos.some((v) => v.id === videoId)) queue = videos;
-    } catch { /* related queue below */ }
-  }
+  let queue = playlistVideos;
   // Canonical queue: if this video is queued, it is the current one.
   if (youtubeQueue.list().some((v) => v.id === videoId)) youtubeQueue.setCurrent(videoId);
   const userQueue = youtubeQueue.getState();
@@ -402,6 +702,9 @@ export async function mountWatch(root, videoId, deps = {}) {
     `<div class="wp-mini-copy"><strong>${escapeHtml(details.title || "")}</strong>` +
     `<span>Playing in the mini player</span>` +
     `<button type="button" class="wp-pill on" id="yt-mini-restore">Back to player</button></div></div>` +
+    // Poster + spinner stay over the slot until the player session
+    // attaches; title/up-next/comments are already painted around it.
+    renderWatchLoadOverlay(details, videoId, "Starting player…") +
     `</div>` +
     renderWatchHeader(details) +
     renderWatchDescription(details.description) +
@@ -452,7 +755,68 @@ export async function mountWatch(root, videoId, deps = {}) {
     onMiniChange: (mini) => setPlaceholder(mini),
     onEnded: () => saveNow(),
   };
-  await openSession(session, slot);
+  // Playlist order that lost the race with the watch page still
+  // becomes the autoplay queue when it lands.
+  if (playlistPromise && !playlistVideos) {
+    playlistPromise.then((videos) => {
+      if (videos && isCurrent()) session.queue = videos;
+    });
+  }
+  // Actions/comments/queue fill in while the player attaches —
+  // none of them wait on stream resolution.
+  wireActions(root, { api, details, videoId, streams: session.streams });
+  const commentsRoot = root.querySelector("#yt-comments-root");
+  if (commentsRoot) {
+    mountComments(commentsRoot, watch.commentsContinuation, {
+      youtube: api,
+      videoId,
+      signedIn: state.signedIn,
+      account: state.account,
+      toast: shellToast,
+      commentCount: watch.commentsTitle || "",
+      sortContinuations: {
+        top: watch.commentsContinuationTop || watch.commentsTopContinuation || null,
+        newest: watch.commentsContinuationNewest || watch.commentsNewestContinuation || null,
+      },
+    });
+  }
+  wireQueuePanel(root, session, related, videoId, details);
+
+  // Attach the AniFam player chrome. A hang/failure here swaps the
+  // slot overlay for an error card with Retry — title, up next and
+  // comments stay painted around it.
+  let openError = null;
+  try {
+    await promiseWithTimeout(
+      Promise.resolve().then(() => openSession(session, slot)),
+      deps.openTimeoutMs ?? WATCH_OPEN_TIMEOUT_MS,
+      "Starting the player"
+    );
+  } catch (e) {
+    openError = e;
+  }
+  if (!isCurrent()) return { stop() {} };
+  const loadOverlay = root.querySelector("#yt-watch-loading");
+  if (openError) {
+    if (loadOverlay) {
+      loadOverlay.classList.add("yt-watch-load-failed");
+      loadOverlay.setAttribute("role", "alert");
+      const center = loadOverlay.querySelector(".yt-watch-load-center");
+      if (center) {
+        center.outerHTML =
+          `<div class="yt-watch-error-card"><strong>Couldn't start the player</strong>` +
+          `<span>${escapeHtml(openError.message || String(openError))}</span>` +
+          `<button type="button" class="wp-pill on" id="yt-watch-retry">Retry</button></div>`;
+      }
+      root.querySelector("#yt-watch-retry")?.addEventListener("click", (ev) => {
+        ev.currentTarget.disabled = true;
+        invalidateWatchEntry(api, videoId);
+        mountWatch(root, videoId, deps);
+      });
+    }
+  } else if (loadOverlay) {
+    loadOverlay.remove();
+  }
   setPlaceholder(false);
   bindMediaSession(details, thumb);
 
@@ -548,23 +912,6 @@ export async function mountWatch(root, videoId, deps = {}) {
     });
   }
 
-  wireActions(root, { api, details, videoId, streams: session.streams });
-  const commentsRoot = root.querySelector("#yt-comments-root");
-  if (commentsRoot) {
-    mountComments(commentsRoot, watch.commentsContinuation, {
-      youtube: api,
-      videoId,
-      signedIn: state.signedIn,
-      account: state.account,
-      toast: shellToast,
-      commentCount: watch.commentsTitle || "",
-      sortContinuations: {
-        top: watch.commentsContinuationTop || watch.commentsTopContinuation || null,
-        newest: watch.commentsContinuationNewest || watch.commentsNewestContinuation || null,
-      },
-    });
-  }
-  wireQueuePanel(root, session, related, videoId, details);
   wireChapters(root, chapters, videoEl);
 
   return {

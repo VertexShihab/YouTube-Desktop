@@ -273,3 +273,73 @@ test("comment composer/sort/like payload shapes", () => {
   assert.equal(comments.sortPlan({ comments: (a) => {} }, {}, "newest", "TT").ok, false);
   assert.equal(comments.sortPlan({ comments: (a) => {} }, {}, "top", "TT").ok, true);
 });
+
+/* ---- loading shell: instant paint, never stuck skeleton ---- */
+
+test("loading shell paints poster, spinner, title, channel; skeleton only in Up next", () => {
+  const meta = {
+    id: "vid1", title: "Song <Title>", channelId: "UC1", channelName: "Artist",
+    channelThumbnails: [{ url: "https://yt3/a.jpg", width: 88, height: 88 }],
+    thumbnails: [{ url: "https://i.ytimg.com/vi/vid1/maxres.jpg", width: 1280, height: 720 }],
+    viewCount: 1234567, publishedTime: "Oct 24, 2009",
+  };
+  const html = watch.renderWatchLoadingShell({ videoId: "vid1", meta, autoplay: true });
+  assert.ok(html.includes("yt-watch-load-poster"));
+  assert.ok(html.includes("maxres.jpg"));
+  assert.ok(html.includes("yt-watch-spinner"));
+  assert.ok(html.includes("Loading video…"));
+  assert.ok(html.includes('<h1 class="wp-title">Song &lt;Title&gt;</h1>'));
+  assert.ok(html.includes("Artist"));
+  assert.ok(html.includes('href="#/channel/UC1"'));
+  assert.ok(html.includes("Up next"));
+  // Skeleton rows live in the side column, after the Up next head.
+  assert.ok(html.indexOf("yt-upnext-skeleton") > html.indexOf("Up next"));
+  assert.ok(!html.includes("sk-watch-thumb"));
+  // No dead action pills during load.
+  assert.ok(!html.includes('id="yt-like"'));
+});
+
+test("loading shell without metadata still paints poster fallback + spinner", () => {
+  const html = watch.renderWatchLoadingShell({ videoId: "dQw4w9WgXcQ", meta: { id: "dQw4w9WgXcQ" } });
+  assert.ok(html.includes("https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg"));
+  assert.ok(html.includes("yt-watch-spinner"));
+  assert.ok(!html.includes("undefined"));
+});
+
+test("error shell shows message + Retry, no skeleton anywhere", () => {
+  const html = watch.renderWatchErrorShell({
+    videoId: "vid1",
+    meta: { id: "vid1", title: "Song", channelName: "Artist" },
+    message: "Loading this video timed out after 45s.",
+  });
+  assert.ok(html.includes("Couldn't load this video"));
+  assert.ok(html.includes("timed out after 45s"));
+  assert.ok(html.includes('id="yt-watch-retry"'));
+  assert.ok(html.includes(">Retry</button>"));
+  assert.ok(html.includes("Song"));
+  assert.ok(!html.includes("yt-upnext-skeleton"));
+  assert.ok(!html.includes("sk-line"));
+  assert.ok(!html.includes("yt-watch-spinner"));
+});
+
+test("pickWatchMeta merges by priority and ignores other videos/empties", () => {
+  const meta = watch.pickWatchMeta("vid1", [
+    { id: "other", title: "Wrong" },
+    { id: "vid1", title: "Card title", thumbnails: [] },
+    { id: "vid1", title: "Queue title", channelName: "Artist", thumb: "t.jpg" },
+    null,
+  ]);
+  assert.equal(meta.title, "Card title");
+  assert.equal(meta.channelName, "Artist");
+  assert.equal(meta.thumb, "t.jpg");
+  assert.equal(watch.posterForMeta(meta, "vid1"), "t.jpg");
+  assert.equal(watch.posterForMeta({}, "vid1"), "https://i.ytimg.com/vi/vid1/hqdefault.jpg");
+  assert.equal(watch.posterForMeta({}, "bad id!"), "");
+});
+
+test("watchLoadStage escalates so a slow load never looks frozen", () => {
+  assert.equal(watch.watchLoadStage(0), "Loading video…");
+  assert.match(watch.watchLoadStage(6000), /Still loading/);
+  assert.match(watch.watchLoadStage(18000), /Taking longer/);
+  assert.ok(watch.WATCH_LOAD_TIMEOUT_MS >= 30000);
+});
